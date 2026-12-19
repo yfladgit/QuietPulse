@@ -381,23 +381,23 @@
 
           <!-- Right Column: Email Notification Channel & Guardrails -->
           <div class="qp-manage-side">
-            <form id="notify-form" class="qp-surface-card">
+            <form id="notify-form" class="qp-surface-card" aria-labelledby="notify-form-title">
               <div class="qp-card-head">
                 <div>
-                  <h2>告警通知通道（Notifier）</h2>
-                  <p>支持邮件与企业微信 / Telegram 多通道并行推送；状态跃迁边沿触发，严防故障期间重复轰炸</p>
+                  <h2 id="notify-form-title">告警通知通道（Notifier）</h2>
+                  <p>支持邮件与企业微信 / Telegram 多通道并行推送；支持面板 AES-256-GCM 加密直配与 Cloudflare Secret 双轨兼容</p>
                 </div>
               </div>
 
               <div class="qp-form-stack">
                 <label class="qp-field-inline">
-                  <input type="checkbox" id="cfg-notify-enabled" checked />
+                  <input type="checkbox" id="cfg-notify-enabled" name="enabled" checked />
                   <span>启用全局告警推送（离线 / 恢复 / 流量 80%&95% / 到期 7&1 天）</span>
                 </label>
 
                 <label class="qp-field">
                   <span>主邮件发送驱动</span>
-                  <select id="cfg-notify-provider">
+                  <select id="cfg-notify-provider" name="provider">
                     <option value="cf_email">Cloudflare Email Sending (原生 send_email 绑定，零第三方依赖)</option>
                     <option value="resend">Resend HTTP API (不改动主域名已有 MX 记录)</option>
                     <option value="brevo">Brevo HTTP API (不改动主域名已有 MX 记录)</option>
@@ -409,37 +409,132 @@
                 <div class="qp-field-row">
                   <label class="qp-field">
                     <span>发件人地址 (From)</span>
-                    <input type="email" id="cfg-notify-from" placeholder="pulse@yourdomain.com" />
+                    <input type="email" id="cfg-notify-from" name="emailFrom" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="pulse@yourdomain.com" />
                   </label>
                   <label class="qp-field">
                     <span>接收告警邮箱 (To)</span>
-                    <input type="email" id="cfg-notify-to" placeholder="you@example.com" />
+                    <input type="email" id="cfg-notify-to" name="emailTo" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="you@example.com" />
                   </label>
                 </div>
 
                 <div id="notify-binding-warn" class="qp-banner qp-banner-warn" role="status" hidden></div>
 
                 <div class="qp-reserved-channels">
-                  <label class="qp-reserved-item qp-channel-toggle">
-                    <span class="qp-channel-label">
-                      <input type="checkbox" id="cfg-notify-wecom" />
-                      <span>企业微信群机器人 Webhook</span>
-                    </span>
-                    <span id="tag-wecom-status" class="qp-tag">待检测 Secret</span>
-                  </label>
-                  <label class="qp-reserved-item qp-channel-toggle">
-                    <span class="qp-channel-label">
-                      <input type="checkbox" id="cfg-notify-telegram" />
-                      <span>Telegram Bot 即时推送</span>
-                    </span>
-                    <span id="tag-tg-status" class="qp-tag">待检测 Secret</span>
-                  </label>
+                  <!-- WeCom Robot Webhook Card -->
+                  <div class="qp-im-card">
+                    <div class="qp-im-head">
+                      <span class="qp-channel-label">
+                        <input type="checkbox" id="cfg-notify-wecom" name="wecomEnabled" />
+                        <label for="cfg-notify-wecom">企业微信群机器人 Webhook</label>
+                      </span>
+                      <span id="tag-wecom-status" class="qp-tag">待检测</span>
+                    </div>
+                    <details id="wecom-cred-details" class="qp-im-details">
+                      <summary class="qp-im-summary">配置 Webhook 地址（面板加密存储 · 兼容 CF Secret）</summary>
+                      <div class="qp-im-body">
+                        <div class="qp-field">
+                          <label for="cfg-wecom-url">Webhook URL（只写不回显，留空保存保持原值）</label>
+                          <span id="wecom-url-hint" class="qp-field-hint">仅允许官方地址 <code>https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...</code>，服务端 AES-256-GCM 加密存库。</span>
+                          <div class="qp-secret-input-wrap">
+                            <input
+                              type="password"
+                              id="cfg-wecom-url"
+                              name="wecomWebhookUrl"
+                              placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=..."
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                              aria-describedby="wecom-url-hint"
+                            />
+                            <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-wecom-url" aria-pressed="false" aria-label="显示企业微信 Webhook 地址">显示</button>
+                          </div>
+                        </div>
+                        <div id="wecom-vault-bar" class="qp-im-vault-bar" hidden>
+                          <span id="wecom-vault-note" class="qp-muted-xs qp-mono"></span>
+                          <button type="button" id="btn-clear-wecom" class="qp-mini-action qp-mini-danger">清除面板凭证</button>
+                        </div>
+                      </div>
+                    </details>
+                  </div>
+
+                  <!-- Telegram Bot Card -->
+                  <div class="qp-im-card">
+                    <div class="qp-im-head">
+                      <span class="qp-channel-label">
+                        <input type="checkbox" id="cfg-notify-telegram" name="telegramEnabled" />
+                        <label for="cfg-notify-telegram">Telegram Bot 即时推送</label>
+                      </span>
+                      <span id="tag-tg-status" class="qp-tag">待检测</span>
+                    </div>
+                    <details id="tg-cred-details" class="qp-im-details">
+                      <summary class="qp-im-summary">配置 Bot Token / Chat ID（面板加密存储 · 兼容 CF Secret）</summary>
+                      <div class="qp-im-body">
+                        <div class="qp-field">
+                          <label for="cfg-tg-token">Bot Token（只写不回显，留空保存保持原值）</label>
+                          <span id="tg-token-hint" class="qp-field-hint">向 <code>@BotFather</code> 申请（格式如 <code>123456789:AAH...</code>），服务端 AES-256-GCM 加密存库。</span>
+                          <div class="qp-secret-input-wrap">
+                            <input
+                              type="password"
+                              id="cfg-tg-token"
+                              name="tgBotToken"
+                              placeholder="123456789:AAH..."
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                              aria-describedby="tg-token-hint"
+                            />
+                            <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-tg-token" aria-pressed="false" aria-label="显示 Telegram Bot Token">显示</button>
+                          </div>
+                        </div>
+
+                        <div class="qp-field-row">
+                          <div class="qp-field">
+                            <label for="cfg-tg-chat-id">目标 Chat ID</label>
+                            <span id="tg-chat-hint" class="qp-field-hint">个人数字 ID、群组负数 ID（如 <code>-100...</code>）或 <code>@频道名</code></span>
+                            <input
+                              type="text"
+                              id="cfg-tg-chat-id"
+                              name="tgChatId"
+                              placeholder="-1001234567890"
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                              aria-describedby="tg-chat-hint"
+                            />
+                          </div>
+                          <div class="qp-field">
+                            <label for="cfg-tg-api-base">自定义 API 反代基址（可选）</label>
+                            <span id="tg-api-hint" class="qp-field-hint">留空默认直连官方 <code>https://api.telegram.org</code>（仅允许公网 HTTPS 域名）</span>
+                            <input
+                              type="url"
+                              id="cfg-tg-api-base"
+                              name="tgApiBase"
+                              placeholder="https://api.telegram.org"
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                              aria-describedby="tg-api-hint"
+                            />
+                          </div>
+                        </div>
+
+                        <div id="tg-vault-bar" class="qp-im-vault-bar" hidden>
+                          <span id="tg-vault-note" class="qp-muted-xs qp-mono"></span>
+                          <button type="button" id="btn-clear-tg" class="qp-mini-action qp-mini-danger">清除面板凭证</button>
+                        </div>
+                      </div>
+                    </details>
+                  </div>
                 </div>
 
-                <div id="notify-msg" class="qp-status-note" hidden></div>
+                <div id="notify-msg" class="qp-status-note" role="status" aria-live="polite" hidden></div>
 
                 <div class="qp-btn-row">
-                  <button type="submit" class="qp-btn qp-btn-primary">保存通知设置</button>
+                  <button type="submit" id="btn-save-notify" class="qp-btn qp-btn-primary">保存通知设置</button>
                   <button type="button" id="btn-test-notify" class="qp-btn qp-btn-ghost">发送测试通知</button>
                 </div>
               </div>

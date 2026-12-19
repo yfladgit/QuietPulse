@@ -2100,6 +2100,159 @@ dialog.qp-dialog[open][data-closing] {
   background: rgba(16, 185, 129, 0.12);
 }
 
+.qp-tag-warn {
+  color: var(--c-amber);
+  border-color: rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.qp-im-card {
+  border-radius: 0.65rem;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  transition: border-color 0.15s ease;
+}
+
+.qp-im-card:hover {
+  border-color: var(--border-strong);
+}
+
+.qp-im-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.55rem 0.75rem;
+  font-size: 0.8rem;
+  color: var(--fg);
+}
+
+.qp-im-head label {
+  cursor: pointer;
+  font-weight: 550;
+}
+
+.qp-im-details {
+  border-top: 1px solid var(--border);
+}
+
+.qp-im-summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 0.42rem 0.75rem;
+  font-size: 0.73rem;
+  color: var(--fg-muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  user-select: none;
+}
+
+.qp-im-summary::-webkit-details-marker {
+  display: none;
+}
+
+.qp-im-summary::after {
+  content: "展开";
+  font-size: 0.7rem;
+  color: var(--c-cyan);
+  flex: none;
+}
+
+.qp-im-details[open] > .qp-im-summary::after {
+  content: "收起";
+}
+
+.qp-im-summary:focus-visible {
+  outline: 2px solid var(--c-cyan);
+  outline-offset: -2px;
+}
+
+.qp-im-body {
+  padding: 0.65rem 0.75rem 0.75rem;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  background: var(--surface-solid);
+}
+
+.qp-field-hint {
+  display: block;
+  font-size: 0.71rem;
+  line-height: 1.45;
+  color: var(--fg-muted);
+}
+
+.qp-field-hint code {
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+}
+
+.qp-secret-input-wrap {
+  display: flex;
+  align-items: stretch;
+  gap: 0.4rem;
+}
+
+.qp-secret-input-wrap input {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.qp-secret-eye {
+  appearance: none;
+  flex: none;
+  padding: 0 0.65rem;
+  border-radius: 0.55rem;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-inset);
+  color: var(--fg-muted);
+  font-family: inherit;
+  font-size: 0.73rem;
+  font-weight: 550;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.qp-secret-eye:hover,
+.qp-secret-eye[aria-pressed="true"] {
+  border-color: var(--c-cyan);
+  color: var(--fg);
+}
+
+.qp-secret-eye:focus-visible {
+  outline: 2px solid var(--c-cyan);
+  outline-offset: 2px;
+}
+
+.qp-im-vault-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding-top: 0.35rem;
+  border-top: 1px dashed var(--border);
+}
+
+.qp-mini-danger {
+  color: var(--c-rose);
+  border-color: rgba(244, 63, 94, 0.35);
+}
+
+.qp-mini-danger:hover {
+  border-color: var(--c-rose);
+  background: rgba(244, 63, 94, 0.12);
+}
+
+.qp-field input:is(:user-invalid) {
+  border-color: var(--c-rose);
+}
+
 .qp-guardrail-card h3 {
   margin: 0 0 0.55rem;
   font-size: 0.9rem;

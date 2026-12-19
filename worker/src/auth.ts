@@ -17,6 +17,7 @@ interface LoginAttemptRecord {
 const loginAttempts = new Map<string, LoginAttemptRecord>();
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 
 export function getClientIp(req: Request): string {
   const cfIp = (req.headers.get("CF-Connecting-IP") || "").trim();
@@ -262,4 +263,114 @@ export function extractBearerToken(req: Request): string {
     return auth.slice(7).trim();
   }
   return (req.headers.get("X-QP-Token") || "").trim();
+}
+
+// ---------------- AES-256-GCM Secret Vault (Panel Credentials) ----------------
+
+const VAULT_PREFIX = "v1:";
+
+function toBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64Url(input: string): Uint8Array | null {
+  if (!input || !/^[A-Za-z0-9_-]+$/.test(input)) return null;
+  const padLen = (4 - (input.length % 4)) % 4;
+  const b64 = input.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen);
+  try {
+    const binary = atob(b64);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function getVaultKeyMaterial(env: Env, allowDevFallback = false): string | null {
+  const sessionSecret = (env.SESSION_SECRET || "").trim();
+  if (sessionSecret.length > 0) {
+    return `qp-vault-aes256gcm-v1:session:${sessionSecret}`;
+  }
+  const adminPassword = (env.ADMIN_PASSWORD || "").trim();
+  if (adminPassword.length > 0) {
+    return `qp-vault-aes256gcm-v1:admin:${adminPassword}`;
+  }
+  if (allowDevFallback) {
+    return `qp-vault-aes256gcm-v1:dev:${DEV_FALLBACK_PASSWORD}`;
+  }
+  return null;
+}
+
+export function hasVaultMasterKey(env: Env, allowDevFallback = false): boolean {
+  return getVaultKeyMaterial(env, allowDevFallback) !== null;
+}
+
+async function importVaultAesKey(
+  env: Env,
+  usage: "encrypt" | "decrypt",
+  allowDevFallback = false
+): Promise<CryptoKey | null> {
+  const material = getVaultKeyMaterial(env, allowDevFallback);
+  if (!material) return null;
+  const keyBytes = await crypto.subtle.digest("SHA-256", encoder.encode(material));
+  return crypto.subtle.importKey("raw", keyBytes, { name: "AES-GCM" }, false, [usage]);
+}
+
+export async function encryptVaultSecret(
+  env: Env,
+  plaintext: string,
+  allowDevFallback = false
+): Promise<string> {
+  const key = await importVaultAesKey(env, "encrypt", allowDevFallback);
+  if (!key) {
+    throw new Error("未配置 SESSION_SECRET 或 ADMIN_PASSWORD，无法加密保存面板凭证");
+  }
+  const iv = new Uint8Array(12);
+  crypto.getRandomValues(iv);
+  const cipherBuf = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    encoder.encode(plaintext)
+  );
+  return `${VAULT_PREFIX}${toBase64Url(iv)}.${toBase64Url(new Uint8Array(cipherBuf))}`;
+}
+
+export async function decryptVaultSecret(
+  env: Env,
+  encoded: string,
+  allowDevFallback = false
+): Promise<{ ok: true; value: string } | { ok: false; reason: "missing_key" | "corrupt_or_key_changed" }> {
+  if (!encoded || !encoded.startsWith(VAULT_PREFIX)) {
+    return { ok: false, reason: "corrupt_or_key_changed" };
+  }
+  const parts = encoded.slice(VAULT_PREFIX.length).split(".");
+  if (parts.length !== 2) {
+    return { ok: false, reason: "corrupt_or_key_changed" };
+  }
+  const iv = fromBase64Url(parts[0]);
+  const cipher = fromBase64Url(parts[1]);
+  if (!iv || iv.length !== 12 || !cipher || cipher.length < 16) {
+    return { ok: false, reason: "corrupt_or_key_changed" };
+  }
+  const key = await importVaultAesKey(env, "decrypt", allowDevFallback);
+  if (!key) {
+    return { ok: false, reason: "missing_key" };
+  }
+  try {
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: iv as BufferSource },
+      key,
+      cipher as BufferSource
+    );
+    return { ok: true, value: decoder.decode(plainBuf) };
+  } catch {
+    return { ok: false, reason: "corrupt_or_key_changed" };
+  }
 }

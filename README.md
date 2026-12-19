@@ -58,10 +58,14 @@ pnpm run seed:local
    ```
 
 3. **配置告警通道（邮件 / 企业微信 / Telegram，可单选或多通道并行）**：
+   > 企业微信与 Telegram 支持 **三种配置方式（双轨兼容）**：
+   > - **方式 1（QuietPulse 面板直配，最省事）**：部署登录面板后，在「节点接入与告警配置」展开对应通道直接填写 Webhook URL / Bot Token / Chat ID（服务端使用基于 `SESSION_SECRET` 派生的 **AES-256-GCM** 加密存入 D1，只写不回显，后端强校验官方域名与防 SSRF 规则；随时可一键清除并回退到环境变量）。
+   > - **方式 2（Cloudflare 网页控制台，免命令行）**：登录 [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → 选中 `quietpulse` → **Settings** → **Variables and Secrets** → **Add**，类型选 **Secret** 添加并保存部署。
+   > - **方式 3（CLI 命令行）**：在 `worker/` 目录执行 `npx wrangler secret put <变量名>` 粘贴值即可。
    - **Cloudflare 原生邮件 (`cf_email`)**：在 Cloudflare 控制台开启 Email Routing 并验证外部收件邮箱，保留 `wrangler.jsonc` 中的 `send_email` 绑定，部署后在面板「节点接入与告警配置」填写发件/收件邮箱即可。
-   - **Resend / Brevo (`resend` / `brevo`)**：执行 `npx wrangler secret put RESEND_API_KEY`（或 `BREVO_API_KEY`），不改动主域名 MX 记录。
-   - **企业微信机器人 (`WECOM_WEBHOOK_URL`)**：执行 `npx wrangler secret put WECOM_WEBHOOK_URL` 粘贴群机器人 Webhook 地址，在面板勾选启用。
-   - **Telegram Bot (`TG_BOT_TOKEN` + `TG_CHAT_ID`)**：执行 `npx wrangler secret put TG_BOT_TOKEN` 与 `npx wrangler secret put TG_CHAT_ID`，在面板勾选启用（若不需要邮件，可将邮件驱动选为 `不启用邮件`）。
+   - **Resend / Brevo (`resend` / `brevo`)**：通过方式 2 或方式 3 配置 Secret `RESEND_API_KEY`（或 `BREVO_API_KEY`），不改动主域名 MX 记录。
+   - **企业微信机器人 (`WECOM_WEBHOOK_URL`)**：在面板直接加密填写群机器人 Webhook 地址，或配置 Cloudflare Secret `WECOM_WEBHOOK_URL`，勾选启用并测试。
+   - **Telegram Bot (`TG_BOT_TOKEN` + `TG_CHAT_ID`)**：在面板直接加密填写 Bot Token、Chat ID（以及可选公网 HTTPS 反代基址 `TG_API_BASE`），或配置 Cloudflare Secret，勾选启用（若不需要邮件，可将邮件驱动选为 `不启用邮件`）。
 
 4. **构建并发布上线**：
    ```bash

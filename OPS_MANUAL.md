@@ -200,6 +200,8 @@ npx wrangler secret list
 ```
 
 > **预期结果**：列表中包含 `ADMIN_PASSWORD` 和 `SESSION_SECRET`。
+>
+> **网页端等价方式**：`ADMIN_PASSWORD` 与 `SESSION_SECRET` 同样可以在 Cloudflare Dashboard（`Workers & Pages` → `quietpulse` → `Settings` → `Variables and Secrets` → `Add` → 选 **Secret**）中直接添加，无需命令行（首次部署完 Worker 后即可在网页端维护所有 Secret）。
 
 ### 2.5 配置邮件告警通道（二选一）
 
@@ -215,7 +217,9 @@ npx wrangler secret list
 
 #### 方案 B：Resend / Brevo HTTP API（可发往任意收件箱，含同域邮箱）
 
-1. 上传 API Key 到 Cloudflare Secret：
+1. 上传 API Key 到 Cloudflare Secret（以下两种方式任选其一）：
+   - **网页端（免命令行）**：登录 Cloudflare Dashboard → **Workers & Pages** → `quietpulse` → **Settings** → **Variables and Secrets** → **Add** → 类型选 **Secret** → 添加 `RESEND_API_KEY`（或 `BREVO_API_KEY`）并保存部署。
+   - **CLI 命令行**：
 
 ```powershell
 Set-Location "<PROJECT_DIR>\worker"
@@ -227,7 +231,26 @@ npx wrangler secret put RESEND_API_KEY
 
 #### 方案 C（可与邮件并行或独立使用）：企业微信群机器人 & Telegram Bot
 
-1. 上传对应 Secret 到 Cloudflare Worker（均以密文保存，前端仅展示绑定状态，绝不回传明文）：
+支持 **面板加密直配** 与 **Cloudflare Secret** 双轨兼容（面板填入后优先使用；点「清除面板凭证」可一键回退到 Cloudflare Secret），以下三种方式任选其一：
+
+1. **方式 1：直接在 QuietPulse 面板配置（免命令、即改即测，推荐）**
+   1. 登录监控面板 → 进入 **「节点接入与告警配置」** → 右侧「告警通知通道（Notifier）」。
+   2. 勾选「企业微信群机器人 Webhook」和/或「Telegram Bot 即时推送」，展开下方凭证配置区填入：
+      - 企业微信：官方 Webhook 地址（`https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...`）。
+      - Telegram：向 `@BotFather` 申请的 Bot Token、目标 Chat ID（数字 ID / `-100...` 群组 ID / `@频道名`），以及可选的公网 HTTPS 反代基址。
+   3. 点击 **保存通知设置** → **发送测试通知** 即可实时验证。
+   > **安全说明**：Webhook URL 与 Bot Token 由 Worker 基于 `SESSION_SECRET`（未配时回退 `ADMIN_PASSWORD`）派生的 **AES-256-GCM** 密钥加密后存入 D1，接口**只写不回显**（仅展示尾号掩码与来源标记），且后端强制校验企微官方域名并拦截私网/环回 SSRF 地址。建议务必按 2.4 节配置固定的 `SESSION_SECRET`，日后修改 `ADMIN_PASSWORD` 也不会导致面板密文失效。
+
+2. **方式 2：Cloudflare 网页控制台配置 Secret（免命令 / 免 `npx`）**
+   1. 登录 `https://dash.cloudflare.com/` → 左侧进入 **Workers & Pages** → 点击 `quietpulse`。
+   2. 切到 **Settings（设置）** → **Variables and Secrets（变量和机密）** → 点击 **Add（添加）**。
+   3. 类型选 **Secret（机密）**，按需添加以下条目并点击 **Deploy / Save**：
+      - `WECOM_WEBHOOK_URL`：企业微信群机器人的完整 Webhook 地址（`https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...`）。
+      - `TG_BOT_TOKEN`：向 `@BotFather` 申请的 Bot Token。
+      - `TG_CHAT_ID`：接收告警的个人或群组 Chat ID（纯数字，群组通常为负数如 `-100...`）。
+      - `TG_API_BASE`（可选，选 Text 即可）：自定义 Telegram Bot API 反向代理地址，留空默认直连 `https://api.telegram.org`。
+
+3. **方式 3：CLI 命令行（适合自动化/批量脚本）**
 
 ```powershell
 Set-Location "<PROJECT_DIR>\worker"
@@ -239,7 +262,7 @@ npx wrangler secret put TG_BOT_TOKEN
 npx wrangler secret put TG_CHAT_ID
 ```
 
-2. 在面板 **「节点接入与告警配置」** 勾选「企业微信群机器人 Webhook」和/或「Telegram Bot 即时推送」（若无需邮件可将邮件驱动选为「不启用邮件」），点击 **保存通知设置** → **发送测试通知** 即可一次验证全部已启用通道。
+配置完成后在面板 **「节点接入与告警配置」** 勾选对应通道（若无需邮件可将邮件驱动选为「不启用邮件」），点击 **保存通知设置** → **发送测试通知** 即可一次验证全部已启用通道。
 
 ### 2.6 构建双架构只读 Agent 二进制（同源托管）
 

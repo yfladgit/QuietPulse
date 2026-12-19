@@ -117,14 +117,27 @@ export interface EnrollTokenItem {
   expires_at: number;
 }
 
+export type NotifyCredentialSource = "panel" | "env" | "none";
+
 export interface NotifyBindings {
   has_cf_send_email: boolean;
   has_resend_key: boolean;
   has_brevo_key: boolean;
   has_wecom: boolean;
+  wecom_source?: NotifyCredentialSource;
+  wecom_hint?: string;
+  wecom_has_env?: boolean;
+  wecom_decrypt_error?: boolean;
   has_telegram: boolean;
   has_tg_token?: boolean;
   has_tg_chat_id?: boolean;
+  tg_token_source?: NotifyCredentialSource;
+  tg_token_hint?: string;
+  tg_token_has_env?: boolean;
+  tg_token_decrypt_error?: boolean;
+  tg_chat_id_source?: NotifyCredentialSource;
+  tg_chat_id_has_env?: boolean;
+  tg_api_base_source?: "panel" | "env" | "default";
 }
 
 export interface CronHealthInfo {
@@ -143,6 +156,8 @@ export interface SettingsResponse {
     enabled: boolean;
     wecomEnabled?: boolean;
     telegramEnabled?: boolean;
+    tgChatId?: string;
+    tgApiBase?: string;
   };
   notify_status?: {
     ready: boolean;

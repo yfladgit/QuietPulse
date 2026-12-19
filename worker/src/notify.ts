@@ -1,3 +1,4 @@
+import { decryptVaultSecret } from "./auth";
 import type { Env, EventSeverity } from "./types";
 
 export interface AlertMessage {
@@ -33,6 +34,67 @@ export interface RuntimeNotifySettings {
   enabled: boolean;
   wecomEnabled: boolean;
   telegramEnabled: boolean;
+  tgChatId: string;
+  tgApiBase: string;
+}
+
+/**
+ * Internal persistence model stored in kv_meta('notify_settings').
+ * Encrypted fields MUST NEVER be serialized into public API responses.
+ */
+export interface StoredNotifySettings extends RuntimeNotifySettings {
+  wecomWebhookEnc?: string;
+  wecomWebhookHint?: string;
+  tgBotTokenEnc?: string;
+  tgBotTokenHint?: string;
+}
+
+export type NotifyCredentialSource = "panel" | "env" | "none";
+
+export interface ResolvedNotifyCredentials {
+  wecomWebhookUrl: string;
+  wecomSource: NotifyCredentialSource;
+  wecomHint: string;
+  wecomHasEnv: boolean;
+  wecomDecryptError: boolean;
+  tgBotToken: string;
+  tgTokenSource: NotifyCredentialSource;
+  tgTokenHint: string;
+  tgTokenHasEnv: boolean;
+  tgTokenDecryptError: boolean;
+  tgChatId: string;
+  tgChatIdSource: NotifyCredentialSource;
+  tgChatIdHasEnv: boolean;
+  tgApiBase: string;
+  tgApiBaseSource: "panel" | "env" | "default";
+}
+
+export interface NotifyBindingsSnapshot {
+  has_cf_send_email: boolean;
+  has_resend_key: boolean;
+  has_brevo_key: boolean;
+  has_wecom: boolean;
+  wecom_source: NotifyCredentialSource;
+  wecom_hint: string;
+  wecom_has_env: boolean;
+  wecom_decrypt_error: boolean;
+  has_telegram: boolean;
+  has_tg_token: boolean;
+  has_tg_chat_id: boolean;
+  tg_token_source: NotifyCredentialSource;
+  tg_token_hint: string;
+  tg_token_has_env: boolean;
+  tg_token_decrypt_error: boolean;
+  tg_chat_id_source: NotifyCredentialSource;
+  tg_chat_id_has_env: boolean;
+  tg_api_base_source: "panel" | "env" | "default";
+}
+
+export interface LoadedNotifyState {
+  stored: StoredNotifySettings;
+  publicSettings: RuntimeNotifySettings;
+  credentials: ResolvedNotifyCredentials;
+  bindings: NotifyBindingsSnapshot;
 }
 
 export interface NotifyConfigStatus {
@@ -46,6 +108,139 @@ export function sanitizeEmailHeader(input: string): string {
 
 export function isValidNotifyProvider(provider: string): provider is NotifyProvider {
   return (VALID_NOTIFY_PROVIDERS as readonly string[]).includes(provider);
+}
+
+export function validateWeComWebhookUrl(
+  raw: string
+): { ok: true; value: string; hint: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { ok: false, error: "企业微信 Webhook URL 不能为空" };
+  }
+  if (trimmed.length > 512) {
+    return { ok: false, error: "企业微信 Webhook URL 长度超出限制" };
+  }
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "企业微信 Webhook URL 格式不合法" };
+  }
+  if (u.protocol !== "https:") {
+    return { ok: false, error: "企业微信 Webhook URL 必须使用 https://" };
+  }
+  if (u.username || u.password) {
+    return { ok: false, error: "企业微信 Webhook URL 不允许包含认证凭据" };
+  }
+  if (
+    u.hostname.toLowerCase() !== "qyapi.weixin.qq.com" ||
+    (u.port !== "" && u.port !== "443") ||
+    u.pathname !== "/cgi-bin/webhook/send"
+  ) {
+    return {
+      ok: false,
+      error: "仅允许官方企业微信机器人地址：https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
+    };
+  }
+  const key = (u.searchParams.get("key") || "").trim();
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(key)) {
+    return { ok: false, error: "企业微信 Webhook 缺少有效的 key 参数" };
+  }
+  return {
+    ok: true,
+    value: `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=${encodeURIComponent(key)}`,
+    hint: `...${key.slice(-4)}`,
+  };
+}
+
+export function validateTelegramBotToken(
+  raw: string
+): { ok: true; value: string; hint: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { ok: false, error: "Telegram Bot Token 不能为空" };
+  }
+  if (trimmed.length > 128 || !/^\d{5,20}:[A-Za-z0-9_-]{20,80}$/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Telegram Bot Token 格式无效（标准格式如 123456789:AAH...）",
+    };
+  }
+  return {
+    ok: true,
+    value: trimmed,
+    hint: `...${trimmed.slice(-4)}`,
+  };
+}
+
+export function validateTelegramChatId(
+  raw: string
+): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { ok: true, value: "" };
+  }
+  if (trimmed.length > 64) {
+    return { ok: false, error: "Telegram Chat ID 长度超出限制" };
+  }
+  if (!/^-?\d{5,20}$/.test(trimmed) && !/^@[A-Za-z][A-Za-z0-9_]{3,31}$/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "Telegram Chat ID 格式无效（需为数字 ID、群组负数 ID 如 -100... 或 @频道用户名）",
+    };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function isAllowedPublicProxyHost(hostname: string): boolean {
+  const h = (hostname || "").trim().toLowerCase().replace(/\.$/, "");
+  if (!h || !h.includes(".")) return false;
+  if (h.includes(":") || h.startsWith("[") || h.endsWith("]")) return false; // Disallow raw IPv6 literals
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return false; // Disallow raw IPv4 literals (anti-SSRF)
+  if (
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h.endsWith(".local") ||
+    h.endsWith(".internal") ||
+    h.endsWith(".lan") ||
+    h.endsWith(".home.arpa") ||
+    h === "metadata.google.internal"
+  ) {
+    return false;
+  }
+  return /^[a-z0-9.-]+$/.test(h);
+}
+
+export function validateTelegramApiBase(
+  raw: string
+): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { ok: true, value: "" };
+  }
+  if (trimmed.length > 256) {
+    return { ok: false, error: "Telegram API 基址长度超出限制" };
+  }
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Telegram API 基址不是合法的 URL" };
+  }
+  if (u.protocol !== "https:") {
+    return { ok: false, error: "Telegram API 基址必须使用 https://" };
+  }
+  if (u.username || u.password || u.search || u.hash) {
+    return { ok: false, error: "Telegram API 基址不能包含认证信息、查询参数或片段" };
+  }
+  if (!isAllowedPublicProxyHost(u.hostname)) {
+    return {
+      ok: false,
+      error: "Telegram API 基址仅允许公网 HTTPS 域名（禁止 IP 字面量与内网域名）",
+    };
+  }
+  const normalized = `${u.origin}${u.pathname}`.replace(/\/+$/, "");
+  return { ok: true, value: normalized };
 }
 
 export function hasWeComBinding(env: Env): boolean {
@@ -64,18 +259,33 @@ export function defaultNotifySettings(env: Env): RuntimeNotifySettings {
     enabled: true,
     wecomEnabled: hasWeComBinding(env),
     telegramEnabled: hasTelegramBinding(env),
+    tgChatId: "",
+    tgApiBase: "",
   };
 }
 
-export function mergeNotifySettings(
+export function extractPublicNotifySettings(s: StoredNotifySettings): RuntimeNotifySettings {
+  return {
+    provider: s.provider,
+    emailFrom: s.emailFrom,
+    emailTo: s.emailTo,
+    enabled: s.enabled,
+    wecomEnabled: s.wecomEnabled,
+    telegramEnabled: s.telegramEnabled,
+    tgChatId: s.tgChatId || "",
+    tgApiBase: s.tgApiBase || "",
+  };
+}
+
+export function mergeStoredNotifySettings(
   env: Env,
   rawJson?: string | null
-): RuntimeNotifySettings {
+): StoredNotifySettings {
   const defaults = defaultNotifySettings(env);
-  if (!rawJson) return defaults;
+  if (!rawJson) return { ...defaults };
   try {
-    const parsed = JSON.parse(rawJson) as Partial<RuntimeNotifySettings>;
-    return {
+    const parsed = JSON.parse(rawJson) as Partial<StoredNotifySettings>;
+    const out: StoredNotifySettings = {
       provider: (parsed.provider || defaults.provider).trim(),
       emailFrom: (parsed.emailFrom || defaults.emailFrom).trim(),
       emailTo: (parsed.emailTo ?? defaults.emailTo).trim(),
@@ -86,15 +296,184 @@ export function mergeNotifySettings(
         typeof parsed.telegramEnabled === "boolean"
           ? parsed.telegramEnabled
           : defaults.telegramEnabled,
+      tgChatId: typeof parsed.tgChatId === "string" ? parsed.tgChatId.trim() : "",
+      tgApiBase: typeof parsed.tgApiBase === "string" ? parsed.tgApiBase.trim() : "",
     };
+    if (typeof parsed.wecomWebhookEnc === "string" && parsed.wecomWebhookEnc.trim()) {
+      out.wecomWebhookEnc = parsed.wecomWebhookEnc.trim();
+      out.wecomWebhookHint =
+        typeof parsed.wecomWebhookHint === "string" ? parsed.wecomWebhookHint.trim() : "";
+    }
+    if (typeof parsed.tgBotTokenEnc === "string" && parsed.tgBotTokenEnc.trim()) {
+      out.tgBotTokenEnc = parsed.tgBotTokenEnc.trim();
+      out.tgBotTokenHint =
+        typeof parsed.tgBotTokenHint === "string" ? parsed.tgBotTokenHint.trim() : "";
+    }
+    return out;
   } catch {
-    return defaults;
+    return { ...defaults };
+  }
+}
+
+export function mergeNotifySettings(
+  env: Env,
+  rawJson?: string | null
+): RuntimeNotifySettings {
+  return extractPublicNotifySettings(mergeStoredNotifySettings(env, rawJson));
+}
+
+export function buildNotifyBindingsSnapshot(
+  env: Env,
+  creds: ResolvedNotifyCredentials
+): NotifyBindingsSnapshot {
+  const hasWecom = Boolean(creds.wecomWebhookUrl);
+  const hasTgToken = Boolean(creds.tgBotToken);
+  const hasTgChatId = Boolean(creds.tgChatId);
+  return {
+    has_cf_send_email: Boolean(env.SEND_EMAIL),
+    has_resend_key: Boolean((env.RESEND_API_KEY || "").trim()),
+    has_brevo_key: Boolean((env.BREVO_API_KEY || "").trim()),
+    has_wecom: hasWecom,
+    wecom_source: creds.wecomSource,
+    wecom_hint: creds.wecomHint,
+    wecom_has_env: creds.wecomHasEnv,
+    wecom_decrypt_error: creds.wecomDecryptError,
+    has_telegram: hasTgToken && hasTgChatId,
+    has_tg_token: hasTgToken,
+    has_tg_chat_id: hasTgChatId,
+    tg_token_source: creds.tgTokenSource,
+    tg_token_hint: creds.tgTokenHint,
+    tg_token_has_env: creds.tgTokenHasEnv,
+    tg_token_decrypt_error: creds.tgTokenDecryptError,
+    tg_chat_id_source: creds.tgChatIdSource,
+    tg_chat_id_has_env: creds.tgChatIdHasEnv,
+    tg_api_base_source: creds.tgApiBaseSource,
+  };
+}
+
+export async function resolveNotifyStateFromRaw(
+  env: Env,
+  rawJson?: string | null,
+  allowDevFallback = true
+): Promise<LoadedNotifyState> {
+  const stored = mergeStoredNotifySettings(env, rawJson);
+  const publicSettings = extractPublicNotifySettings(stored);
+
+  const envWecom = (env.WECOM_WEBHOOK_URL || "").trim();
+  const envTgToken = (env.TG_BOT_TOKEN || "").trim();
+  const envTgChatId = (env.TG_CHAT_ID || "").trim();
+  const envTgApiBase = (env.TG_API_BASE || "").trim().replace(/\/+$/, "");
+
+  let wecomWebhookUrl = "";
+  let wecomSource: NotifyCredentialSource = "none";
+  let wecomHint = "";
+  let wecomDecryptError = false;
+
+  if (stored.wecomWebhookEnc) {
+    const dec = await decryptVaultSecret(env, stored.wecomWebhookEnc, allowDevFallback);
+    if (dec.ok && dec.value.trim()) {
+      wecomWebhookUrl = dec.value.trim();
+      wecomSource = "panel";
+      wecomHint = stored.wecomWebhookHint || "";
+    } else {
+      wecomDecryptError = true;
+      if (envWecom) {
+        wecomWebhookUrl = envWecom;
+        wecomSource = "env";
+      }
+    }
+  } else if (envWecom) {
+    wecomWebhookUrl = envWecom;
+    wecomSource = "env";
+  }
+
+  let tgBotToken = "";
+  let tgTokenSource: NotifyCredentialSource = "none";
+  let tgTokenHint = "";
+  let tgTokenDecryptError = false;
+
+  if (stored.tgBotTokenEnc) {
+    const dec = await decryptVaultSecret(env, stored.tgBotTokenEnc, allowDevFallback);
+    if (dec.ok && dec.value.trim()) {
+      tgBotToken = dec.value.trim();
+      tgTokenSource = "panel";
+      tgTokenHint = stored.tgBotTokenHint || "";
+    } else {
+      tgTokenDecryptError = true;
+      if (envTgToken) {
+        tgBotToken = envTgToken;
+        tgTokenSource = "env";
+      }
+    }
+  } else if (envTgToken) {
+    tgBotToken = envTgToken;
+    tgTokenSource = "env";
+  }
+
+  let tgChatId = "";
+  let tgChatIdSource: NotifyCredentialSource = "none";
+  if (stored.tgChatId) {
+    tgChatId = stored.tgChatId;
+    tgChatIdSource = "panel";
+  } else if (envTgChatId) {
+    tgChatId = envTgChatId;
+    tgChatIdSource = "env";
+  }
+
+  let tgApiBase = "https://api.telegram.org";
+  let tgApiBaseSource: "panel" | "env" | "default" = "default";
+  if (stored.tgApiBase) {
+    tgApiBase = stored.tgApiBase.replace(/\/+$/, "");
+    tgApiBaseSource = "panel";
+  } else if (envTgApiBase) {
+    tgApiBase = envTgApiBase;
+    tgApiBaseSource = "env";
+  }
+
+  const credentials: ResolvedNotifyCredentials = {
+    wecomWebhookUrl,
+    wecomSource,
+    wecomHint,
+    wecomHasEnv: Boolean(envWecom),
+    wecomDecryptError,
+    tgBotToken,
+    tgTokenSource,
+    tgTokenHint,
+    tgTokenHasEnv: Boolean(envTgToken),
+    tgTokenDecryptError,
+    tgChatId,
+    tgChatIdSource,
+    tgChatIdHasEnv: Boolean(envTgChatId),
+    tgApiBase,
+    tgApiBaseSource,
+  };
+
+  return {
+    stored,
+    publicSettings,
+    credentials,
+    bindings: buildNotifyBindingsSnapshot(env, credentials),
+  };
+}
+
+export async function loadResolvedNotifyState(
+  env: Env,
+  allowDevFallback = true
+): Promise<LoadedNotifyState> {
+  try {
+    const row = await env.DB.prepare(
+      "SELECT value FROM kv_meta WHERE key = 'notify_settings'"
+    ).first<{ value: string }>();
+    return resolveNotifyStateFromRaw(env, row?.value, allowDevFallback);
+  } catch {
+    return resolveNotifyStateFromRaw(env, null, allowDevFallback);
   }
 }
 
 export function evaluateNotifyConfigStatus(
   cfg: RuntimeNotifySettings,
-  env: Env
+  env: Env,
+  creds?: ResolvedNotifyCredentials
 ): NotifyConfigStatus {
   if (!cfg.enabled) {
     return { ready: true, issue: "" };
@@ -125,15 +504,32 @@ export function evaluateNotifyConfigStatus(
     if (!sanitizeEmailHeader(cfg.emailFrom)) issues.push("未配置发件地址");
   }
 
-  if (cfg.wecomEnabled && !hasWeComBinding(env)) {
-    issues.push("未配置 WECOM_WEBHOOK_URL");
+  const hasWecom = creds ? Boolean(creds.wecomWebhookUrl) : hasWeComBinding(env);
+  if (cfg.wecomEnabled && !hasWecom) {
+    if (creds?.wecomDecryptError) {
+      issues.push("企业微信面板密文已失效，请重新保存");
+    } else {
+      issues.push("未配置企业微信 Webhook");
+    }
   }
   if (cfg.telegramEnabled) {
-    const hasTok = Boolean((env.TG_BOT_TOKEN || "").trim());
-    const hasChat = Boolean((env.TG_CHAT_ID || "").trim());
-    if (!hasTok && !hasChat) issues.push("未配置 TG_BOT_TOKEN / TG_CHAT_ID");
-    else if (!hasTok) issues.push("未配置 TG_BOT_TOKEN");
-    else if (!hasChat) issues.push("未配置 TG_CHAT_ID");
+    const hasTok = creds ? Boolean(creds.tgBotToken) : Boolean((env.TG_BOT_TOKEN || "").trim());
+    const hasChat = creds ? Boolean(creds.tgChatId) : Boolean((env.TG_CHAT_ID || "").trim());
+    if (!hasTok && !hasChat) {
+      issues.push(
+        creds?.tgTokenDecryptError
+          ? "Telegram 面板密文已失效且缺少 Chat ID"
+          : "未配置 Telegram Bot Token / Chat ID"
+      );
+    } else if (!hasTok) {
+      issues.push(
+        creds?.tgTokenDecryptError
+          ? "Telegram 面板密文已失效，请重新保存"
+          : "未配置 Telegram Bot Token"
+      );
+    } else if (!hasChat) {
+      issues.push("未配置 Telegram Chat ID");
+    }
   }
 
   if (issues.length > 0) {
@@ -391,13 +787,29 @@ async function sendPrimaryEmailAlert(
   }
 }
 
-async function sendWeComAlert(env: Env, msg: AlertMessage): Promise<ChannelDeliveryResult> {
-  const webhookUrl = (env.WECOM_WEBHOOK_URL || "").trim();
+async function sendWeComAlert(
+  creds: ResolvedNotifyCredentials,
+  msg: AlertMessage
+): Promise<ChannelDeliveryResult> {
+  const webhookUrl = creds.wecomWebhookUrl;
   if (!webhookUrl) {
-    return { sent: false, channel: "wecom", error: "Missing WECOM_WEBHOOK_URL secret" };
+    return {
+      sent: false,
+      channel: "wecom",
+      error: creds.wecomDecryptError
+        ? "面板加密的 WeCom Webhook 已因密钥变更失效，请在面板重新保存"
+        : "未配置企业微信 Webhook（可在面板或 Cloudflare Secret 配置）",
+    };
   }
   if (!webhookUrl.startsWith("https://")) {
     return { sent: false, channel: "wecom", error: "WECOM_WEBHOOK_URL must use https://" };
+  }
+
+  let webhookKey = "";
+  try {
+    webhookKey = new URL(webhookUrl).searchParams.get("key") || "";
+  } catch {
+    // ignore
   }
 
   try {
@@ -429,18 +841,32 @@ async function sendWeComAlert(env: Env, msg: AlertMessage): Promise<ChannelDeliv
     }
     return { sent: true, channel: "wecom" };
   } catch (err) {
-    const safeErr = (err instanceof Error ? err.message : String(err)).replace(webhookUrl, "<redacted>");
+    let safeErr = (err instanceof Error ? err.message : String(err)).replaceAll(
+      webhookUrl,
+      "<redacted>"
+    );
+    if (webhookKey) safeErr = safeErr.replaceAll(webhookKey, "<redacted>");
     return { sent: false, channel: "wecom", error: safeErr };
   }
 }
 
-async function sendTelegramAlert(env: Env, msg: AlertMessage): Promise<ChannelDeliveryResult> {
-  const token = (env.TG_BOT_TOKEN || "").trim();
-  const chatId = (env.TG_CHAT_ID || "").trim();
+async function sendTelegramAlert(
+  creds: ResolvedNotifyCredentials,
+  msg: AlertMessage
+): Promise<ChannelDeliveryResult> {
+  const token = creds.tgBotToken;
+  const chatId = creds.tgChatId;
   if (!token || !chatId) {
-    return { sent: false, channel: "telegram", error: "Missing TG_BOT_TOKEN or TG_CHAT_ID secret" };
+    return {
+      sent: false,
+      channel: "telegram",
+      error:
+        !token && creds.tgTokenDecryptError
+          ? "面板加密的 Telegram Bot Token 已因密钥变更失效，请在面板重新保存"
+          : "未配置 Telegram Bot Token 或 Chat ID（可在面板或 Cloudflare Secret 配置）",
+    };
   }
-  const apiBase = ((env.TG_API_BASE || "").trim() || "https://api.telegram.org").replace(/\/+$/, "");
+  const apiBase = (creds.tgApiBase || "https://api.telegram.org").replace(/\/+$/, "");
   if (!apiBase.startsWith("https://")) {
     return { sent: false, channel: "telegram", error: "TG_API_BASE must use https://" };
   }
@@ -481,7 +907,10 @@ async function sendTelegramAlert(env: Env, msg: AlertMessage): Promise<ChannelDe
     }
     return { sent: true, channel: "telegram" };
   } catch (err) {
-    const safeErr = (err instanceof Error ? err.message : String(err)).replaceAll(token, "<redacted>");
+    const safeErr = (err instanceof Error ? err.message : String(err)).replaceAll(
+      token,
+      "<redacted>"
+    );
     return { sent: false, channel: "telegram", error: safeErr };
   }
 }
@@ -489,14 +918,15 @@ async function sendTelegramAlert(env: Env, msg: AlertMessage): Promise<ChannelDe
 /**
  * Dispatches alert notifications across all enabled channels in parallel:
  * - Primary Email driver (cf_email / resend / brevo / console / none)
- * - Phase 2 IM channels: WeCom Robot Webhook & Telegram Bot API
+ * - Phase 2 IM channels: WeCom Robot Webhook & Telegram Bot API (Panel AES-GCM Vault + Worker Secret dual-track)
  */
 export async function dispatchAlert(
   env: Env,
   msg: AlertMessage,
   forceSend = false
 ): Promise<NotifyResult> {
-  const cfg = await loadRuntimeNotifySettings(env);
+  const state = await loadResolvedNotifyState(env, true);
+  const cfg = state.publicSettings;
   if (!cfg.enabled && !forceSend) {
     return { sent: false, channel: "disabled" };
   }
@@ -509,10 +939,10 @@ export async function dispatchAlert(
     tasks.push(sendPrimaryEmailAlert(env, cfg, msg, bodyText));
   }
   if (cfg.wecomEnabled) {
-    tasks.push(sendWeComAlert(env, msg));
+    tasks.push(sendWeComAlert(state.credentials, msg));
   }
   if (cfg.telegramEnabled) {
-    tasks.push(sendTelegramAlert(env, msg));
+    tasks.push(sendTelegramAlert(state.credentials, msg));
   }
 
   if (tasks.length === 0) {

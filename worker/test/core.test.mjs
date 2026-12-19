@@ -1328,3 +1328,212 @@ test("Phase 2: WeCom Webhook & Telegram Bot support parallel fan-out, pure-IM mo
     globalThis.fetch = origFetch;
   }
 });
+
+test("Phase 2 Vault: panel AES-256-GCM encrypted IM credentials, write-only non-leak, dual-track fallback, key rotation & anti-SSRF", async () => {
+  const db = createTestD1();
+  const wecomKey = "panel-wecom-secret-key-8f3a";
+  const wecomUrl = `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=${wecomKey}`;
+  const tgToken = "123456789:AAH_panel_secret_bot_token_x9y0";
+  const tgChatId = "-100888777666";
+  const tgProxy = "https://tg-proxy.example.com/";
+
+  const envNoMaster = { DB: db, ALERT_EMAIL_PROVIDER: "none" };
+  // 1. Fail-closed (503) on non-local HTTPS request when neither SESSION_SECRET nor ADMIN_PASSWORD is set
+  const fail503 = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({ wecomWebhookUrl: wecomUrl }),
+    }),
+    envNoMaster
+  );
+  assert.equal(fail503.status, 503);
+
+  const env = {
+    DB: db,
+    SESSION_SECRET: "vault-master-secret-alpha-0123456789",
+    ADMIN_PASSWORD: "admin-password-prod",
+    ALERT_EMAIL_PROVIDER: "none",
+  };
+
+  // 2. Anti-SSRF and strict format validation
+  const badCases = [
+    { wecomWebhookUrl: "https://evil.example.com/cgi-bin/webhook/send?key=12345678" },
+    { wecomWebhookUrl: "http://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=12345678" },
+    { wecomWebhookUrl: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=short" },
+    { tgBotToken: "invalid-token" },
+    { tgBotToken: "123456789:../../evil/path/injection/0123456789" },
+    { tgChatId: "not-a-valid-chat" },
+    { tgApiBase: "http://tg-proxy.example.com" },
+    { tgApiBase: "https://127.0.0.1" },
+    { tgApiBase: "https://169.254.169.254" },
+    { tgApiBase: "https://[::1]" },
+    { tgApiBase: "https://localhost" },
+    { tgApiBase: "https://metadata.google.internal" },
+    { tgApiBase: "https://user:pass@tg-proxy.example.com" },
+  ];
+  for (const bad of badCases) {
+    const r = await api.handlePutSettings(
+      new Request("https://pulse.example.com/api/v1/settings", {
+        method: "PUT",
+        body: JSON.stringify(bad),
+      }),
+      env
+    );
+    assert.equal(r.status, 400, `expected 400 for invalid payload ${JSON.stringify(bad)}`);
+  }
+
+  // 3. Save encrypted WeCom & Telegram credentials via panel (zero env IM secrets set)
+  const putResp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: true,
+        provider: "none",
+        wecomEnabled: true,
+        telegramEnabled: true,
+        wecomWebhookUrl: wecomUrl,
+        tgBotToken: tgToken,
+        tgChatId,
+        tgApiBase: tgProxy,
+      }),
+    }),
+    env
+  );
+  assert.equal(putResp.status, 200);
+  const putRaw = await putResp.text();
+  const putJson = JSON.parse(putRaw);
+  assert.equal(putJson.ok, true);
+  assert.equal(putJson.notify_status.ready, true);
+  assert.equal(putJson.bindings.has_wecom, true);
+  assert.equal(putJson.bindings.wecom_source, "panel");
+  assert.equal(putJson.bindings.wecom_hint, "...8f3a");
+  assert.equal(putJson.bindings.has_telegram, true);
+  assert.equal(putJson.bindings.tg_token_source, "panel");
+  assert.equal(putJson.bindings.tg_token_hint, "...x9y0");
+  assert.equal(putJson.bindings.tg_chat_id_source, "panel");
+  assert.equal(putJson.bindings.tg_api_base_source, "panel");
+  assert.equal(putJson.notify.tgChatId, tgChatId);
+  assert.equal(putJson.notify.tgApiBase, "https://tg-proxy.example.com");
+
+  // 4. Verify raw D1 row is encrypted (no plaintext key/token in SQLite!)
+  const metaRow = await db.prepare("SELECT value FROM kv_meta WHERE key = 'notify_settings'").first();
+  assert.ok(metaRow && typeof metaRow.value === "string");
+  assert.ok(!metaRow.value.includes(wecomKey), "D1 must NOT store plaintext WeCom key");
+  assert.ok(!metaRow.value.includes(tgToken), "D1 must NOT store plaintext Telegram token");
+  const storedJson = JSON.parse(metaRow.value);
+  assert.ok(storedJson.wecomWebhookEnc.startsWith("v1:"));
+  assert.ok(storedJson.tgBotTokenEnc.startsWith("v1:"));
+
+  // 5. Verify GET /settings, PUT /settings, and GET /overview NEVER leak plaintext OR ciphertext
+  const getRaw = await (await api.handleGetSettings(env, new Request("https://pulse.example.com/api/v1/settings"))).text();
+  const ovRaw = await (await api.handleOverview(env, new Request("https://pulse.example.com/api/v1/overview"))).text();
+  for (const blob of [putRaw, getRaw, ovRaw]) {
+    assert.ok(!blob.includes(wecomKey), "API response must never leak WeCom key");
+    assert.ok(!blob.includes(tgToken), "API response must never leak Telegram token");
+    assert.ok(!blob.includes("wecomWebhookEnc"), "API response must never expose ciphertext field");
+    assert.ok(!blob.includes("tgBotTokenEnc"), "API response must never expose ciphertext field");
+  }
+  const ovJson = JSON.parse(ovRaw);
+  assert.equal(ovJson.notify_summary.config_ready, true);
+  assert.equal(ovJson.notify_summary.wecom_reserved, true);
+  assert.equal(ovJson.notify_summary.telegram_reserved, true);
+
+  // 6. Updating unrelated field with blank secret inputs preserves encrypted credentials
+  const keepResp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        emailTo: "ops@example.com",
+        wecomWebhookUrl: "",
+        tgBotToken: "",
+      }),
+    }),
+    env
+  );
+  assert.equal(keepResp.status, 200);
+  const keepJson = await keepResp.json();
+  assert.equal(keepJson.bindings.wecom_source, "panel");
+  assert.equal(keepJson.bindings.tg_token_source, "panel");
+
+  // 7. dispatchAlert decrypts and delivers via panel WeCom + custom TG proxy
+  const sentUrls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    sentUrls.push(String(url));
+    if (String(url).includes("qyapi.weixin.qq.com")) {
+      return new Response(JSON.stringify({ errcode: 0, errmsg: "ok" }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  try {
+    const res = await notify.dispatchAlert(
+      env,
+      {
+        serverId: "edge-01",
+        serverName: "Edge Node",
+        severity: "info",
+        subject: "[自检] 面板加密凭证测试",
+        summary: "测试加密存储投递",
+        details: [],
+        occurredAtSec: 1797678200,
+      },
+      true
+    );
+    assert.equal(res.sent, true);
+    assert.equal(res.channel, "wecom+telegram");
+    assert.ok(sentUrls.includes(wecomUrl));
+    assert.ok(sentUrls.includes(`https://tg-proxy.example.com/bot${tgToken}/sendMessage`));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 8. Dual-track precedence (panel overrides env) + clear falls back cleanly to env
+  const envWithFallback = {
+    ...env,
+    WECOM_WEBHOOK_URL: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=env-fallback-key-1111",
+    TG_BOT_TOKEN: "999999999:AAH_env_fallback_token_2222",
+    TG_CHAT_ID: "-100111222333",
+  };
+  const dualGet = await (await api.handleGetSettings(envWithFallback)).json();
+  assert.equal(dualGet.bindings.wecom_source, "panel");
+  assert.equal(dualGet.bindings.wecom_has_env, true);
+  assert.equal(dualGet.bindings.tg_token_source, "panel");
+  assert.equal(dualGet.bindings.tg_token_has_env, true);
+
+  const clearResp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        clearWecomWebhook: true,
+        clearTgBotToken: true,
+        clearTgChatId: true,
+        tgApiBase: "",
+      }),
+    }),
+    envWithFallback
+  );
+  assert.equal(clearResp.status, 200);
+  const clearJson = await clearResp.json();
+  assert.equal(clearJson.bindings.wecom_source, "env");
+  assert.equal(clearJson.bindings.has_wecom, true);
+  assert.equal(clearJson.bindings.tg_token_source, "env");
+  assert.equal(clearJson.bindings.tg_chat_id_source, "env");
+  assert.equal(clearJson.bindings.tg_api_base_source, "default");
+  assert.equal(clearJson.bindings.has_telegram, true);
+
+  // 9. Key rotation detection: re-save with secret A, read/dispatch with secret B -> surfaces decrypt error cleanly
+  await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({ wecomWebhookUrl: wecomUrl, tgBotToken: tgToken, tgChatId }),
+    }),
+    env
+  );
+  const rotatedEnv = { ...env, SESSION_SECRET: "vault-master-secret-rotated-beta" };
+  const rotGet = await (await api.handleGetSettings(rotatedEnv)).json();
+  assert.equal(rotGet.bindings.wecom_decrypt_error, true);
+  assert.equal(rotGet.bindings.tg_token_decrypt_error, true);
+  assert.equal(rotGet.bindings.has_wecom, false);
+  assert.equal(rotGet.bindings.has_telegram, false);
+  assert.equal(rotGet.notify_status.ready, false);
+});

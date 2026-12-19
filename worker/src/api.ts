@@ -3,7 +3,9 @@ import {
   clearLoginFailures,
   clearSessionCookie,
   createSessionCookie,
+  encryptVaultSecret,
   getClientIp,
+  hasVaultMasterKey,
   isAdminPasswordConfigured,
   isLocalRequest,
   isUsingDefaultDevPassword,
@@ -21,12 +23,15 @@ import {
 import {
   dispatchAlert,
   evaluateNotifyConfigStatus,
-  hasTelegramBinding,
-  hasWeComBinding,
   isValidNotifyProvider,
-  loadRuntimeNotifySettings,
-  mergeNotifySettings,
+  loadResolvedNotifyState,
+  resolveNotifyStateFromRaw,
   sanitizeEmailHeader,
+  validateTelegramApiBase,
+  validateTelegramBotToken,
+  validateTelegramChatId,
+  validateWeComWebhookUrl,
+  type StoredNotifySettings,
 } from "./notify";
 import type { BillingMode, Env, ServerRow, SparkPoint } from "./types";
 
@@ -237,14 +242,16 @@ export function handleAuthLogout(req: Request): Response {
 
 export async function handleOverview(env: Env, req?: Request): Promise<Response> {
   const nowSec = Math.floor(Date.now() / 1000);
+  const allowDevKey = req ? isLocalRequest(req) : true;
   // Read ONLY `servers` + `kv_meta(notify_settings)` — avoids scanning `events` on every 30s dashboard poll
-  const [srvRes, notifySettings] = await Promise.all([
+  const [srvRes, notifyState] = await Promise.all([
     env.DB.prepare("SELECT * FROM servers ORDER BY sort_order ASC, created_at ASC").all<ServerRow>(),
-    loadRuntimeNotifySettings(env),
+    loadResolvedNotifyState(env, allowDevKey),
   ]);
 
   const servers = srvRes.results.map((s) => serializeServerForClient(s, nowSec));
-  const notifyStatus = evaluateNotifyConfigStatus(notifySettings, env);
+  const notifySettings = notifyState.publicSettings;
+  const notifyStatus = evaluateNotifyConfigStatus(notifySettings, env, notifyState.credentials);
 
   // Estimate steady-state daily D1 Free-tier consumption (post-0004 PK-only time-series tables):
   // - Writes: per report (1 metrics_raw + 1 servers) + daily raw purge (1) + hourly 4h-window rollup & hourly purge (120/node) + meta (25)
@@ -273,8 +280,8 @@ export async function handleOverview(env: Env, req?: Request): Promise<Response>
       telegram_enabled: notifySettings.telegramEnabled,
       config_ready: notifyStatus.ready,
       config_issue: notifyStatus.issue,
-      wecom_reserved: hasWeComBinding(env),
-      telegram_reserved: hasTelegramBinding(env),
+      wecom_reserved: notifyState.bindings.has_wecom,
+      telegram_reserved: notifyState.bindings.has_telegram,
     },
     d1_budget_estimate: {
       daily_writes: estDailyWrites,
@@ -878,32 +885,29 @@ export async function handleDeleteServer(serverId: string, env: Env): Promise<Re
   return Response.json({ ok: true });
 }
 
-export async function handleGetSettings(env: Env): Promise<Response> {
+export async function handleGetSettings(env: Env, req?: Request): Promise<Response> {
+  const allowDevKey = req ? isLocalRequest(req) : true;
   // Single kv_meta roundtrip for both notify settings and Cron health cursors
   const metaRows = await env.DB.prepare(
     "SELECT key, value, updated_at FROM kv_meta WHERE key IN ('notify_settings', 'last_hourly_rollup', 'last_daily_maint')"
   ).all<{ key: string; value: string; updated_at: number }>();
 
   const metaMap = new Map(metaRows.results.map((r) => [r.key, r]));
-  const cfg = mergeNotifySettings(env, metaMap.get("notify_settings")?.value);
+  const state = await resolveNotifyStateFromRaw(
+    env,
+    metaMap.get("notify_settings")?.value,
+    allowDevKey
+  );
 
   const hourlyRow = metaMap.get("last_hourly_rollup");
   const dailyRow = metaMap.get("last_daily_maint");
-  const notifyStatus = evaluateNotifyConfigStatus(cfg, env);
+  const notifyStatus = evaluateNotifyConfigStatus(state.publicSettings, env, state.credentials);
 
   return Response.json({
     ok: true,
-    notify: cfg,
+    notify: state.publicSettings,
     notify_status: notifyStatus,
-    bindings: {
-      has_cf_send_email: Boolean(env.SEND_EMAIL),
-      has_resend_key: Boolean((env.RESEND_API_KEY || "").trim()),
-      has_brevo_key: Boolean((env.BREVO_API_KEY || "").trim()),
-      has_wecom: hasWeComBinding(env),
-      has_telegram: hasTelegramBinding(env),
-      has_tg_token: Boolean((env.TG_BOT_TOKEN || "").trim()),
-      has_tg_chat_id: Boolean((env.TG_CHAT_ID || "").trim()),
-    },
+    bindings: state.bindings,
     cron_health: {
       last_hourly_rollup: Number(hourlyRow?.value || "0") || 0,
       last_hourly_updated_at: Number(hourlyRow?.updated_at || "0") || 0,
@@ -925,8 +929,18 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     enabled?: unknown;
     wecomEnabled?: unknown;
     telegramEnabled?: unknown;
+    wecomWebhookUrl?: unknown;
+    clearWecomWebhook?: unknown;
+    tgBotToken?: unknown;
+    clearTgBotToken?: unknown;
+    tgChatId?: unknown;
+    clearTgChatId?: unknown;
+    tgApiBase?: unknown;
   };
-  const cur = await loadRuntimeNotifySettings(env);
+  const allowDevKey = isLocalRequest(req);
+  const curState = await loadResolvedNotifyState(env, allowDevKey);
+  const cur = curState.stored;
+
   const nextProvider = (
     body.provider !== undefined
       ? typeof body.provider === "string"
@@ -954,7 +968,87 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     return Response.json({ ok: false, error: "接收告警邮箱格式不正确" }, { status: 400 });
   }
 
-  const next = {
+  // Telegram Chat ID (optional panel override; clearable to fall back to Worker Secret)
+  let nextTgChatId = cur.tgChatId || "";
+  if (body.clearTgChatId === true) {
+    nextTgChatId = "";
+  } else if (body.tgChatId !== undefined) {
+    if (typeof body.tgChatId !== "string") {
+      return Response.json({ ok: false, error: "Telegram Chat ID 必须是字符串" }, { status: 400 });
+    }
+    const chatRes = validateTelegramChatId(body.tgChatId);
+    if (!chatRes.ok) {
+      return Response.json({ ok: false, error: chatRes.error }, { status: 400 });
+    }
+    nextTgChatId = chatRes.value;
+  }
+
+  // Optional custom Telegram API proxy base URL
+  let nextTgApiBase = cur.tgApiBase || "";
+  if (body.tgApiBase !== undefined) {
+    if (typeof body.tgApiBase !== "string") {
+      return Response.json({ ok: false, error: "Telegram API 基址必须是字符串" }, { status: 400 });
+    }
+    const baseRes = validateTelegramApiBase(body.tgApiBase);
+    if (!baseRes.ok) {
+      return Response.json({ ok: false, error: baseRes.error }, { status: 400 });
+    }
+    nextTgApiBase = baseRes.value;
+  }
+
+  // Write-only encrypted WeCom Webhook URL
+  let nextWecomEnc = cur.wecomWebhookEnc;
+  let nextWecomHint = cur.wecomWebhookHint;
+  if (body.clearWecomWebhook === true) {
+    nextWecomEnc = undefined;
+    nextWecomHint = undefined;
+  } else if (body.wecomWebhookUrl !== undefined) {
+    if (typeof body.wecomWebhookUrl !== "string") {
+      return Response.json({ ok: false, error: "企业微信 Webhook URL 必须是字符串" }, { status: 400 });
+    }
+    if (body.wecomWebhookUrl.trim() !== "") {
+      const wecomRes = validateWeComWebhookUrl(body.wecomWebhookUrl);
+      if (!wecomRes.ok) {
+        return Response.json({ ok: false, error: wecomRes.error }, { status: 400 });
+      }
+      if (!hasVaultMasterKey(env, allowDevKey)) {
+        return Response.json(
+          { ok: false, error: "服务端未配置 SESSION_SECRET 或 ADMIN_PASSWORD，无法加密保存面板凭证" },
+          { status: 503 }
+        );
+      }
+      nextWecomEnc = await encryptVaultSecret(env, wecomRes.value, allowDevKey);
+      nextWecomHint = wecomRes.hint;
+    }
+  }
+
+  // Write-only encrypted Telegram Bot Token
+  let nextTgTokenEnc = cur.tgBotTokenEnc;
+  let nextTgTokenHint = cur.tgBotTokenHint;
+  if (body.clearTgBotToken === true) {
+    nextTgTokenEnc = undefined;
+    nextTgTokenHint = undefined;
+  } else if (body.tgBotToken !== undefined) {
+    if (typeof body.tgBotToken !== "string") {
+      return Response.json({ ok: false, error: "Telegram Bot Token 必须是字符串" }, { status: 400 });
+    }
+    if (body.tgBotToken.trim() !== "") {
+      const tokenRes = validateTelegramBotToken(body.tgBotToken);
+      if (!tokenRes.ok) {
+        return Response.json({ ok: false, error: tokenRes.error }, { status: 400 });
+      }
+      if (!hasVaultMasterKey(env, allowDevKey)) {
+        return Response.json(
+          { ok: false, error: "服务端未配置 SESSION_SECRET 或 ADMIN_PASSWORD，无法加密保存面板凭证" },
+          { status: 503 }
+        );
+      }
+      nextTgTokenEnc = await encryptVaultSecret(env, tokenRes.value, allowDevKey);
+      nextTgTokenHint = tokenRes.hint;
+    }
+  }
+
+  const nextStored: StoredNotifySettings = {
     provider: nextProvider,
     emailFrom: nextEmailFrom,
     emailTo: nextEmailTo,
@@ -962,19 +1056,28 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     wecomEnabled: typeof body.wecomEnabled === "boolean" ? body.wecomEnabled : cur.wecomEnabled,
     telegramEnabled:
       typeof body.telegramEnabled === "boolean" ? body.telegramEnabled : cur.telegramEnabled,
+    tgChatId: nextTgChatId,
+    tgApiBase: nextTgApiBase,
+    ...(nextWecomEnc ? { wecomWebhookEnc: nextWecomEnc, wecomWebhookHint: nextWecomHint || "" } : {}),
+    ...(nextTgTokenEnc ? { tgBotTokenEnc: nextTgTokenEnc, tgBotTokenHint: nextTgTokenHint || "" } : {}),
   };
+
+  const serialized = JSON.stringify(nextStored);
   const nowSec = Math.floor(Date.now() / 1000);
 
   await env.DB.prepare(
     "INSERT OR REPLACE INTO kv_meta (key, value, updated_at) VALUES ('notify_settings', ?, ?)"
   )
-    .bind(JSON.stringify(next), nowSec)
+    .bind(serialized, nowSec)
     .run();
+
+  const nextState = await resolveNotifyStateFromRaw(env, serialized, allowDevKey);
 
   return Response.json({
     ok: true,
-    notify: next,
-    notify_status: evaluateNotifyConfigStatus(next, env),
+    notify: nextState.publicSettings,
+    notify_status: evaluateNotifyConfigStatus(nextState.publicSettings, env, nextState.credentials),
+    bindings: nextState.bindings,
   });
 }
 

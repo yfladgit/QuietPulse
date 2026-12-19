@@ -1032,6 +1032,16 @@ function renderEnrollSection(): void {
     .join("");
 }
 
+function resetSecretVisibility(inputId: string): void {
+  const input = document.getElementById(inputId) as HTMLInputElement | null;
+  if (input) input.type = "password";
+  const btn = document.querySelector<HTMLButtonElement>(`[data-toggle-secret="${inputId}"]`);
+  if (btn) {
+    btn.setAttribute("aria-pressed", "false");
+    btn.textContent = "显示";
+  }
+}
+
 function renderNotifyBindingWarning(): void {
   const warnEl = $("notify-binding-warn");
   const enabled = ($("cfg-notify-enabled") as HTMLInputElement).checked;
@@ -1040,20 +1050,90 @@ function renderNotifyBindingWarning(): void {
   const emailTo = ($("cfg-notify-to") as HTMLInputElement).value.trim();
   const wecomEnabled = ($("cfg-notify-wecom") as HTMLInputElement).checked;
   const telegramEnabled = ($("cfg-notify-telegram") as HTMLInputElement).checked;
+  const draftWecomUrl = ($("cfg-wecom-url") as HTMLInputElement).value.trim();
+  const draftTgToken = ($("cfg-tg-token") as HTMLInputElement).value.trim();
+  const draftTgChatId = ($("cfg-tg-chat-id") as HTMLInputElement).value.trim();
 
   const wecomTag = $("tag-wecom-status");
   const tgTag = $("tag-tg-status");
+  const wecomVaultBar = $("wecom-vault-bar");
+  const wecomVaultNote = $("wecom-vault-note");
+  const tgVaultBar = $("tg-vault-bar");
+  const tgVaultNote = $("tg-vault-note");
+  const tgChatInput = $("cfg-tg-chat-id") as HTMLInputElement;
+
   if (cachedBindings) {
-    wecomTag.textContent = cachedBindings.has_wecom ? "✓ Secret 已绑定" : "未配置 WECOM_WEBHOOK_URL";
-    wecomTag.classList.toggle("qp-tag-ok", cachedBindings.has_wecom);
-    tgTag.textContent = cachedBindings.has_telegram
-      ? "✓ Secret 已绑定"
-      : !cachedBindings.has_tg_token && !cachedBindings.has_tg_chat_id
-        ? "未配置 TG_BOT_TOKEN / TG_CHAT_ID"
-        : !cachedBindings.has_tg_token
-          ? "缺少 TG_BOT_TOKEN"
-          : "缺少 TG_CHAT_ID";
-    tgTag.classList.toggle("qp-tag-ok", cachedBindings.has_telegram);
+    const b = cachedBindings;
+
+    // 1. WeCom badge + vault status bar
+    wecomTag.classList.remove("qp-tag-ok", "qp-tag-warn");
+    if (b.wecom_decrypt_error && !b.has_wecom) {
+      wecomTag.textContent = "⚠ 面板密文失效";
+      wecomTag.classList.add("qp-tag-warn");
+    } else if (b.has_wecom) {
+      wecomTag.textContent =
+        b.wecom_source === "panel"
+          ? `✓ 面板加密 (${b.wecom_hint || "已存"})`
+          : "✓ 环境变量 Secret";
+      wecomTag.classList.add("qp-tag-ok");
+    } else {
+      wecomTag.textContent = "未配置";
+    }
+
+    const showWecomVault = b.wecom_source === "panel" || Boolean(b.wecom_decrypt_error);
+    wecomVaultBar.hidden = !showWecomVault;
+    if (showWecomVault) {
+      const fallbackNote = b.wecom_has_env ? "（清除后将回退到 CF Secret）" : "";
+      wecomVaultNote.textContent = b.wecom_decrypt_error
+        ? `⚠ 面板密文因密钥变更无法解密，请重新保存或清除${fallbackNote}`
+        : `面板加密存储：${b.wecom_hint || "已保存"}${fallbackNote}`;
+    }
+
+    // 2. Telegram badge + vault status bar
+    tgTag.classList.remove("qp-tag-ok", "qp-tag-warn");
+    if (b.tg_token_decrypt_error && !b.has_tg_token) {
+      tgTag.textContent = "⚠ 面板密文失效";
+      tgTag.classList.add("qp-tag-warn");
+    } else if (b.has_telegram) {
+      const tokSrc = b.tg_token_source || "env";
+      const chatSrc = b.tg_chat_id_source || "env";
+      if (tokSrc === "panel" && chatSrc === "panel") {
+        tgTag.textContent = `✓ 面板加密 (${b.tg_token_hint || "已存"})`;
+      } else if (tokSrc === "env" && chatSrc === "env") {
+        tgTag.textContent = "✓ 环境变量 Secret";
+      } else {
+        tgTag.textContent = "✓ 面板 + 环境变量";
+      }
+      tgTag.classList.add("qp-tag-ok");
+    } else if (!b.has_tg_token && !b.has_tg_chat_id) {
+      tgTag.textContent = "未配置";
+    } else if (!b.has_tg_token) {
+      tgTag.textContent = "缺少 Bot Token";
+    } else {
+      tgTag.textContent = "缺少 Chat ID";
+    }
+
+    tgChatInput.placeholder =
+      b.tg_chat_id_source === "env"
+        ? "已由 Cloudflare Secret 提供（留空沿用）"
+        : "-1001234567890";
+
+    const hasTgPanelVault =
+      b.tg_token_source === "panel" ||
+      b.tg_chat_id_source === "panel" ||
+      b.tg_api_base_source === "panel" ||
+      Boolean(b.tg_token_decrypt_error);
+    tgVaultBar.hidden = !hasTgPanelVault;
+    if (hasTgPanelVault) {
+      const parts: string[] = [];
+      if (b.tg_token_decrypt_error) parts.push("⚠ Token 密文失效");
+      else if (b.tg_token_source === "panel") parts.push(`Token ${b.tg_token_hint || "已加密"}`);
+      if (b.tg_chat_id_source === "panel") parts.push("Chat ID 已保存");
+      if (b.tg_api_base_source === "panel") parts.push("反代地址已保存");
+      const fallbackNote =
+        b.tg_token_has_env || b.tg_chat_id_has_env ? "（清除后将回退到 CF Secret）" : "";
+      tgVaultNote.textContent = `面板存储：${parts.join(" · ")}${fallbackNote}`;
+    }
   }
 
   if (!enabled) {
@@ -1071,9 +1151,9 @@ function renderNotifyBindingWarning(): void {
       if (provider === "cf_email" && !cachedBindings.has_cf_send_email) {
         issues.push("Worker 尚未配置 SEND_EMAIL 绑定（请在 wrangler.jsonc 添加 send_email 并重新部署）");
       } else if (provider === "resend" && !cachedBindings.has_resend_key) {
-        issues.push("未检测到 RESEND_API_KEY Secret（请执行 npx wrangler secret put RESEND_API_KEY）");
+        issues.push("未检测到 RESEND_API_KEY Secret（可在 Cloudflare 控制台 Variables and Secrets 或 wrangler secret put 添加）");
       } else if (provider === "brevo" && !cachedBindings.has_brevo_key) {
-        issues.push("未检测到 BREVO_API_KEY Secret（请执行 npx wrangler secret put BREVO_API_KEY）");
+        issues.push("未检测到 BREVO_API_KEY Secret（可在 Cloudflare 控制台 Variables and Secrets 或 wrangler secret put 添加）");
       }
     }
     if (!emailTo) {
@@ -1084,11 +1164,28 @@ function renderNotifyBindingWarning(): void {
     }
   }
 
-  if (wecomEnabled && cachedBindings && !cachedBindings.has_wecom) {
-    issues.push("已勾选企业微信但未绑定 Secret（请执行 npx wrangler secret put WECOM_WEBHOOK_URL）");
+  if (wecomEnabled && cachedBindings && !cachedBindings.has_wecom && !draftWecomUrl) {
+    issues.push(
+      cachedBindings.wecom_decrypt_error
+        ? "企业微信面板密文已因密钥变更失效，请展开重新填写 Webhook 并保存"
+        : "已勾选企业微信但尚未配置 Webhook（可在下方展开面板加密配置，或在 Cloudflare 控制台添加 WECOM_WEBHOOK_URL）"
+    );
   }
-  if (telegramEnabled && cachedBindings && !cachedBindings.has_telegram) {
-    issues.push("已勾选 Telegram 但缺少 Secret（请执行 npx wrangler secret put TG_BOT_TOKEN 与 TG_CHAT_ID）");
+  if (telegramEnabled && cachedBindings) {
+    const hasTokEffective = Boolean(cachedBindings.has_tg_token) || Boolean(draftTgToken);
+    const hasChatEffective =
+      Boolean(cachedBindings.tg_chat_id_has_env) || Boolean(draftTgChatId);
+    if (!hasTokEffective && !hasChatEffective) {
+      issues.push("已勾选 Telegram 但尚未配置 Bot Token 与 Chat ID（可在下方展开面板加密配置，或在 Cloudflare 控制台添加 Secret）");
+    } else if (!hasTokEffective) {
+      issues.push(
+        cachedBindings.tg_token_decrypt_error
+          ? "Telegram 面板 Bot Token 密文已失效，请展开重新填写并保存"
+          : "已勾选 Telegram 但缺少 Bot Token（可在下方展开填写或配置 TG_BOT_TOKEN Secret）"
+      );
+    } else if (!hasChatEffective) {
+      issues.push("已勾选 Telegram 但缺少目标 Chat ID（可在下方展开填写或配置 TG_CHAT_ID Secret）");
+    }
   }
 
   if (issues.length === 0) {
@@ -1138,6 +1235,28 @@ async function loadNotifySettingsForm(): Promise<void> {
     ($("cfg-notify-to") as HTMLInputElement).value = data.notify.emailTo || "";
     ($("cfg-notify-wecom") as HTMLInputElement).checked = Boolean(data.notify.wecomEnabled);
     ($("cfg-notify-telegram") as HTMLInputElement).checked = Boolean(data.notify.telegramEnabled);
+    ($("cfg-wecom-url") as HTMLInputElement).value = "";
+    ($("cfg-tg-token") as HTMLInputElement).value = "";
+    ($("cfg-tg-chat-id") as HTMLInputElement).value = data.notify.tgChatId || "";
+    ($("cfg-tg-api-base") as HTMLInputElement).value = data.notify.tgApiBase || "";
+    resetSecretVisibility("cfg-wecom-url");
+    resetSecretVisibility("cfg-tg-token");
+
+    // Auto-expand details drawer if user enabled channel without credentials or decrypt error occurred
+    if (
+      cachedBindings &&
+      ((data.notify.wecomEnabled && !cachedBindings.has_wecom) || cachedBindings.wecom_decrypt_error)
+    ) {
+      ($("wecom-cred-details") as HTMLDetailsElement).open = true;
+    }
+    if (
+      cachedBindings &&
+      ((data.notify.telegramEnabled && !cachedBindings.has_telegram) ||
+        cachedBindings.tg_token_decrypt_error)
+    ) {
+      ($("tg-cred-details") as HTMLDetailsElement).open = true;
+    }
+
     renderNotifyBindingWarning();
     renderCronHealth(data.cron_health);
   } catch {
@@ -1694,35 +1813,165 @@ async function bootstrap(): Promise<void> {
     "cfg-notify-to",
     "cfg-notify-wecom",
     "cfg-notify-telegram",
+    "cfg-wecom-url",
+    "cfg-tg-token",
+    "cfg-tg-chat-id",
+    "cfg-tg-api-base",
   ].forEach((id) => {
     const el = $(id);
     el.addEventListener("change", renderNotifyBindingWarning);
     el.addEventListener("input", renderNotifyBindingWarning);
   });
 
+  // Auto-open credential panel when toggling on an unconfigured IM channel
+  $("cfg-notify-wecom").addEventListener("change", () => {
+    const checked = ($("cfg-notify-wecom") as HTMLInputElement).checked;
+    if (checked && cachedBindings && !cachedBindings.has_wecom) {
+      ($("wecom-cred-details") as HTMLDetailsElement).open = true;
+    }
+  });
+  $("cfg-notify-telegram").addEventListener("change", () => {
+    const checked = ($("cfg-notify-telegram") as HTMLInputElement).checked;
+    if (checked && cachedBindings && !cachedBindings.has_telegram) {
+      ($("tg-cred-details") as HTMLDetailsElement).open = true;
+    }
+  });
+
+  // Accessible show/hide toggles for write-only secret inputs
+  document.querySelectorAll<HTMLButtonElement>("[data-toggle-secret]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.toggleSecret;
+      if (!targetId) return;
+      const input = document.getElementById(targetId) as HTMLInputElement | null;
+      if (!input) return;
+      const showing = input.type === "text";
+      input.type = showing ? "password" : "text";
+      btn.setAttribute("aria-pressed", String(!showing));
+      btn.textContent = showing ? "显示" : "隐藏";
+    });
+  });
+
+  // Clear panel-encrypted WeCom credential (falls back to Cloudflare Secret if present)
+  $("btn-clear-wecom").addEventListener("click", async () => {
+    const fallbackMsg = cachedBindings?.wecom_has_env
+      ? "清除后将自动回退使用 Cloudflare 环境变量中的 WECOM_WEBHOOK_URL。"
+      : "清除后需重新填写或配置 Cloudflare Secret 才能继续推送企业微信告警。";
+    if (!window.confirm(`确定要清除面板中加密保存的企业微信 Webhook 吗？\n${fallbackMsg}`)) return;
+
+    const note = $("notify-msg");
+    const resp = await fetch("/api/v1/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clearWecomWebhook: true }),
+    });
+    const res = (await resp.json().catch(() => ({ ok: false }))) as SettingsResponse & {
+      error?: string;
+    };
+    note.hidden = false;
+    if (resp.ok && res.ok) {
+      if (res.bindings) cachedBindings = res.bindings;
+      ($("cfg-wecom-url") as HTMLInputElement).value = "";
+      resetSecretVisibility("cfg-wecom-url");
+      note.textContent = "✓ 已清除面板中保存的企业微信 Webhook 凭证";
+      renderNotifyBindingWarning();
+      void refreshOverview();
+    } else {
+      note.textContent = `⚠ ${res.error || "清除失败"}`;
+    }
+  });
+
+  // Clear panel-stored Telegram credentials (falls back to Cloudflare Secret if present)
+  $("btn-clear-tg").addEventListener("click", async () => {
+    const fallbackMsg =
+      cachedBindings?.tg_token_has_env || cachedBindings?.tg_chat_id_has_env
+        ? "清除后将自动回退使用 Cloudflare 环境变量中的 Telegram Secret。"
+        : "清除后需重新填写或配置 Cloudflare Secret 才能继续推送 Telegram 告警。";
+    if (!window.confirm(`确定要清除面板中保存的 Telegram 凭证（Bot Token / Chat ID / 反代地址）吗？\n${fallbackMsg}`)) {
+      return;
+    }
+
+    const note = $("notify-msg");
+    const resp = await fetch("/api/v1/settings", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ clearTgBotToken: true, clearTgChatId: true, tgApiBase: "" }),
+    });
+    const res = (await resp.json().catch(() => ({ ok: false }))) as SettingsResponse & {
+      error?: string;
+    };
+    note.hidden = false;
+    if (resp.ok && res.ok) {
+      if (res.bindings) cachedBindings = res.bindings;
+      ($("cfg-tg-token") as HTMLInputElement).value = "";
+      ($("cfg-tg-chat-id") as HTMLInputElement).value = "";
+      ($("cfg-tg-api-base") as HTMLInputElement).value = "";
+      resetSecretVisibility("cfg-tg-token");
+      note.textContent = "✓ 已清除面板中保存的 Telegram 凭证";
+      renderNotifyBindingWarning();
+      void refreshOverview();
+    } else {
+      note.textContent = `⚠ ${res.error || "清除失败"}`;
+    }
+  });
+
   // Notification settings form
   $("notify-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const payload = {
+    const saveBtn = $("btn-save-notify") as HTMLButtonElement;
+    const note = $("notify-msg");
+    saveBtn.disabled = true;
+
+    const wecomWebhookUrl = ($("cfg-wecom-url") as HTMLInputElement).value.trim();
+    const tgBotToken = ($("cfg-tg-token") as HTMLInputElement).value.trim();
+    const tgChatId = ($("cfg-tg-chat-id") as HTMLInputElement).value.trim();
+    const tgApiBase = ($("cfg-tg-api-base") as HTMLInputElement).value.trim();
+
+    const payload: Record<string, unknown> = {
       enabled: ($("cfg-notify-enabled") as HTMLInputElement).checked,
       provider: ($("cfg-notify-provider") as HTMLSelectElement).value,
       emailFrom: ($("cfg-notify-from") as HTMLInputElement).value.trim(),
       emailTo: ($("cfg-notify-to") as HTMLInputElement).value.trim(),
       wecomEnabled: ($("cfg-notify-wecom") as HTMLInputElement).checked,
       telegramEnabled: ($("cfg-notify-telegram") as HTMLInputElement).checked,
+      tgChatId,
+      tgApiBase,
     };
-    const resp = await fetch("/api/v1/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const res = (await resp.json().catch(() => ({ ok: false }))) as { ok?: boolean; error?: string };
-    const note = $("notify-msg");
-    note.hidden = false;
-    note.textContent = resp.ok && res.ok ? "✓ 告警通知配置已保存" : `⚠ ${res.error || "保存失败"}`;
-    renderNotifyBindingWarning();
-    if (resp.ok && res.ok) {
-      void refreshOverview();
+    if (wecomWebhookUrl) payload.wecomWebhookUrl = wecomWebhookUrl;
+    if (tgBotToken) payload.tgBotToken = tgBotToken;
+
+    try {
+      const resp = await fetch("/api/v1/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const res = (await resp.json().catch(() => ({ ok: false }))) as SettingsResponse & {
+        error?: string;
+      };
+      note.hidden = false;
+      if (resp.ok && res.ok) {
+        if (res.bindings) cachedBindings = res.bindings;
+        // Clear write-only plaintext secret drafts from DOM immediately after encrypted save
+        ($("cfg-wecom-url") as HTMLInputElement).value = "";
+        ($("cfg-tg-token") as HTMLInputElement).value = "";
+        ($("cfg-tg-chat-id") as HTMLInputElement).value = res.notify?.tgChatId || "";
+        ($("cfg-tg-api-base") as HTMLInputElement).value = res.notify?.tgApiBase || "";
+        resetSecretVisibility("cfg-wecom-url");
+        resetSecretVisibility("cfg-tg-token");
+        note.textContent =
+          wecomWebhookUrl || tgBotToken
+            ? "✓ 告警通知配置已保存（新凭证已 AES-256-GCM 加密落库，输入框已清空）"
+            : "✓ 告警通知配置已保存";
+        renderNotifyBindingWarning();
+        void refreshOverview();
+      } else {
+        note.textContent = `⚠ ${res.error || "保存失败"}`;
+      }
+    } catch {
+      note.hidden = false;
+      note.textContent = "⚠ 保存请求失败，请检查网络连接";
+    } finally {
+      saveBtn.disabled = false;
     }
   });
 

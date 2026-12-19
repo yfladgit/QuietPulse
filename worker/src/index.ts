@@ -151,7 +151,7 @@ export default {
           return withSecurityHeaders(await handleRevokeEnrollToken(revokeEnrollMatch[1], env), true);
         }
         if (pathname === "/api/v1/settings" && method === "GET") {
-          return withSecurityHeaders(await handleGetSettings(env), true);
+          return withSecurityHeaders(await handleGetSettings(env, req), true);
         }
         if (pathname === "/api/v1/settings" && method === "PUT") {
           return withSecurityHeaders(await handlePutSettings(req, env), true);
