@@ -1537,3 +1537,56 @@ test("Phase 2 Vault: panel AES-256-GCM encrypted IM credentials, write-only non-
   assert.equal(rotGet.bindings.has_telegram, false);
   assert.equal(rotGet.notify_status.ready, false);
 });
+
+test("Web UI DOM integrity: every static ID and querySelector/querySelectorAll selector in app.ts matches index.html", () => {
+  const html = readFileSync(resolve(root, "web/index.html"), "utf-8");
+  const appSrc = readFileSync(resolve(root, "web/app.ts"), "utf-8");
+
+  // 1. Every $("id") and document.getElementById("literal") must exist in index.html
+  const idRefs = new Set();
+  for (const m of appSrc.matchAll(/\$\("([^"]+)"\)/g)) idRefs.add(m[1]);
+  for (const m of appSrc.matchAll(/document\.getElementById\("([^"]+)"\)/g)) idRefs.add(m[1]);
+  assert.ok(idRefs.size >= 80, `expected >= 80 DOM ID refs, got ${idRefs.size}`);
+  for (const id of idRefs) {
+    assert.ok(
+      html.includes(`id="${id}"`),
+      `app.ts references DOM id="${id}" which does not exist in web/index.html`
+    );
+  }
+
+  // 2. Every static document.querySelector / querySelectorAll selector in app.ts must match index.html
+  const selectorLiterals = new Set();
+  for (const m of appSrc.matchAll(
+    /document\s*\.\s*querySelector(?:All)?(?:<[^>]+>)?\(\s*(?:'([^']+)'|"([^"]+)")\s*\)/g
+  )) {
+    selectorLiterals.add(m[1] || m[2]);
+  }
+  assert.ok(
+    selectorLiterals.size >= 8,
+    `expected >= 8 static querySelector/querySelectorAll selectors, got ${selectorLiterals.size}`
+  );
+
+  // Validate each static selector has corresponding elements in index.html
+  const expectedMatchers = {
+    'meta[name="color-scheme"]': { re: /<meta\b[^>]*name="color-scheme"/g, min: 1 },
+    ".qp-theme-btn": { re: /\bclass="[^"]*\bqp-theme-btn\b[^"]*"/g, min: 3 },
+    '[role="tab"][data-tab]': { re: /<button\b[^>]*role="tab"[^>]*data-tab="/g, min: 3 },
+    '[role="tab"][data-subtab]': { re: /<button\b[^>]*role="tab"[^>]*data-subtab="/g, min: 3 },
+    "[data-filter]": { re: /\bdata-filter="/g, min: 4 },
+    ".range-pill": { re: /\bclass="[^"]*\brange-pill\b[^"]*"/g, min: 4 },
+    ".ev-pill": { re: /\bclass="[^"]*\bev-pill\b[^"]*"/g, min: 4 },
+    "[data-toggle-secret]": { re: /\bdata-toggle-secret="/g, min: 2 },
+  };
+  for (const sel of selectorLiterals) {
+    const matcher = expectedMatchers[sel];
+    assert.ok(
+      matcher,
+      `unverified static selector "${sel}" found in app.ts — add a structural matcher in core.test.mjs to prevent silent dead-click regressions`
+    );
+    const count = (html.match(matcher.re) || []).length;
+    assert.ok(
+      count >= matcher.min,
+      `selector "${sel}" matched only ${count} element(s) in index.html (expected >= ${matcher.min})`
+    );
+  }
+});

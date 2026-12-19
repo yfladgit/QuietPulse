@@ -106,15 +106,24 @@ async function closeDialogSmooth(dlg: HTMLDialogElement): Promise<void> {
 
 function setupDialogEnhancements(dlg: HTMLDialogElement): void {
   if (!("closedBy" in HTMLDialogElement.prototype) && dlg.getAttribute("closedby") === "any") {
-    dlg.addEventListener("click", (ev) => {
-      if (ev.target !== dlg) return;
+    const isOutside = (ev: PointerEvent) => {
       const r = dlg.getBoundingClientRect();
-      const inside =
-        r.top <= ev.clientY &&
-        ev.clientY <= r.top + r.height &&
-        r.left <= ev.clientX &&
-        ev.clientX <= r.left + r.width;
-      if (!inside) void closeDialogSmooth(dlg);
+      return (
+        ev.clientX < r.left ||
+        ev.clientX > r.right ||
+        ev.clientY < r.top ||
+        ev.clientY > r.bottom
+      );
+    };
+    let pressedOutside = false;
+    dlg.addEventListener("pointerdown", (ev) => {
+      pressedOutside = isOutside(ev);
+    });
+    dlg.addEventListener("pointerup", (ev) => {
+      if (pressedOutside && isOutside(ev)) {
+        void closeDialogSmooth(dlg);
+      }
+      pressedOutside = false;
     });
   }
   dlg.addEventListener("close", () => {
@@ -565,6 +574,7 @@ function renderServersView(): void {
           <td data-label="续费到期" class="num qp-mono" style="${s.days_until_expiry !== null && s.days_until_expiry <= 7 ? "color: var(--c-amber); font-weight: 700;" : ""}">${expStr}</td>
           <td data-label="操作" class="num">
             <button type="button" class="qp-mini-action" data-edit-id="${esc(s.id)}">编辑</button>
+            <button type="button" class="qp-mini-action" data-script-id="${esc(s.id)}">脚本</button>
           </td>
         </tr>
       `;
@@ -967,7 +977,7 @@ function openScriptDialog(serverId: string): void {
 
 function switchManageSubtab(sub: "nodes" | "notify" | "system"): void {
   activeManageSubtab = sub;
-  document.querySelectorAll<HTMLButtonElement>('.qp-subtabs [role="tab"]').forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>('[role="tab"][data-subtab]').forEach((btn) => {
     const sel = btn.dataset.subtab === sub;
     btn.setAttribute("aria-selected", String(sel));
   });
@@ -1414,7 +1424,7 @@ function openEditorDialog(serverId = ""): void {
 
 function switchTab(tab: "overview" | "events" | "manage"): void {
   activeTab = tab;
-  document.querySelectorAll<HTMLButtonElement>('.qp-tabs [role="tab"]').forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>('[role="tab"][data-tab]').forEach((btn) => {
     const sel = btn.dataset.tab === tab;
     btn.setAttribute("aria-selected", String(sel));
   });
@@ -1580,7 +1590,7 @@ function wireDelegatedContainers(): void {
     onCommit: commitServerOrderFromDom,
   });
 
-  // Compact Table Body: edit / detail open
+  // Compact Table Body: edit / script / detail open
   tbodyEl.addEventListener("click", (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
@@ -1588,6 +1598,12 @@ function wireDelegatedContainers(): void {
     if (editBtn) {
       e.stopPropagation();
       openEditorDialog(editBtn.dataset.editId || "");
+      return;
+    }
+    const scriptBtn = target.closest<HTMLElement>("[data-script-id]");
+    if (scriptBtn) {
+      e.stopPropagation();
+      openScriptDialog(scriptBtn.dataset.scriptId || "");
       return;
     }
     const row = target.closest<HTMLElement>("tr[data-detail-id]");
@@ -1646,17 +1662,49 @@ async function bootstrap(): Promise<void> {
   setupDialogEnhancements($("script-dialog") as HTMLDialogElement);
   wireDelegatedContainers();
 
-  // Top-level Tab navigation
-  document.querySelectorAll<HTMLButtonElement>('.qp-tabs [role="tab"]').forEach((btn) => {
+  // Top-level Tab navigation (click + ArrowLeft/ArrowRight/Home/End)
+  const topTabs = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('[role="tab"][data-tab]')
+  );
+  topTabs.forEach((btn, idx) => {
     btn.addEventListener("click", () => {
       switchTab((btn.dataset.tab || "overview") as "overview" | "events" | "manage");
     });
+    btn.addEventListener("keydown", (e) => {
+      let nextIdx = -1;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % topTabs.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + topTabs.length) % topTabs.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = topTabs.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        const nextBtn = topTabs[nextIdx];
+        nextBtn.focus();
+        switchTab((nextBtn.dataset.tab || "overview") as "overview" | "events" | "manage");
+      }
+    });
   });
 
-  // Manage Panel Sub-Tab navigation
-  document.querySelectorAll<HTMLButtonElement>('.qp-subtabs [role="tab"]').forEach((btn) => {
+  // Manage Panel Sub-Tab navigation (click + ArrowLeft/ArrowRight/Home/End)
+  const manageSubtabs = Array.from(
+    document.querySelectorAll<HTMLButtonElement>('[role="tab"][data-subtab]')
+  );
+  manageSubtabs.forEach((btn, idx) => {
     btn.addEventListener("click", () => {
       switchManageSubtab((btn.dataset.subtab || "nodes") as "nodes" | "notify" | "system");
+    });
+    btn.addEventListener("keydown", (e) => {
+      let nextIdx = -1;
+      if (e.key === "ArrowRight") nextIdx = (idx + 1) % manageSubtabs.length;
+      else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + manageSubtabs.length) % manageSubtabs.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = manageSubtabs.length - 1;
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        const nextBtn = manageSubtabs[nextIdx];
+        nextBtn.focus();
+        switchManageSubtab((nextBtn.dataset.subtab || "nodes") as "nodes" | "notify" | "system");
+      }
     });
   });
 
