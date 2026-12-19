@@ -289,136 +289,165 @@
     <!-- ========================================================= -->
     <section id="panel-manage" role="tabpanel" aria-labelledby="tab-manage" class="qp-panel" hidden>
       <div class="qp-panel-inner">
-        <div class="qp-manage-grid">
-          <!-- Left Column: One-Time Auto-Enroll + Fleet List -->
-          <div class="qp-manage-side">
-            <!-- Single-Use Burn-After-Use Auto-Enroll Card -->
-            <div class="qp-surface-card qp-enroll-card">
-              <div class="qp-card-head">
-                <div>
-                  <h2>⚡ 单次自动接入（用过即作废）</h2>
-                  <p>在服务器运行一条命令自动采集系统/架构/网卡，由 Cloudflare 原生判别国内或海外并自动设推荐离线阈值（国内 12m / 海外 3m），建档后所有参数均可随时修改</p>
-                </div>
-              </div>
+        <!-- Focused 3-Way Sub-Navigation to Eliminate Visual Clutter -->
+        <div class="qp-subnav-bar">
+          <div class="qp-subtabs" role="tablist" aria-label="配置功能分区">
+            <button type="button" role="tab" id="subtab-nodes" data-subtab="nodes" aria-selected="true" aria-controls="subpanel-nodes" class="qp-subtab">
+              <span>节点接入与脚本</span>
+              <span id="subtab-nodes-count" class="qp-subtab-badge qp-mono">0</span>
+            </button>
+            <button type="button" role="tab" id="subtab-notify" data-subtab="notify" aria-selected="false" aria-controls="subpanel-notify" class="qp-subtab">
+              <span>告警通知通道</span>
+              <span id="subtab-notify-badge" class="qp-subtab-badge" hidden></span>
+            </button>
+            <button type="button" role="tab" id="subtab-system" data-subtab="system" aria-selected="false" aria-controls="subpanel-system" class="qp-subtab">
+              <span>系统健康与安全</span>
+              <span id="subtab-cron-dot" class="qp-subtab-dot" aria-hidden="true"></span>
+            </button>
+          </div>
+          <div class="qp-subnav-actions">
+            <button type="button" id="btn-copy-global-upgrade" class="qp-btn qp-btn-ghost qp-btn-sm" title="所有已有节点共用同一条无感原地升级命令，自动保留现有 Token 与优选 IP">
+              复制通用升级命令
+            </button>
+            <button type="button" id="btn-manage-add" class="qp-btn qp-btn-primary qp-btn-sm">
+              + 手动新增节点
+            </button>
+          </div>
+        </div>
 
-              <div class="qp-enroll-controls">
-                <label class="qp-field">
-                  <span>预设节点名称（可选，留空自动用主机名）</span>
-                  <input type="text" id="enroll-preset-name" placeholder="例如：Oracle-Seoul-ARM / CN-Shanghai-ECS" maxlength="48" />
-                </label>
-                <label class="qp-field qp-enroll-ttl">
-                  <span>未使用有效期</span>
-                  <select id="enroll-ttl">
-                    <option value="15">15 分钟</option>
-                    <option value="30" selected>30 分钟（推荐）</option>
-                    <option value="60">60 分钟</option>
-                  </select>
-                </label>
-                <button type="button" id="btn-create-enroll" class="qp-btn qp-btn-primary">
-                  生成单次接入命令
-                </button>
-              </div>
-
-              <div id="enroll-cmd-box" class="qp-installer-box qp-enroll-box" hidden>
-                <div class="qp-installer-head">
-                  <div>
-                    <strong>单次自动接入命令（仅限 1 台服务器 · 用过立即作废）</strong>
-                    <span id="enroll-cmd-meta" class="qp-installer-sub"></span>
-                  </div>
-                  <div class="qp-installer-btns">
-                    <button type="button" id="btn-revoke-fresh-enroll" class="qp-btn qp-btn-ghost qp-btn-sm">立即作废</button>
-                    <button type="button" id="btn-copy-enroll" class="qp-btn qp-btn-primary qp-btn-sm">复制命令</button>
-                  </div>
-                </div>
-                <pre id="enroll-cmd-pre" class="qp-code-block"></pre>
-                <div class="qp-installer-tips">
-                  <span>安全说明：接入码仅用于注册换发该机独立 Token，<strong>注册成功瞬间即永久作废</strong>，且绝不写入 VPS 硬盘。</span>
-                  <span>零外连隐私保护：不访问任何第三方 IP 接口，直接由你的 Cloudflare 边缘判断国内外地区；建档后可在下方「编辑参数」补填月流量与到期日。</span>
-                </div>
-              </div>
-
-              <div id="enroll-pending-wrap" class="qp-enroll-pending" hidden>
-                <div class="qp-enroll-pending-head">
-                  <span>当前待使用（未核销）的单次接入码</span>
-                </div>
-                <div id="enroll-pending-list" class="qp-manage-nodes"></div>
+        <!-- ======================================================= -->
+        <!-- SUB-PANEL 3A: NODE ONBOARDING & FLEET SCRIPTS           -->
+        <!-- ======================================================= -->
+        <div id="subpanel-nodes" role="tabpanel" aria-labelledby="subtab-nodes" class="qp-subpanel">
+          <!-- Compact One-Time Auto-Enroll Strip -->
+          <div class="qp-surface-card qp-enroll-card">
+            <div class="qp-card-head qp-card-head-compact">
+              <div>
+                <h2>⚡ 单次自动接入新服务器（用过即作废）</h2>
+                <p>在目标 VPS 运行一条命令即可自动识别系统/架构/网卡并由 Cloudflare 原生判别国内外与离线阈值，建档后可随时修改参数</p>
               </div>
             </div>
 
-            <!-- Existing Fleet Onboarding & Per-Node Command Card -->
-            <div class="qp-surface-card">
-              <div class="qp-card-head">
+            <div class="qp-enroll-controls">
+              <label class="qp-field">
+                <span>预设节点名称（可选，留空自动用主机名）</span>
+                <input type="text" id="enroll-preset-name" placeholder="例如：Oracle-Seoul-ARM / CN-Shanghai-ECS" maxlength="48" />
+              </label>
+              <label class="qp-field qp-enroll-ttl">
+                <span>未使用有效期</span>
+                <select id="enroll-ttl">
+                  <option value="15">15 分钟</option>
+                  <option value="30" selected>30 分钟（推荐）</option>
+                  <option value="60">60 分钟</option>
+                </select>
+              </label>
+              <button type="button" id="btn-create-enroll" class="qp-btn qp-btn-primary">
+                生成单次接入命令
+              </button>
+            </div>
+
+            <div id="enroll-cmd-box" class="qp-installer-box qp-enroll-box" hidden>
+              <div class="qp-installer-head">
                 <div>
-                  <h2>节点列表与只读 Agent 部署脚本</h2>
-                  <p>每台 VPS 独立 Token · 纯出站 60s 短连接 · 零入站端口 · systemd 32MB 内存沙箱</p>
+                  <strong>单次自动接入命令（仅限 1 台服务器 · 用过立即作废）</strong>
+                  <span id="enroll-cmd-meta" class="qp-installer-sub"></span>
                 </div>
-                <button type="button" id="btn-manage-add" class="qp-btn qp-btn-primary qp-btn-sm">
-                  + 手动新增节点
-                </button>
-              </div>
-
-              <div id="manage-nodes-list" class="qp-manage-nodes"></div>
-
-              <div id="installer-box" class="qp-installer-box" hidden>
-                <div class="qp-installer-head">
-                  <div>
-                    <strong id="installer-title">Linux 只读 Agent 一键部署命令</strong>
-                    <span id="installer-token-note" class="qp-installer-sub"></span>
-                  </div>
-                  <div class="qp-installer-btns">
-                    <button type="button" id="btn-rotate-token" class="qp-btn qp-btn-ghost qp-btn-sm">轮换独立 Token</button>
-                    <button type="button" id="btn-copy-cmd" class="qp-btn qp-btn-primary qp-btn-sm">复制部署命令</button>
-                  </div>
-                </div>
-                <pre id="installer-pre" class="qp-code-block"></pre>
-                <div class="qp-installer-tips">
-                  <span>卸载命令：<code>curl -fsSL <span id="uninstall-origin"></span>/install-agent.sh | sudo bash -s -- --uninstall</code></span>
-                  <span>安全红线校验：不监听任何端口 · 无 Ping 拨测 · 无 WebSSH · 无自动更新</span>
+                <div class="qp-installer-btns">
+                  <button type="button" id="btn-revoke-fresh-enroll" class="qp-btn qp-btn-ghost qp-btn-sm">立即作废</button>
+                  <button type="button" id="btn-copy-enroll" class="qp-btn qp-btn-primary qp-btn-sm">复制命令</button>
                 </div>
               </div>
+              <pre id="enroll-cmd-pre" class="qp-code-block"></pre>
+              <div class="qp-installer-tips">
+                <span>安全说明：接入码仅用于注册换发该机独立 Token，<strong>注册成功瞬间即永久作废</strong>，绝不写入 VPS 硬盘；不访问任何第三方 IP 接口。</span>
+              </div>
+            </div>
+
+            <div id="enroll-pending-wrap" class="qp-enroll-pending" hidden>
+              <div class="qp-enroll-pending-head">
+                <span>待核销的单次接入码</span>
+              </div>
+              <div id="enroll-pending-list" class="qp-manage-nodes"></div>
             </div>
           </div>
 
-          <!-- Right Column: Email Notification Channel & Guardrails -->
-          <div class="qp-manage-side">
-            <form id="notify-form" class="qp-surface-card" aria-labelledby="notify-form-title">
-              <div class="qp-card-head">
-                <div>
-                  <h2 id="notify-form-title">告警通知通道（Notifier）</h2>
-                  <p>支持邮件与企业微信 / Telegram 多通道并行推送；支持面板 AES-256-GCM 加密直配与 Cloudflare Secret 双轨兼容</p>
-                </div>
+          <!-- Searchable Fleet Nodes List (Scripts Open in Centered Modal Dialog!) -->
+          <div class="qp-surface-card">
+            <div class="qp-card-head qp-card-head-toolbar">
+              <div>
+                <h2>已有节点管理（点击任意节点弹窗查看部署 / 升级脚本）</h2>
+                <p>每台 VPS 独立 Token · 纯出站 60s 短连接 · 零入站端口 · systemd 32MB 内存沙箱</p>
               </div>
+              <div class="qp-search-wrap qp-manage-search">
+                <label for="manage-node-search" class="qp-sr-only">筛选已有节点</label>
+                <svg class="qp-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+                <input
+                  type="search"
+                  id="manage-node-search"
+                  class="qp-search-input"
+                  placeholder="搜索节点名 / ID / 地区 / Agent 版本..."
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button type="button" id="btn-clear-manage-search" class="qp-search-clear" aria-label="清空节点筛选" hidden>✕</button>
+              </div>
+            </div>
 
-              <div class="qp-form-stack">
-                <label class="qp-field-inline">
-                  <input type="checkbox" id="cfg-notify-enabled" name="enabled" checked />
-                  <span>启用全局告警推送（离线 / 恢复 / 流量 80%&95% / 到期 7&1 天）</span>
-                </label>
+            <div id="manage-nodes-list" class="qp-manage-nodes"></div>
+          </div>
+        </div>
 
-                <label class="qp-field">
-                  <span>主邮件发送驱动</span>
-                  <select id="cfg-notify-provider" name="provider">
-                    <option value="cf_email">Cloudflare Email Sending (原生 send_email 绑定，零第三方依赖)</option>
-                    <option value="resend">Resend HTTP API (不改动主域名已有 MX 记录)</option>
-                    <option value="brevo">Brevo HTTP API (不改动主域名已有 MX 记录)</option>
-                    <option value="none">不启用邮件（仅用下方企业微信 / Telegram 推送）</option>
-                    <option value="console">仅记录事件日志 (本地调试 / 暂不外发)</option>
-                  </select>
-                </label>
+        <!-- ======================================================= -->
+        <!-- SUB-PANEL 3B: NOTIFICATION CHANNELS (FOCUSED WORKSPACE) -->
+        <!-- ======================================================= -->
+        <div id="subpanel-notify" role="tabpanel" aria-labelledby="subtab-notify" class="qp-subpanel qp-subpanel-narrow" hidden>
+          <form id="notify-form" class="qp-surface-card" aria-labelledby="notify-form-title">
+            <div class="qp-card-head">
+              <div>
+                <h2 id="notify-form-title">告警通知通道（Notifier）</h2>
+                <p>支持邮件与企业微信 / Telegram 多通道并行推送；支持面板 AES-256-GCM 加密直配与 Cloudflare Secret 双轨兼容</p>
+              </div>
+            </div>
 
-                <div class="qp-field-row">
+            <div class="qp-form-stack">
+              <label class="qp-field-inline qp-master-toggle">
+                <input type="checkbox" id="cfg-notify-enabled" name="enabled" checked />
+                <span>启用全局告警推送（离线 / 恢复 / 流量 80%&95% / 到期 7&1 天）</span>
+              </label>
+
+              <div id="notify-binding-warn" class="qp-banner qp-banner-warn" role="status" hidden></div>
+
+              <!-- Section 1: Email Channel -->
+              <fieldset class="qp-notify-group">
+                <legend class="qp-notify-legend">邮件通道（可选）</legend>
+                <div class="qp-form-stack">
                   <label class="qp-field">
-                    <span>发件人地址 (From)</span>
-                    <input type="email" id="cfg-notify-from" name="emailFrom" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="pulse@yourdomain.com" />
+                    <span>主邮件发送驱动</span>
+                    <select id="cfg-notify-provider" name="provider">
+                      <option value="cf_email">Cloudflare Email Sending (原生 send_email 绑定，零第三方依赖)</option>
+                      <option value="resend">Resend HTTP API (不改动主域名已有 MX 记录)</option>
+                      <option value="brevo">Brevo HTTP API (不改动主域名已有 MX 记录)</option>
+                      <option value="none">不启用邮件（仅用下方企业微信 / Telegram 推送）</option>
+                      <option value="console">仅记录事件日志 (本地调试 / 暂不外发)</option>
+                    </select>
                   </label>
-                  <label class="qp-field">
-                    <span>接收告警邮箱 (To)</span>
-                    <input type="email" id="cfg-notify-to" name="emailTo" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="you@example.com" />
-                  </label>
+
+                  <div id="email-addr-row" class="qp-field-row">
+                    <label class="qp-field">
+                      <span>发件人地址 (From)</span>
+                      <input type="email" id="cfg-notify-from" name="emailFrom" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="pulse@yourdomain.com" />
+                    </label>
+                    <label class="qp-field">
+                      <span>接收告警邮箱 (To)</span>
+                      <input type="email" id="cfg-notify-to" name="emailTo" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="you@example.com" />
+                    </label>
+                  </div>
                 </div>
+              </fieldset>
 
-                <div id="notify-binding-warn" class="qp-banner qp-banner-warn" role="status" hidden></div>
-
+              <!-- Section 2: Instant Messaging Channels (WeCom + Telegram) -->
+              <fieldset class="qp-notify-group">
+                <legend class="qp-notify-legend">即时通讯通道（可与邮件并行或独立使用）</legend>
                 <div class="qp-reserved-channels">
                   <!-- WeCom Robot Webhook Card -->
                   <div class="qp-im-card">
@@ -530,16 +559,23 @@
                     </details>
                   </div>
                 </div>
+              </fieldset>
 
-                <div id="notify-msg" class="qp-status-note" role="status" aria-live="polite" hidden></div>
+              <div id="notify-msg" class="qp-status-note" role="status" aria-live="polite" hidden></div>
 
-                <div class="qp-btn-row">
-                  <button type="submit" id="btn-save-notify" class="qp-btn qp-btn-primary">保存通知设置</button>
-                  <button type="button" id="btn-test-notify" class="qp-btn qp-btn-ghost">发送测试通知</button>
-                </div>
+              <div class="qp-btn-row">
+                <button type="submit" id="btn-save-notify" class="qp-btn qp-btn-primary">保存通知设置</button>
+                <button type="button" id="btn-test-notify" class="qp-btn qp-btn-ghost">发送测试通知</button>
               </div>
-            </form>
+            </div>
+          </form>
+        </div>
 
+        <!-- ======================================================= -->
+        <!-- SUB-PANEL 3C: SYSTEM HEALTH, CLI CHEATSHEET & SECURITY  -->
+        <!-- ======================================================= -->
+        <div id="subpanel-system" role="tabpanel" aria-labelledby="subtab-system" class="qp-subpanel" hidden>
+          <div class="qp-system-grid">
             <div id="cron-health-card" class="qp-surface-card qp-guardrail-card">
               <div class="qp-cron-head">
                 <h3>边缘 Cron 巡检与归档健康度</h3>
@@ -551,13 +587,39 @@
                 <dt>最近每日维护</dt>
                 <dd id="cron-last-daily" class="qp-mono">—</dd>
               </dl>
+              <div class="qp-btn-row qp-system-actions">
+                <button type="button" id="btn-run-cron-manage" class="qp-btn qp-btn-ghost qp-btn-sm">
+                  立即执行一次巡检与小时归档
+                </button>
+              </div>
             </div>
 
             <div class="qp-surface-card qp-guardrail-card">
-              <h3>Cloudflare Access 与防刷说明</h3>
+              <h3>通用 Agent 运维命令速查</h3>
+              <div class="qp-cmd-cheatsheet">
+                <div class="qp-cmd-mini">
+                  <div class="qp-cmd-mini-head">
+                    <span>无感原地升级（保留现有 Token 与优选 IP）</span>
+                    <button type="button" id="btn-sys-copy-upgrade" class="qp-mini-action">复制</button>
+                  </div>
+                  <pre id="sys-upgrade-pre" class="qp-code-block qp-code-compact"></pre>
+                </div>
+                <div class="qp-cmd-mini">
+                  <div class="qp-cmd-mini-head">
+                    <span>彻底卸载 Agent 与沙箱配置</span>
+                    <button type="button" id="btn-sys-copy-uninstall" class="qp-mini-action">复制</button>
+                  </div>
+                  <pre id="sys-uninstall-pre" class="qp-code-block qp-code-compact"></pre>
+                </div>
+              </div>
+            </div>
+
+            <div class="qp-surface-card qp-guardrail-card qp-system-span">
+              <h3>Cloudflare Access、防刷与凭证加密说明</h3>
               <ul>
                 <li>若整站叠加 Cloudflare Access (Zero Trust)，请将 <code>/api/v1/report</code>、<code>/api/v1/enroll</code>、<code>/install-agent.sh</code> 与 <code>/releases/*</code> 四条路径设为 <strong>Bypass</strong>。</li>
-                <li>面板内置签名 Cookie 鉴权与内存态登录防爆破限流：未登录请求在接触 D1 前直接返回 <code>401</code>，爬虫无法消耗 D1 500 万行/天读额度。</li>
+                <li>面板内置签名 Cookie 鉴权、同源 CSRF 防护与内存态登录防爆破限流：未登录请求在接触 D1 前直接返回 <code>401</code>，爬虫无法消耗 D1 500 万行/天读额度。</li>
+                <li>企微 Webhook 与 Telegram Bot Token 在面板中采用 <strong>AES-256-GCM 加密存库 + 只写不回显</strong>，密钥优先由 <code>SESSION_SECRET</code> 派生，兼容 Cloudflare Dashboard 控制台配置 Secret。</li>
               </ul>
             </div>
           </div>
@@ -748,6 +810,56 @@
         </div>
       </div>
     </form>
+  </dialog>
+
+  <!-- ========================================================= -->
+  <!-- MODAL 3: PER-NODE DEPLOYMENT / UPGRADE SCRIPT DIALOG      -->
+  <!-- ========================================================= -->
+  <dialog id="script-dialog" closedby="any" aria-labelledby="script-dialog-title" class="qp-dialog">
+    <div class="qp-dialog-header">
+      <div class="qp-dialog-title-wrap">
+        <div class="qp-dialog-title-row">
+          <span id="script-region-badge" class="qp-region-badge"></span>
+          <h1 id="script-dialog-title">节点部署 / 升级脚本</h1>
+          <span id="script-status-pill" class="qp-status-pill"></span>
+        </div>
+        <p id="script-dialog-sub" class="qp-dialog-sub qp-mono"></p>
+      </div>
+      <div class="qp-dialog-header-actions">
+        <button type="button" id="btn-script-edit" class="qp-btn qp-btn-ghost qp-btn-sm">编辑参数</button>
+        <form method="dialog">
+          <button type="submit" class="qp-btn qp-btn-ghost qp-btn-sm" aria-label="关闭部署脚本弹窗">关闭 (Esc)</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="qp-dialog-body">
+      <div id="script-mode-banner" class="qp-script-banner">
+        <strong id="installer-title">Linux 只读 Agent 命令</strong>
+        <span id="installer-token-note" class="qp-installer-sub"></span>
+      </div>
+
+      <pre id="installer-pre" class="qp-code-block"></pre>
+
+      <div class="qp-dialog-footer qp-script-footer">
+        <button type="button" id="btn-rotate-token" class="qp-btn qp-btn-ghost qp-btn-sm">轮换独立 Token</button>
+        <button type="button" id="btn-copy-cmd" class="qp-btn qp-btn-primary" autofocus>复制部署命令</button>
+      </div>
+
+      <details class="qp-im-details qp-script-more">
+        <summary class="qp-im-summary">卸载命令与安全红线校验</summary>
+        <div class="qp-im-body">
+          <div class="qp-cmd-mini">
+            <div class="qp-cmd-mini-head">
+              <span>卸载 Agent（同时清除 systemd 服务与配置）</span>
+              <button type="button" id="btn-copy-uninstall" class="qp-mini-action">复制</button>
+            </div>
+            <pre id="script-uninstall-pre" class="qp-code-block qp-code-compact"></pre>
+          </div>
+          <span class="qp-muted-xs">安全红线校验：不监听任何端口 · 无 Ping 拨测 · 无 WebSSH · 无自动更新 · SHA-256 强制校验。</span>
+        </div>
+      </details>
+    </div>
   </dialog>
 
   <script type="module" src="/app.js"></script>

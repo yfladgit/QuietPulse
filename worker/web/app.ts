@@ -39,12 +39,14 @@ import type {
 let serversCache: ClientServer[] = [];
 let serverTimeSec = Math.floor(Date.now() / 1000);
 let activeTab: "overview" | "events" | "manage" = "overview";
+let activeManageSubtab: "nodes" | "notify" | "system" = "nodes";
 let activeFilter: "all" | "overseas" | "domestic" | "attention" = "all";
 let searchQuery = "";
+let manageSearchQuery = "";
 let viewMode: "cards" | "table" = "cards";
 let isDraggingCard = false;
 let activeEventCat = "all";
-let selectedManageId = "";
+let scriptServerId = "";
 const freshPlainTokens = new Map<string, string>(); // In-memory only right after create/rotate
 let freshEnrollToken: {
   id: string;
@@ -898,52 +900,42 @@ async function loadAndRenderEvents(): Promise<void> {
 
 // ---------------- Manage, Installer & Settings Panel ----------------
 
-function renderManagePanel(): void {
-  const listEl = $("manage-nodes-list");
-  const boxEl = $("installer-box");
-  $("uninstall-origin").textContent = window.location.origin;
+function buildUninstallCommand(origin: string): string {
+  return `curl -fsSL ${origin}/install-agent.sh | sudo bash -s -- --uninstall`;
+}
 
-  if (serversCache.length === 0) {
-    listEl.innerHTML = `<div class="qp-muted-xs">尚未创建节点，点击右上角「+ 新增节点」生成第一台服务器的独立上报凭证。</div>`;
-    boxEl.hidden = true;
-    return;
-  }
+function renderScriptDialogContent(serverId: string): boolean {
+  const target = serversCache.find((s) => s.id === serverId);
+  if (!target) return false;
 
-  if (!selectedManageId || !serversCache.some((s) => s.id === selectedManageId)) {
-    selectedManageId = serversCache[0].id;
-  }
-
-  listEl.innerHTML = serversCache
-    .map((s) => {
-      const sel = s.id === selectedManageId;
-      return `
-        <div class="qp-manage-row ${sel ? "selected" : ""}">
-          <div>
-            <strong>${esc(s.name)}</strong>
-            <span class="qp-muted-xs qp-mono"> (${esc(s.id)} · ${esc(s.region_code)} · Token: ${esc(s.token_hint)})</span>
-          </div>
-          <div class="qp-btn-row">
-            <button type="button" class="qp-mini-action" data-select-manage="${esc(s.id)}">查看部署脚本</button>
-            <button type="button" class="qp-mini-action" data-edit-manage="${esc(s.id)}">编辑参数</button>
-          </div>
-        </div>
-      `;
-    })
-    .join("");
-
-  const target = serversCache.find((s) => s.id === selectedManageId)!;
-  boxEl.hidden = false;
-
-  const plainToken = freshPlainTokens.get(target.id);
-  const copyBtn = $("btn-copy-cmd");
+  scriptServerId = target.id;
   const origin = window.location.origin;
 
+  const regionBadge = $("script-region-badge");
+  regionBadge.textContent = target.region_code || "UN";
+  regionBadge.className = `qp-region-badge ${regionEmblemClass(target.region_code)}`;
+
+  $("script-dialog-title").textContent = target.name;
+
+  const statusPill = $("script-status-pill");
+  statusPill.className = `qp-status-pill qp-status-${target.status}`;
+  statusPill.textContent =
+    target.status === "online" ? "在线" : target.status === "offline" ? "离线" : "待接入";
+
+  const verPart = target.agent_version ? ` · Agent ${target.agent_version}` : "";
+  $("script-dialog-sub").textContent = `ID: ${target.id} · Token: ${target.token_hint}${verPart}`;
+
+  const plainToken = freshPlainTokens.get(target.id);
+  const banner = $("script-mode-banner");
+  const copyBtn = $("btn-copy-cmd");
+
   if (plainToken) {
-    $("installer-title").textContent = `${target.name} — 只读沙箱 Agent 部署命令`;
+    banner.classList.add("is-fresh");
+    $("installer-title").textContent = "全新安装 / Token 轮换命令（含本次明文独立 Token）";
     $("installer-token-note").textContent =
-      "✓ 已自动填入刚生成的明文独立 Token（离开页面后不再明文显示，请及时复制；重跑将保留 QP_RESOLVE_IP 等本机配置）";
-    copyBtn.textContent = "复制部署命令";
-    copyBtn.dataset.origLabel = "复制部署命令";
+      "✓ 已自动填入刚生成的明文独立 Token（离开页面后不再明文显示，请及时复制；重跑将保留主机现有 QP_RESOLVE_IP 等配置）";
+    copyBtn.textContent = "复制全新安装命令";
+    copyBtn.dataset.origLabel = "复制全新安装命令";
 
     const safeIface = (target.primary_nic || "").replace(/[^a-zA-Z0-9._,:-]+/g, "");
     const ifaceFlag = safeIface ? ` \\\n  --iface "${safeIface}"` : "";
@@ -954,14 +946,108 @@ function renderManagePanel(): void {
       `  --interval "${target.report_interval_sec}s" \\\n` +
       `  --buffer-points 120${ifaceFlag}`;
   } else {
-    // Prevent accidental copy/paste of placeholder Chinese text breaking a live node!
-    $("installer-title").textContent = `${target.name} — 二进制无感升级命令（保留现有 Token）`;
+    banner.classList.remove("is-fresh");
+    $("installer-title").textContent = "二进制无感原地升级命令（保留现有 Token）";
     $("installer-token-note").textContent =
-      `当前存储指纹: ${target.token_hint}（服务端仅存 SHA-256 哈希；此命令保留主机原有 agent.env 与优选 IP。若需全新安装或重置 Token，请点左侧“轮换独立 Token”）`;
+      `服务端仅存 SHA-256 哈希；该命令保留主机原有 agent.env 与优选 IP。如需全新重装或重置凭证，请点下方「轮换独立 Token」。`;
     copyBtn.textContent = "复制无感升级命令";
     copyBtn.dataset.origLabel = "复制无感升级命令";
     $("installer-pre").textContent = buildUpgradeCommand(origin);
   }
+
+  $("script-uninstall-pre").textContent = buildUninstallCommand(origin);
+  return true;
+}
+
+function openScriptDialog(serverId: string): void {
+  if (!renderScriptDialogContent(serverId)) return;
+  const dlg = $("script-dialog") as HTMLDialogElement;
+  if (!dlg.open) dlg.showModal();
+}
+
+function switchManageSubtab(sub: "nodes" | "notify" | "system"): void {
+  activeManageSubtab = sub;
+  document.querySelectorAll<HTMLButtonElement>('.qp-subtabs [role="tab"]').forEach((btn) => {
+    const sel = btn.dataset.subtab === sub;
+    btn.setAttribute("aria-selected", String(sel));
+  });
+  $("subpanel-nodes").hidden = sub !== "nodes";
+  $("subpanel-notify").hidden = sub !== "notify";
+  $("subpanel-system").hidden = sub !== "system";
+
+  if (sub === "nodes") {
+    renderManagePanel();
+    void loadEnrollTokens();
+  } else if (sub === "notify" || sub === "system") {
+    renderSystemCheatsheet();
+    void loadNotifySettingsForm();
+  }
+}
+
+function renderSystemCheatsheet(): void {
+  const origin = window.location.origin;
+  $("sys-upgrade-pre").textContent = buildUpgradeCommand(origin);
+  $("sys-uninstall-pre").textContent = buildUninstallCommand(origin);
+}
+
+function renderManagePanel(): void {
+  const listEl = $("manage-nodes-list");
+  $("subtab-nodes-count").textContent = String(serversCache.length);
+  renderSystemCheatsheet();
+
+  if (serversCache.length === 0) {
+    listEl.innerHTML = `<div class="qp-muted-xs">尚未创建节点，可使用上方「单次自动接入」或右上角「+ 手动新增节点」生成第一台服务器的独立上报凭证。</div>`;
+    return;
+  }
+
+  const q = manageSearchQuery.trim().toLowerCase();
+  const visible = q
+    ? serversCache.filter((s) => {
+        const hay = `${s.name} ${s.id} ${s.region_code} ${s.region_label} ${s.agent_version || ""} ${s.notes || ""}`.toLowerCase();
+        return hay.includes(q);
+      })
+    : serversCache;
+
+  if (visible.length === 0) {
+    listEl.innerHTML = `<div class="qp-muted-xs">未找到匹配「${esc(manageSearchQuery.trim())}」的节点。</div>`;
+    return;
+  }
+
+  listEl.innerHTML = visible
+    .map((s) => {
+      const hasFresh = freshPlainTokens.has(s.id);
+      const statusLabel = s.status === "online" ? "在线" : s.status === "offline" ? "离线" : "待接入";
+      const verBadge = s.agent_version
+        ? `<span class="qp-mini-pill">${esc(s.agent_version)}</span>`
+        : `<span class="qp-mini-pill">未上报</span>`;
+      const freshBadge = hasFresh
+        ? `<span class="qp-mini-pill qp-mini-pill-fresh">新 Token 待复制</span>`
+        : "";
+      return `
+        <div class="qp-manage-row ${hasFresh ? "selected" : ""}">
+          <div class="qp-manage-row-main">
+            <span class="qp-node-dot ${esc(s.status)}" title="${statusLabel}" aria-label="${statusLabel}"></span>
+            <div class="qp-manage-row-info">
+              <div class="qp-manage-row-title">
+                <strong>${esc(s.name)}</strong>
+                <span class="qp-mini-pill">${esc(s.region_code)}</span>
+                ${verBadge}
+                ${freshBadge}
+              </div>
+              <div class="qp-manage-meta qp-mono">
+                <span>${esc(s.id)}</span>
+                <span>Token: ${esc(s.token_hint)}</span>
+              </div>
+            </div>
+          </div>
+          <div class="qp-btn-row">
+            <button type="button" class="qp-mini-action" data-open-script="${esc(s.id)}">部署 / 升级脚本</button>
+            <button type="button" class="qp-mini-action" data-edit-manage="${esc(s.id)}">编辑参数</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
 }
 
 async function loadEnrollTokens(): Promise<void> {
@@ -1136,8 +1222,21 @@ function renderNotifyBindingWarning(): void {
     }
   }
 
+  // Hide From/To email fields when email channel is disabled (`none`) for a cleaner workspace
+  const emailAddrRow = document.getElementById("email-addr-row");
+  if (emailAddrRow) {
+    emailAddrRow.hidden = provider === "none";
+  }
+
+  const notifySubBadge = document.getElementById("subtab-notify-badge");
+
   if (!enabled) {
     warnEl.hidden = true;
+    if (notifySubBadge) {
+      notifySubBadge.textContent = "已暂停";
+      notifySubBadge.classList.remove("qp-subtab-badge-warn");
+      notifySubBadge.hidden = false;
+    }
     return;
   }
 
@@ -1190,11 +1289,17 @@ function renderNotifyBindingWarning(): void {
 
   if (issues.length === 0) {
     warnEl.hidden = true;
+    if (notifySubBadge) notifySubBadge.hidden = true;
     return;
   }
 
   warnEl.textContent = `⚠ 告警通道待补齐：${issues.join("；")}。`;
   warnEl.hidden = false;
+  if (notifySubBadge) {
+    notifySubBadge.textContent = "待补齐";
+    notifySubBadge.classList.add("qp-subtab-badge-warn");
+    notifySubBadge.hidden = false;
+  }
 }
 
 function renderCronHealth(health?: CronHealthInfo): void {
@@ -1210,15 +1315,19 @@ function renderCronHealth(health?: CronHealthInfo): void {
   dailyEl.textContent = lastDaily || "等待每日 09:00 后触发";
 
   const staleSec = lastHourly > 0 ? Math.max(0, serverTimeSec - lastHourly) : Infinity;
+  const subDot = document.getElementById("subtab-cron-dot");
   if (lastHourly > 0 && staleSec <= 7500) {
     badgeEl.textContent = "● 运行正常";
     badgeEl.className = "qp-status-pill qp-status-online";
+    if (subDot) subDot.className = "qp-subtab-dot is-ok";
   } else if (lastHourly > 0) {
     badgeEl.textContent = `⚠ 距上次归档已 ${Math.round(staleSec / 3600)}h`;
     badgeEl.className = "qp-status-pill qp-status-offline";
+    if (subDot) subDot.className = "qp-subtab-dot is-warn";
   } else {
     badgeEl.textContent = "○ 待首次归档";
     badgeEl.className = "qp-status-pill qp-status-pending";
+    if (subDot) subDot.className = "qp-subtab-dot";
   }
 }
 
@@ -1305,7 +1414,7 @@ function openEditorDialog(serverId = ""): void {
 
 function switchTab(tab: "overview" | "events" | "manage"): void {
   activeTab = tab;
-  document.querySelectorAll<HTMLButtonElement>('[role="tab"]').forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>('.qp-tabs [role="tab"]').forEach((btn) => {
     const sel = btn.dataset.tab === tab;
     btn.setAttribute("aria-selected", String(sel));
   });
@@ -1359,6 +1468,10 @@ async function refreshOverview(): Promise<boolean> {
       const latestSrv = serversCache.find((s) => s.id === detailServerId);
       if (latestSrv) renderDetailHeaderAndSpecs(latestSrv);
     }
+    const scriptDlg = $("script-dialog") as HTMLDialogElement;
+    if (scriptDlg.open && scriptServerId) {
+      renderScriptDialogContent(scriptServerId);
+    }
     if (activeTab === "manage") {
       renderManagePanel();
       void loadEnrollTokens();
@@ -1408,12 +1521,13 @@ function wireDelegatedContainers(): void {
   const enrollPendingEl = $("enroll-pending-list");
   const detailDlg = $("detail-dialog");
 
-  // KPI Card 4 warning shortcut -> Manage notify settings
+  // KPI Card 4 warning shortcut -> Manage -> Notification Channels sub-tab
   kpiEl.addEventListener("click", (e) => {
     const btn = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-jump-notify]");
     if (!btn) return;
     switchTab("manage");
-    setTimeout(() => ($("cfg-notify-to") as HTMLInputElement).focus(), 60);
+    switchManageSubtab("notify");
+    setTimeout(() => ($("cfg-notify-provider") as HTMLSelectElement).focus(), 60);
   });
 
   // Cards Grid: edit / script / detail open (click + Enter keydown + Space keyup)
@@ -1429,9 +1543,7 @@ function wireDelegatedContainers(): void {
     const scriptBtn = target.closest<HTMLElement>("[data-script-id]");
     if (scriptBtn) {
       e.stopPropagation();
-      selectedManageId = scriptBtn.dataset.scriptId || "";
-      switchTab("manage");
-      renderManagePanel();
+      openScriptDialog(scriptBtn.dataset.scriptId || "");
       return;
     }
     if (target.closest(".qp-drag-handle")) return;
@@ -1484,14 +1596,13 @@ function wireDelegatedContainers(): void {
     }
   });
 
-  // Manage Panel fleet list
+  // Manage Panel fleet list -> open centered Script Modal or Editor Dialog
   manageListEl.addEventListener("click", (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
-    const selBtn = target.closest<HTMLElement>("[data-select-manage]");
-    if (selBtn) {
-      selectedManageId = selBtn.dataset.selectManage || "";
-      renderManagePanel();
+    const scriptBtn = target.closest<HTMLElement>("[data-open-script]");
+    if (scriptBtn) {
+      openScriptDialog(scriptBtn.dataset.openScript || "");
       return;
     }
     const editBtn = target.closest<HTMLElement>("[data-edit-manage]");
@@ -1532,13 +1643,73 @@ async function bootstrap(): Promise<void> {
   initThemeControls();
   setupDialogEnhancements($("detail-dialog") as HTMLDialogElement);
   setupDialogEnhancements($("editor-dialog") as HTMLDialogElement);
+  setupDialogEnhancements($("script-dialog") as HTMLDialogElement);
   wireDelegatedContainers();
 
-  // Tab navigation
-  document.querySelectorAll<HTMLButtonElement>('[role="tab"]').forEach((btn) => {
+  // Top-level Tab navigation
+  document.querySelectorAll<HTMLButtonElement>('.qp-tabs [role="tab"]').forEach((btn) => {
     btn.addEventListener("click", () => {
       switchTab((btn.dataset.tab || "overview") as "overview" | "events" | "manage");
     });
+  });
+
+  // Manage Panel Sub-Tab navigation
+  document.querySelectorAll<HTMLButtonElement>('.qp-subtabs [role="tab"]').forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchManageSubtab((btn.dataset.subtab || "nodes") as "nodes" | "notify" | "system");
+    });
+  });
+
+  // Manage Panel inline fleet search (IME-safe)
+  const manageSearchInput = $("manage-node-search") as HTMLInputElement;
+  const clearManageSearchBtn = $("btn-clear-manage-search");
+  const syncManageSearch = () => {
+    manageSearchQuery = manageSearchInput.value;
+    clearManageSearchBtn.hidden = manageSearchQuery.trim().length === 0;
+    renderManagePanel();
+  };
+  manageSearchInput.addEventListener("input", syncManageSearch);
+  manageSearchInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && manageSearchInput.value) {
+      e.preventDefault();
+      manageSearchInput.value = "";
+      syncManageSearch();
+    }
+  });
+  clearManageSearchBtn.addEventListener("click", () => {
+    manageSearchInput.value = "";
+    syncManageSearch();
+    manageSearchInput.focus();
+  });
+
+  // Global upgrade & system cheatsheet copy buttons
+  $("btn-copy-global-upgrade").addEventListener("click", () => {
+    void copyTextWithFeedback($("btn-copy-global-upgrade"), buildUpgradeCommand(window.location.origin));
+  });
+  $("btn-sys-copy-upgrade").addEventListener("click", () => {
+    void copyTextWithFeedback($("btn-sys-copy-upgrade"), buildUpgradeCommand(window.location.origin));
+  });
+  $("btn-sys-copy-uninstall").addEventListener("click", () => {
+    void copyTextWithFeedback($("btn-sys-copy-uninstall"), buildUninstallCommand(window.location.origin));
+  });
+  $("btn-copy-uninstall").addEventListener("click", () => {
+    void copyTextWithFeedback($("btn-copy-uninstall"), buildUninstallCommand(window.location.origin));
+  });
+  $("btn-run-cron-manage").addEventListener("click", async () => {
+    const btn = $("btn-run-cron-manage") as HTMLButtonElement;
+    btn.disabled = true;
+    btn.textContent = "巡检与聚合执行中...";
+    try {
+      await fetch("/api/v1/cron/run", { method: "POST" });
+      await refreshOverview();
+      await loadNotifySettingsForm();
+      btn.textContent = "✓ 已完成巡检与聚合";
+    } catch {
+      btn.textContent = "⚠ 执行失败";
+    } finally {
+      btn.disabled = false;
+      setTimeout(() => (btn.textContent = "立即执行一次巡检与小时归档"), 1800);
+    }
   });
 
   // Overview region filters
@@ -1605,6 +1776,7 @@ async function bootstrap(): Promise<void> {
   // Quick single-use auto-enroll shortcut
   $("btn-quick-enroll").addEventListener("click", () => {
     switchTab("manage");
+    switchManageSubtab("nodes");
     setTimeout(() => ($("enroll-preset-name") as HTMLInputElement).focus(), 50);
   });
 
@@ -1721,13 +1893,13 @@ async function bootstrap(): Promise<void> {
 
     if (res.id && res.token) {
       freshPlainTokens.set(res.id, res.token);
-      selectedManageId = res.id;
+      scriptServerId = res.id;
     }
 
     await closeDialogSmooth($("editor-dialog") as HTMLDialogElement);
     await refreshOverview();
-    if (mode === "create") {
-      switchTab("manage");
+    if (mode === "create" && res.id) {
+      openScriptDialog(res.id);
     }
   });
 
@@ -1741,18 +1913,25 @@ async function bootstrap(): Promise<void> {
     await refreshOverview();
   });
 
-  // Rotate token & Copy install/upgrade command
+  // Script dialog: edit shortcut, rotate token & copy install/upgrade command
+  $("btn-script-edit").addEventListener("click", async () => {
+    const id = scriptServerId;
+    if (!id) return;
+    await closeDialogSmooth($("script-dialog") as HTMLDialogElement);
+    openEditorDialog(id);
+  });
+
   $("btn-rotate-token").addEventListener("click", async () => {
-    if (!selectedManageId) return;
+    if (!scriptServerId) return;
     if (!window.confirm("轮换后旧 Token 将立即失效，需在对应 VPS 重新执行安装脚本更新 Token。确定继续？")) return;
-    const resp = await fetch(`/api/v1/servers/${encodeURIComponent(selectedManageId)}/rotate-token`, {
+    const resp = await fetch(`/api/v1/servers/${encodeURIComponent(scriptServerId)}/rotate-token`, {
       method: "POST",
     });
     const res = (await resp.json()) as { ok: boolean; id: string; token?: string };
     if (res.ok && res.token) {
       freshPlainTokens.set(res.id, res.token);
       await refreshOverview();
-      renderManagePanel();
+      renderScriptDialogContent(res.id);
     }
   });
 
