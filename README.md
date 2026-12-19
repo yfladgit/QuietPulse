@@ -1,0 +1,110 @@
+# QuietPulse（静默脉搏）
+
+基于 **Cloudflare Workers + D1 + Cron Triggers** 的私有极简服务器监控探针，专为 **国内外混合 Linux VPS（含对网络指纹敏感节点）** 设计，零第三方运行时依赖，可在 Cloudflare 免费套餐内长期稳定运行。
+
+## 核心特性与安全红线
+
+- **真正低频静默、零常驻长连接**：不使用 Durable Objects / WebSocket；Go 只读静态 Agent（`CGO_ENABLED=0`）每 `60s` 发起一次无状态 `HTTPS POST`（显式关闭 HTTP/TCP Keep-Alive，发完即断）；国内机晚高峰断连时在内存环形队列缓存最近 **120–180 个采样点（2–3 小时）**，恢复后单次批量补传并完整归档至 30/90 天历史表。
+- **天生零远控、零入站端口、零主动拨测**：无 WebSSH、无远程命令下发、无自动更新、无 Ping/TCP 延迟拨测、无第三方 IP 地理查询（由 Cloudflare 边缘 `request.cf` 原生判别国内外与推荐离线防抖阈值）；每台服务器独立上报 `Token`（D1 仅存 SHA-256 哈希），`systemd` 最小权限只读沙箱运行（`ProtectSystem=strict`、`CapabilityBoundingSet=`、`MemoryMax=32M`、`CPUQuota=5%`）。
+- **精准月流量续算与 D1 免费配额极致优化**：自动排除 `lo / docker* / veth* / tun* / wg*` 及 Linux sysfs 任意自定义命名的网桥、TUN/TAP、WireGuard、VXLAN、MACVLAN、VLAN 虚拟接口；基于内核 `boot_id` 自动无损续算重启前后流量；磁盘使用率对齐 GNU `df` 非 root 可用口径；`metrics_raw`（8 天明细）+ `metrics_hourly`（180 天小时聚合）采用纯复合主键 `WITHOUT ROWID` 无冗余二级索引设计，60s 采样下免费版 10 万行/天 D1 写额度可稳定承载 **20+ 台节点**。
+- **多通道边沿告警（邮件 + 企业微信 + Telegram）**：支持 **Cloudflare 原生 `send_email`**、**Resend**、**Brevo**，以及 **企业微信群机器人 Webhook** 与 **Telegram Bot** 多通道并行推送（也可纯 IM 推送不配邮箱）；严格状态边沿跃迁触发 + 并发窗口闭环 + 失败冷却自愈重试，杜绝告警轰炸与恢复漏报。
+- **现代原生 Web 面板**：零框架、零运行时第三方依赖（打包后约 64KB），严格 `script-src 'self'` CSP、防爆破登录限流、同源 `Origin` / `Sec-Fetch-Site` CSRF 防护、原生 `<dialog>`、`light-dark()` 主题切换、手写交互式 SVG 双曲线与指针/键盘双模 FLIP 卡片排序。
+
+---
+
+## 一、本地启动与实盘预览
+
+前置依赖：Node.js `>= 22.13`（推荐 `24.x`）、`pnpm >= 9.x`。
+
+```bash
+cd worker
+
+# 1. 复制配置文件模板（wrangler.jsonc 已被 .gitignore 忽略，不会泄露个人配置）
+cp wrangler.example.jsonc wrangler.jsonc
+
+# 2. 安装依赖、执行全栈严格类型检查与单元测试
+pnpm install
+pnpm run typecheck
+pnpm test
+
+# 3. 初始化本地 D1 表结构并启动开发服务器 (http://127.0.0.1:8788)
+pnpm run db:migrate:local
+pnpm run dev
+
+# 4. (可选，另开终端) 注入 6 台 90 天演示数据以体验完整图表与告警流
+pnpm run seed:local
+```
+
+> 本地未设置 `ADMIN_PASSWORD` 时，仅限 `127.0.0.1` / `localhost` 生效默认调试口令 `quietpulse-dev-admin`；公网域名下若未配置 `ADMIN_PASSWORD` Secret 会自动 fail-closed 返回 `503`。
+
+---
+
+## 二、正式部署到 Cloudflare（免费套餐即可）
+
+1. **创建配置文件与 D1 数据库**：
+   ```bash
+   cd worker
+   cp wrangler.example.jsonc wrangler.jsonc
+   npx wrangler login
+   npx wrangler d1 create quietpulse-db
+   ```
+   将输出的 `database_id` 填入 `worker/wrangler.jsonc` 的 `d1_databases[0].database_id`，并将 `routes[0].pattern` 改为你的自定义监控域名（例如 `pulse.example.com`）。
+
+2. **执行远程 D1 迁移并设置管理员强口令与会话密钥**：
+   ```bash
+   pnpm run db:migrate:remote
+   npx wrangler secret put ADMIN_PASSWORD
+   npx wrangler secret put SESSION_SECRET
+   ```
+
+3. **配置告警通道（邮件 / 企业微信 / Telegram，可单选或多通道并行）**：
+   - **Cloudflare 原生邮件 (`cf_email`)**：在 Cloudflare 控制台开启 Email Routing 并验证外部收件邮箱，保留 `wrangler.jsonc` 中的 `send_email` 绑定，部署后在面板「节点接入与告警配置」填写发件/收件邮箱即可。
+   - **Resend / Brevo (`resend` / `brevo`)**：执行 `npx wrangler secret put RESEND_API_KEY`（或 `BREVO_API_KEY`），不改动主域名 MX 记录。
+   - **企业微信机器人 (`WECOM_WEBHOOK_URL`)**：执行 `npx wrangler secret put WECOM_WEBHOOK_URL` 粘贴群机器人 Webhook 地址，在面板勾选启用。
+   - **Telegram Bot (`TG_BOT_TOKEN` + `TG_CHAT_ID`)**：执行 `npx wrangler secret put TG_BOT_TOKEN` 与 `npx wrangler secret put TG_CHAT_ID`，在面板勾选启用（若不需要邮件，可将邮件驱动选为 `不启用邮件`）。
+
+4. **构建并发布上线**：
+   ```bash
+   pnpm run typecheck
+   pnpm test
+   pnpm run deploy
+   ```
+
+> **Cloudflare Access 防刷提示**：面板已内置 `HttpOnly` 签名 Cookie 鉴权、同源 CSRF 防护与内存态登录防爆破限流（未登录请求零 D1 读消耗）。若额外给域名叠加了 Cloudflare Access (Zero Trust)，请务必将 `/api/v1/report`、`/api/v1/enroll`、`/install-agent.sh` 与 `/releases/*` 四条路径设为 **Bypass**。
+
+---
+
+## 三、构建与部署 Linux 只读 Agent
+
+1. **获取双架构静态二进制（`linux/amd64` & `linux/arm64`）**：
+   - 推送版本标签（如 `v1.2.1`）或在 GitHub Actions 手动运行 [`.github/workflows/build-agent.yml`](.github/workflows/build-agent.yml)，自动执行 `go vet`、`go test` 并产出 `qp-agent-linux-amd64`、`qp-agent-linux-arm64` 与 `SHA256SUMS.txt`。
+   - 将三份产物放入 `worker/public/releases/` 后执行 `pnpm run deploy`（由你自己的 Worker 域名同源托管），或在 `wrangler.jsonc` 中配置 `AGENT_RELEASE_BASE_URL` 指向 GitHub Release 下载基址。
+
+2. **一键接入 Linux VPS（支持单次自动接入或独立 Token 接入）**：
+   - **推荐（单次自动接入，用过即作废）**：在面板点击 `⚡ 单次自动接入` 生成命令并在目标 VPS 执行：
+     ```bash
+     curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- \
+       --enroll-key "qpe_<单次接入码>"
+     ```
+   - **手动独立 Token 接入**：在面板新建节点获取专属命令执行：
+     ```bash
+     curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- \
+       --endpoint "https://pulse.example.com/api/v1/report" \
+       --token "qp_tokyo_edge_01_xxxx" \
+       --interval "60s" \
+       --buffer-points 120
+     ```
+   - **已有节点无感原地升级（保留现有 Token 与 `agent.env`）**：
+     ```bash
+     curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- --upgrade-only
+     ```
+   - **国内机优选 Cloudflare IP（多 IP 自动故障切换 + DNS 回退）**：在 `/etc/quietpulse/agent.env` 中追加 `QP_RESOLVE_IP=优选IP1,优选IP2`（支持方括号 IPv6）后执行 `sudo systemctl restart qp-agent.service` 即可，保留完整 HTTPS SNI 校验；重跑安装脚本会自动保留 `QP_RESOLVE_IP` 与 `QP_DISK_PATH`。
+
+---
+
+## 文档、安全与开源协议
+
+- 完整部署、排障与 D1 诊断手册：[OPS_MANUAL.md](OPS_MANUAL.md)
+- 安全架构说明与漏洞披露：[SECURITY.md](SECURITY.md)
+- 参与贡献与开发规范：[CONTRIBUTING.md](CONTRIBUTING.md)
+- 开源协议：[MIT License](LICENSE)

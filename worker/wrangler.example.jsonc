@@ -1,0 +1,40 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "quietpulse",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-02-14",
+  "workers_dev": false,
+  "routes": [
+    {
+      "pattern": "pulse.example.com",
+      "custom_domain": true
+    }
+  ],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS"
+  },
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
+  "vars": {
+    "ALERT_EMAIL_PROVIDER": "cf_email",
+    "ALERT_EMAIL_FROM": "pulse@example.com",
+    "ALERT_EMAIL_TO": "",
+    "ALERT_COOLDOWN_MINUTES": "30",
+    "SESSION_TTL_HOURS": "720"
+  },
+  "send_email": [
+    {
+      "name": "SEND_EMAIL"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "quietpulse-db",
+      "database_id": "YOUR_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ]
+}

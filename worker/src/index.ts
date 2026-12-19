@@ -1,0 +1,217 @@
+import {
+  handleAuthLogin,
+  handleAuthLogout,
+  handleCreateServer,
+  handleDeleteServer,
+  handleEventsList,
+  handleGetSettings,
+  handleOverview,
+  handlePutSettings,
+  handleReorderServers,
+  handleRotateToken,
+  handleServerHistory,
+  handleTestNotify,
+  handleUpdateServer,
+} from "./api";
+import {
+  isAdminAuthenticated,
+  isAdminPasswordConfigured,
+  isSameOriginRequest,
+  isUsingDefaultDevPassword,
+} from "./auth";
+import { runScheduledTasks } from "./cron";
+import {
+  handleAgentEnroll,
+  handleCreateEnrollToken,
+  handleListEnrollTokens,
+  handleRevokeEnrollToken,
+} from "./enroll";
+import { handleAgentReport } from "./ingest";
+import { buildAgentInstallScript } from "./installer";
+import type { Env } from "./types";
+
+const SECURITY_HEADERS: Record<string, string> = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "no-referrer",
+};
+
+function withSecurityHeaders(resp: Response, isApi = false): Response {
+  const headers = new Headers(resp.headers);
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+    if (!headers.has(k)) headers.set(k, v);
+  }
+  if (isApi && !headers.has("Cache-Control")) {
+    headers.set("Cache-Control", "no-store");
+  }
+  return new Response(resp.body, {
+    status: resp.status,
+    statusText: resp.statusText,
+    headers,
+  });
+}
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    const url = new URL(req.url);
+    const { pathname } = url;
+    const method = req.method.toUpperCase();
+
+    try {
+      // 1. Public Agent Bootstrap Script (read-only systemd installer)
+      if (pathname === "/install-agent.sh" && method === "GET") {
+        const script = buildAgentInstallScript(url.origin, env);
+        return withSecurityHeaders(
+          new Response(script, {
+            status: 200,
+            headers: { "Content-Type": "text/x-shellscript; charset=utf-8" },
+          })
+        );
+      }
+
+      // 2. Agent Telemetry Report & Single-Use Auto-Enroll Endpoints (CF Access Bypass paths)
+      if (pathname === "/api/v1/report" && method === "POST") {
+        return withSecurityHeaders(await handleAgentReport(req, env), true);
+      }
+      if (pathname === "/api/v1/enroll" && method === "POST") {
+        return withSecurityHeaders(await handleAgentEnroll(req, env), true);
+      }
+
+      // 3. Auth Endpoints (Zero D1 reads!)
+      if (pathname === "/api/v1/auth/login" && method === "POST") {
+        if (!isSameOriginRequest(req, url, false)) {
+          return withSecurityHeaders(
+            Response.json({ ok: false, error: "Forbidden cross-origin request" }, { status: 403 }),
+            true
+          );
+        }
+        return withSecurityHeaders(await handleAuthLogin(req, env), true);
+      }
+      if (pathname === "/api/v1/auth/logout" && method === "POST") {
+        if (!isSameOriginRequest(req, url, true)) {
+          return withSecurityHeaders(
+            Response.json({ ok: false, error: "Forbidden cross-origin request" }, { status: 403 }),
+            true
+          );
+        }
+        return withSecurityHeaders(handleAuthLogout(req), true);
+      }
+      if (pathname === "/api/v1/auth/check" && method === "GET") {
+        const authed = await isAdminAuthenticated(req, env);
+        return withSecurityHeaders(
+          Response.json({
+            ok: true,
+            authenticated: authed,
+            password_configured: isAdminPasswordConfigured(env),
+            default_dev_password: isUsingDefaultDevPassword(env, req),
+          }),
+          true
+        );
+      }
+
+      // 4. Protected Dashboard & Admin APIs — Reject BEFORE touching D1 to protect free quota!
+      if (pathname.startsWith("/api/")) {
+        const authed = await isAdminAuthenticated(req, env);
+        if (!authed) {
+          return withSecurityHeaders(
+            Response.json({ ok: false, error: "Unauthorized" }, { status: 401 }),
+            true
+          );
+        }
+
+        // Enforce strict same-origin check on Cookie-authenticated state-changing requests
+        // (defends against sibling-subdomain CSRF where SameSite=Strict still sends cookies)
+        if (method !== "GET" && method !== "HEAD" && !isSameOriginRequest(req, url, true)) {
+          return withSecurityHeaders(
+            Response.json({ ok: false, error: "Forbidden cross-origin request" }, { status: 403 }),
+            true
+          );
+        }
+
+        if (pathname === "/api/v1/overview" && method === "GET") {
+          return withSecurityHeaders(await handleOverview(env, req), true);
+        }
+        if (pathname === "/api/v1/events" && method === "GET") {
+          return withSecurityHeaders(await handleEventsList(url, env), true);
+        }
+        if (pathname === "/api/v1/servers" && method === "POST") {
+          return withSecurityHeaders(await handleCreateServer(req, env), true);
+        }
+        if (pathname === "/api/v1/servers/reorder" && method === "POST") {
+          return withSecurityHeaders(await handleReorderServers(req, env), true);
+        }
+        if (pathname === "/api/v1/enroll-tokens" && method === "GET") {
+          return withSecurityHeaders(await handleListEnrollTokens(env), true);
+        }
+        if (pathname === "/api/v1/enroll-tokens" && method === "POST") {
+          return withSecurityHeaders(await handleCreateEnrollToken(req, env), true);
+        }
+        const revokeEnrollMatch = /^\/api\/v1\/enroll-tokens\/([a-f0-9]+)$/.exec(pathname);
+        if (revokeEnrollMatch && method === "DELETE") {
+          return withSecurityHeaders(await handleRevokeEnrollToken(revokeEnrollMatch[1], env), true);
+        }
+        if (pathname === "/api/v1/settings" && method === "GET") {
+          return withSecurityHeaders(await handleGetSettings(env), true);
+        }
+        if (pathname === "/api/v1/settings" && method === "PUT") {
+          return withSecurityHeaders(await handlePutSettings(req, env), true);
+        }
+        if (pathname === "/api/v1/notify/test" && method === "POST") {
+          return withSecurityHeaders(await handleTestNotify(env), true);
+        }
+        // Manual cron trigger endpoint for admin testing/debugging
+        if (pathname === "/api/v1/cron/run" && method === "POST") {
+          const res = await runScheduledTasks(env);
+          return withSecurityHeaders(Response.json({ ok: true, ...res }), true);
+        }
+
+        const histMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)\/history$/.exec(pathname);
+        if (histMatch && method === "GET") {
+          return withSecurityHeaders(await handleServerHistory(histMatch[1], url, env), true);
+        }
+
+        const rotateMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)\/rotate-token$/.exec(pathname);
+        if (rotateMatch && method === "POST") {
+          return withSecurityHeaders(await handleRotateToken(rotateMatch[1], env), true);
+        }
+
+        const srvMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)$/.exec(pathname);
+        if (srvMatch) {
+          if (method === "PUT") {
+            return withSecurityHeaders(await handleUpdateServer(srvMatch[1], req, env), true);
+          }
+          if (method === "DELETE") {
+            return withSecurityHeaders(await handleDeleteServer(srvMatch[1], env), true);
+          }
+        }
+
+        return withSecurityHeaders(
+          Response.json({ ok: false, error: "API route not found" }, { status: 404 }),
+          true
+        );
+      }
+
+      // 5. Fallback to static frontend assets
+      if (env.ASSETS) {
+        return withSecurityHeaders(await env.ASSETS.fetch(req));
+      }
+      return new Response("Not Found", { status: 404 });
+    } catch (err) {
+      console.error("[QuietPulse Worker Error]", err);
+      return withSecurityHeaders(
+        Response.json(
+          {
+            ok: false,
+            error: "Internal Server Error",
+          },
+          { status: 500 }
+        ),
+        pathname.startsWith("/api/")
+      );
+    }
+  },
+
+  async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(runScheduledTasks(env, controller.scheduledTime || Date.now()));
+  },
+} satisfies ExportedHandler<Env>;

@@ -1,0 +1,146 @@
+export type BillingMode = "bidirectional" | "tx_only" | "max_dir";
+export type ServerStatus = "pending" | "online" | "offline";
+export type EventCategory =
+  | "offline"
+  | "recovery"
+  | "jitter_healed"
+  | "traffic"
+  | "expiry"
+  | "reboot"
+  | "system";
+export type EventSeverity = "info" | "warn" | "critical" | "ok";
+
+export interface SendEmailBinding {
+  send(message: unknown): Promise<void>;
+}
+
+export interface Env {
+  DB: D1Database;
+  ASSETS: Fetcher;
+  SEND_EMAIL?: SendEmailBinding;
+
+  // Secrets / Vars
+  ADMIN_PASSWORD?: string;
+  SESSION_SECRET?: string;
+
+  ALERT_EMAIL_PROVIDER?: string; // cf_email | resend | brevo | console | none
+  ALERT_EMAIL_FROM?: string;
+  ALERT_EMAIL_TO?: string;
+  ALERT_COOLDOWN_MINUTES?: string;
+  SESSION_TTL_HOURS?: string;
+
+  RESEND_API_KEY?: string;
+  BREVO_API_KEY?: string;
+
+  // Phase 2 multi-channel IM notifiers (Worker Secrets)
+  WECOM_WEBHOOK_URL?: string;
+  TG_BOT_TOKEN?: string;
+  TG_CHAT_ID?: string;
+  TG_API_BASE?: string;
+
+  // Optional GitHub release base URL for binary download in install-agent.sh
+  AGENT_RELEASE_BASE_URL?: string;
+}
+
+export interface ServerRow {
+  id: string;
+  name: string;
+  region_code: string;
+  region_label: string;
+  is_domestic: number;
+  token_hash: string;
+  token_hint: string;
+  sort_order: number;
+  primary_nic: string;
+
+  billing_mode: BillingMode;
+  billing_reset_day: number;
+  monthly_quota_gb: number;
+  current_cycle_key: string;
+  cycle_rx_bytes: number;
+  cycle_tx_bytes: number;
+  traffic_alert_level: number;
+
+  expiry_date: string;
+  price_label: string;
+  expiry_alert_level: number;
+
+  offline_threshold_sec: number;
+  report_interval_sec: number;
+  notes: string;
+
+  status: ServerStatus;
+  os_info: string;
+  kernel_info: string;
+  arch: string;
+  cpu_cores: number;
+  cpu_model?: string;
+  virt_type?: string;
+  agent_version?: string;
+  boot_id: string;
+  uptime_sec: number;
+  cpu_pct: number;
+  load_1: number;
+  load_5: number;
+  load_15?: number;
+  mem_used_bytes: number;
+  mem_total_bytes: number;
+  swap_used_bytes: number;
+  swap_total_bytes: number;
+  disk_used_bytes: number;
+  disk_total_bytes: number;
+  rx_rate_bps: number;
+  tx_rate_bps: number;
+  last_raw_rx_bytes: number;
+  last_raw_tx_bytes: number;
+  detected_nic: string;
+  sparkline_json: string;
+
+  last_seen_at: number;
+  last_sample_ts?: number;
+  offline_since: number;
+  offline_notified?: number;
+  last_alert_at: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AgentSamplePoint {
+  ts: number; // Unix seconds
+  boot_id: string;
+  uptime_sec: number;
+  cpu_pct: number;
+  load_1: number;
+  load_5?: number;
+  load_15?: number;
+  mem_used_bytes: number;
+  mem_total_bytes: number;
+  swap_used_bytes?: number;
+  swap_total_bytes?: number;
+  disk_used_bytes: number;
+  disk_total_bytes: number;
+  rx_total_bytes: number;
+  tx_total_bytes: number;
+  rx_rate_bps?: number;
+  tx_rate_bps?: number;
+  nic?: string;
+}
+
+export interface AgentReportPayload {
+  os_info?: string;
+  kernel_info?: string;
+  arch?: string;
+  cpu_cores?: number;
+  cpu_model?: string;
+  virt_type?: string;
+  agent_version?: string;
+  sample?: AgentSamplePoint;
+  samples?: AgentSamplePoint[];
+}
+
+export interface SparkPoint {
+  t: number;
+  c: number; // cpu_pct
+  m: number; // mem_pct
+  n: number; // combined network KB/s
+}

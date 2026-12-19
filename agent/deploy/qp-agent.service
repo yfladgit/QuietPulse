@@ -1,0 +1,39 @@
+[Unit]
+Description=QuietPulse Silent Read-Only Telemetry Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qpagent
+Group=qpagent
+Environment=GOMEMLIMIT=16MiB
+EnvironmentFile=/etc/quietpulse/agent.env
+ExecStart=/usr/local/bin/qp-agent
+Restart=always
+RestartSec=15s
+
+# Hardened read-only systemd sandbox (zero privilege escalation, bounded RAM/CPU)
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+MemoryMax=32M
+CPUQuota=5%
+
+[Install]
+WantedBy=multi-user.target

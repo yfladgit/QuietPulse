@@ -1,0 +1,719 @@
+# QuietPulse 部署与运维排障手册（小白 & AI 实施版）
+
+> **适用版本**：QuietPulse Worker `v1.2.1`（D1 Migrations `0001`–`0004`） / Go Agent `v1.2.1`  
+> **适用对象**：零基础运维小白（按步骤复制执行即可） & 接手本项目的 AI Coding Agent（附机器可执行规范、约束红线与验收断言）  
+> **文档范围**：覆盖从 0 到 1 部署、节点接入/升级/轮换/卸载、日常发版与备份回滚、12 类高频故障排查与速查命令。  
+> **安全声明**：本文档不含任何密码、Token、私钥、真实域名或个人邮箱；首次部署前请先执行 `cp worker/wrangler.example.jsonc worker/wrangler.jsonc` 并按实际环境替换其中的 `<YOUR_DOMAIN>` / `<YOUR_D1_DATABASE_ID>`（`worker/wrangler.jsonc` 已被 `.gitignore` 忽略，切勿提交个人生产配置）。
+
+---
+
+## 阅读导航
+
+| 角色 / 场景 | 建议阅读章节 |
+| :--- | :--- |
+| **小白首次从零部署** | 第 1 章（1 分钟看懂）→ 第 2 章（按步操作）→ 第 3 章（接入服务器） |
+| **日常接入 / 升级 / 改配置** | 第 3 章（接入/升级/云商计费口径）→ 第 4 章（发版与备份） |
+| **线上出问题要排查** | 直接跳 **第 5 章（按现象速查）** + **第 6 章（D1/Linux 诊断命令）** |
+| **AI Agent 接手开发/运维** | 必读 **1.3 安全红线** + **1.4 AI 执行协议** + **第 4 章标准发版流** + **6.1 API/表结构速查** |
+
+---
+
+## 第一章：系统全景与核心红线
+
+### 1.1 系统架构与数据流
+
+```text
+[被监控 Linux VPS (多台，支持国内 + 海外)]
+   │  Go 静态只读 Agent (/usr/local/bin/qp-agent)
+   │  · 独立低权用户 qpagent + systemd 只读沙箱 (MemoryMax=32M, CPUQuota=5%)
+   │  · 零入站监听端口、无 Ping 拨测、无 WebSSH、无自动更新
+   │  · 每 60s 发起 1 次 HTTPS POST (关闭 HTTP Keep-Alive，发完即断)
+   │  · 断网时内存环形缓存 120 点 (2 小时)，恢复后单次批量补传
+   ▼  HTTPS POST /api/v1/report  (Header: Authorization: Bearer <每机独立Token>)
+[Cloudflare Workers + Static Assets]
+   ├── 静态前端 (worker/public/* + _headers CSP 安全头) ──► 浏览器管理面板
+   ├── 鉴权与 API (worker/src/*.ts) ──► 未登录请求在查 D1 前直接返回 401 (零读消耗)
+   ├── 1 分钟 Cron (* * * * *) ──► 仅扫 servers 热表判离线 / 每小时归档 / 每日清理+续费提醒
+   ├── Cloudflare D1 (quietpulse-db)
+   │     ├── servers        (热快照表：在线状态、CPU/内存/Swap/磁盘、月流量、硬件规格)
+   │     ├── metrics_raw    (1m 原始采样，保留 8 天，支撑 24h/7d 图表)
+   │     ├── metrics_hourly (1h 聚合归档，保留 180 天，支撑 30d/90d 图表)
+   │     ├── events         (告警与系统事件流，保留 365 天)
+   │     └── kv_meta        (告警配置、Cron 游标、单次接入码 SHA-256 哈希)
+   └── 告警推送 (notify.ts) ──► Cloudflare 原生 SEND_EMAIL / Resend / Brevo + 企业微信 Webhook / Telegram Bot 并行推送
+```
+
+### 1.2 核心目录与文件清单
+
+| 路径 | 职责说明 |
+| :--- | :--- |
+| `worker/wrangler.example.jsonc` | Cloudflare Worker 配置模板（复制为被 `.gitignore` 忽略的 `worker/wrangler.jsonc` 使用） |
+| `worker/package.json` | 构建、类型检查、迁移、测试、发布脚本（`build:web`、`typecheck`、`dev`、`db:migrate:*`、`test`、`deploy`） |
+| `worker/migrations/0001_init.sql` | 初始 5 张核心表与索引（`servers`、`metrics_raw`、`metrics_hourly`、`events`、`kv_meta`） |
+| `worker/migrations/0002_reliability.sql` | 抗时钟偏移游标 `last_sample_ts` 与离线发信标记 `offline_notified` |
+| `worker/migrations/0003_host_specs.sql` | 主机硬件与运行信息列（`cpu_model`、`virt_type`、`agent_version`、`load_15`） |
+| `worker/migrations/0004_optimize_d1_indexes.sql` | 移除 `metrics_raw`/`metrics_hourly` 冗余时间戳二级索引，D1 稳态日写入直降 ~40% |
+| `worker/src/index.ts` | Worker 路由入口、同源 CSRF 防护、`Cache-Control: no-store` 安全响应头与 `scheduled` Cron 入口 |
+| `worker/src/auth.ts` | HMAC-SHA256 签名 Cookie 鉴权、内存态 IP 登录防爆破限流、生产 fail-closed 保护 |
+| `worker/src/api.ts` | 管理端 REST API（总览、历史曲线、节点增删改排序、Token 轮换、多通道通知配置、Cron 健康度） |
+| `worker/src/ingest.ts` | Agent 心跳写入、NTP 时钟回拨恢复、碰撞时间戳合并、网卡变更重设基线、流量 80%/95% 预警与恢复告警 |
+| `worker/src/enroll.ts` | 单次自动接入码管理与原子核销（`DELETE ... RETURNING` 用过即作废 + CF 原生地理判别） |
+| `worker/src/cron.ts` | 1 分钟乐观锁离线检测与并发恢复闭环、3h 回溯每小时汇总、每日 09:00（UTC+8）续费提醒与主键范围清理 |
+| `worker/src/billing.ts` | UTC+8 账单周期计算、开机重启 `boot_id` 续算、换网卡重设基线、单/双向计费口径 |
+| `worker/src/notify.ts` | 多通道告警驱动（`cf_email` / `resend` / `brevo` / `console` / `none` + 企业微信 Webhook + Telegram Bot 并行推送） |
+| `worker/src/installer.ts` | 动态生成 `GET /install-agent.sh`（Fail-Closed ELF + SHA-256 校验、`--upgrade-only`、保留 `agent.env`、最小权限沙箱） |
+| `worker/web/*` | 模块化前端源码（`index.html`、`styles.css`、`types.ts`、`format.ts`、`charts.ts`、`reorder.ts`、`app.ts`、`tsconfig.json`、`_headers`） |
+| `worker/scripts/build-web.mjs` | 使用 esbuild 将 `worker/web/*` 构建并复制到 `worker/public/` |
+| `worker/public/releases/` | 同源托管的静态 Agent 二进制（`qp-agent-linux-amd64`/`arm64`、`SHA256SUMS.txt`，已被 `.gitignore` 忽略） |
+| `worker/test/core.test.mjs` | 17 项核心单测与 `node:sqlite` 集成测试（加载全部 4 份迁移 SQL） |
+| `agent/cmd/qp-agent/main.go` | Go Agent 主程序（无 Keep-Alive 短连接、多优选 IP 故障切换与 DNS 回退、120–180 点内存缓冲） |
+| `agent/internal/collector/collector.go` | Linux 只读采集器（sysfs 网桥/TUN/`uevent` WireGuard/VXLAN 过滤、对齐 `df` 的磁盘口径、硬件规格） |
+| `agent/deploy/qp-agent.service` | 参考 systemd 最小权限沙箱服务单元文件 |
+| `.github/workflows/ci.yml` | PR / Push 全栈自动化 CI（Worker/Web `typecheck` + `test` 与 Go `vet` + `test`） |
+| `.github/workflows/build-agent.yml` | GitHub Actions 自动校验并交叉编译双架构静态二进制工作流 |
+
+### 1.3 核心安全与业务红线（绝对不可违背）
+
+1. **零反向控制**：Agent 永远是纯只读、单向出站上报进程，**禁止**加入 WebSSH、远程命令执行、远程配置拉取或自动更新。
+2. **零入站端口与零主动探测**：Agent **不得**监听任何 TCP/UDP 端口，**不得**执行 ICMP/TCP Ping 拨测，**不得**外连第三方 IP 地理查询接口（保护代理/敏感节点 IP 纯净度）。
+3. **零默认口令公网暴露**：`workers_dev` 保持 `false`；公网域名下若未设置 `ADMIN_PASSWORD` Secret，登录接口自动 fail-closed 返回 `503`，`quietpulse-dev-admin` 仅限本机 `127.0.0.1` / `localhost` 调试生效。
+4. **单机隔离与最小权限**：每台 VPS 独立 Token（D1 仅存 SHA-256 哈希）；单次接入码用过即焚且绝不落盘；VPS 上以无登录账号 `qpagent` 运行，`/etc/quietpulse/agent.env` 权限为 `0640 root:qpagent`。
+5. **保护 Cloudflare D1 免费配额**：未鉴权的 `/api/*` 请求在触达 D1 前即返回 `401`；1 分钟 Cron 仅全扫 `servers` 小热表。
+
+### 1.4 AI Coding Agent 实施协议（给未来接手的 AI）
+
+当 AI 接手维护、排障或迭代本仓库时，必须严格遵守以下执行规则：
+
+- **禁止凭记忆改代码或猜测线上状态**：改动前先读相关源码；排查线上问题先用只读 `wrangler d1 execute --remote --command "SELECT ..."` 与 `curl` / `ssh` 实测取证。
+- **严禁输出或写入明文凭据**：不得在聊天记录、脚本文件、Markdown 文档或 Git 提交中打印或硬编码 `ADMIN_PASSWORD`、`SESSION_SECRET`、各节点 Bearer Token、API Key 或 SSH 私钥；设置 Secret 一律让用户在自己终端执行 `npx wrangler secret put ...`。
+- **发版硬顺序（不可颠倒）**：
+  1. 若改了 Go 代码：`go vet ./...` → `go test -v ./...` → 交叉编译 `amd64` + `arm64` → 重新生成无 BOM UTF-8 的 `worker/public/releases/SHA256SUMS.txt`。
+  2. 前端与 Worker：`pnpm run build:web` → `pnpm run typecheck` → `pnpm test`（全绿通过）。
+  3. 若新增了 D1 迁移 SQL：**必须先** `pnpm run db:migrate:remote`（再 `db:migrate:local`），**后** `pnpm run deploy`。
+  4. 部署后必须做线上实测（首页 `200` + CSP/_headers、`/api/v1/auth/check`、`/api/v1/overview` 未登录 `401`、`/install-agent.sh` 与 `/releases/SHA256SUMS.txt`、D1 只读检查心跳入库）。
+- **修改 systemd 服务重启规范**：更新 `/usr/local/bin/qp-agent` 或 `/etc/quietpulse/agent.env` 后，必须执行 `systemctl restart qp-agent.service`（不要只跑 `systemctl enable --now`，它在服务已运行时不会重启）。
+- **Windows PowerShell 5.1 避坑**：本机默认终端是 Windows PowerShell 5.1，**不支持 `&&` / `||`**，需用 `;` 并判断 `$LASTEXITCODE`；向 Linux `ssh bash -s` 管道传输脚本时注意避免 PowerShell UTF-8 BOM；写入 `SHA256SUMS.txt` 或 `.sh` 脚本务必用无 BOM UTF-8 与 LF 换行（`\n`）。
+- **涉及前端 HTML/CSS/JS 改动**：修改交互、弹窗、响应式布局或样式前先检索并遵循 Modern Web Guidance，保持零布局抖动（CLS=0）与严格 `script-src 'self'` CSP（勿在 `index.html` 写内联 `<script>`）。
+
+---
+
+## 第二章：从 0 到 1 完整部署指南
+
+### 2.1 环境前置准备
+
+| 依赖项 | 最低要求 | 检查命令（Windows PowerShell） |
+| :--- | :--- | :--- |
+| **Node.js** | `>= 22.13`（推荐 `24.x`，原生免标志支持 `node:sqlite` 单测） | `node -v` |
+| **pnpm** | `>= 9.x` | `pnpm -v` |
+| **Cloudflare 账号** | 免费套餐即可，且至少有 1 个托管在 CF DNS 的域名 | 浏览器可登录 `dash.cloudflare.com` |
+| **Go 工具链**（可选） | `>= 1.23`（仅本地编译 Agent 需要；也可改用 GitHub Actions） | `go version` |
+
+安装 Worker 依赖（在项目 `worker` 目录执行）：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+pnpm install
+```
+
+### 2.2 （可选）本地预览与体验
+
+想先在自己电脑上看效果，不需要登录 Cloudflare，执行 4 步即可：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+pnpm test
+pnpm run db:migrate:local
+pnpm run dev
+```
+
+另开一个 PowerShell 窗口可注入 6 台 90 天演示数据：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+pnpm run seed:local
+```
+
+浏览器打开 `http://127.0.0.1:8788`，本地调试默认口令为 `quietpulse-dev-admin`（仅本机生效，公网自动禁用）。
+
+### 2.3 登录 Cloudflare 并创建/迁移生产 D1 数据库
+
+1. **授权 Wrangler 登录 Cloudflare**（会弹出浏览器点击允许）：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+npx wrangler login
+npx wrangler whoami
+```
+
+> **预期结果**：`whoami` 输出你的 Cloudflare 账号邮箱和 Account ID。
+
+2. **创建生产 D1 数据库**（如果是首次部署新环境；如果复展现有环境且 `worker/wrangler.jsonc` 已有 `database_id`，跳过本步直接执行第 3 步迁移）：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+npx wrangler d1 create quietpulse-db --location apac
+```
+
+> 将终端输出的 `database_id` 填入 `worker/wrangler.jsonc` 的 `d1_databases[0].database_id`。
+
+3. **对远程与本地 D1 执行全部表结构迁移**（当前包含 `0001_init.sql`、`0002_reliability.sql`、`0003_host_specs.sql`、`0004_optimize_d1_indexes.sql`）：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+$env:WRANGLER_HIDE_BANNER = "true"
+pnpm run db:migrate:remote
+pnpm run db:migrate:local
+```
+
+> **预期结果**：4 份迁移文件状态全部显示 `✅`。
+
+### 2.4 配置域名、变量与生产 Secret
+
+1. **从模板生成并核对 `worker/wrangler.jsonc`**（`Copy-Item wrangler.example.jsonc wrangler.jsonc`）：
+   - `workers_dev`: 必须为 `false`（关闭默认 `*.workers.dev` 暴露）。
+   - `routes[0].pattern`: 填你的监控面板自定义子域名（如 `pulse.example.com`，`custom_domain: true`，Cloudflare 会自动签发 HTTPS 证书并创建 DNS 记录）。
+   - `vars.ALERT_EMAIL_PROVIDER`: 推荐 `cf_email`（或 `resend` / `brevo` / `console` / `none`）。
+   - `vars.ALERT_EMAIL_FROM`: 发件邮箱（如 `pulse@example.com`，域名需已在同账号 CF 启用 Email Routing，或在 Resend/Brevo 完成验证）。
+   - `send_email`: `[{ "name": "SEND_EMAIL" }]`（使用 `cf_email` 时保留）。
+
+2. **设置生产管理员强密码（密码盲输，不经聊天或配置文件）**：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+npx wrangler secret put ADMIN_PASSWORD
+```
+
+3. **设置 256-bit 随机 `SESSION_SECRET`（用于签发 Cookie，避免直接依赖管理员密码签名）**：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+$secret = node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+$secret | npx wrangler secret put SESSION_SECRET
+Remove-Variable secret
+```
+
+4. **核验 Secret 已写入**：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+npx wrangler secret list
+```
+
+> **预期结果**：列表中包含 `ADMIN_PASSWORD` 和 `SESSION_SECRET`。
+
+### 2.5 配置邮件告警通道（二选一）
+
+#### 方案 A：Cloudflare 原生 `cf_email`（免费、零第三方依赖，推荐）
+
+- **前提**：发件域名（例如 `example.com`）已在同账号 Cloudflare 开启 **Email Routing（电子邮件路由）**。
+- **与 `cloud-mail` 等自建 Worker 邮箱共存说明**：完全不冲突，**不需要**在 `cloud-mail` 后台新建 `pulse@example.com` 账号，也不会改动 Catch-all 路由规则。
+- **唯一硬性要求**：Cloudflare 免费版 `send_email` 只允许发往「已验证的外部目标地址」（不能直接发给发件域名自身后缀邮箱）。
+- **操作步骤**：
+  1. 登录 Cloudflare 控制台 → 选中发件域名（如 `example.com`）→ **电子邮件 → 电子邮件路由 → 目标地址（Destination addresses）**。
+  2. 点击 **添加目标地址** → 填你的常用外部邮箱（如 QQ 邮箱 / Gmail / 163，QQ 邮箱可配合微信提醒实现秒级推送）→ 去收件箱点验证链接，确认后台变为 **已验证（Verified）**。
+  3. Worker 部署上线并登录面板后 → 进入 **「节点接入与告警配置」** → 邮件驱动选 `cf_email`，发件人填 `pulse@example.com`，接收邮箱填刚才验证通过的外部邮箱 → 点击 **保存通知设置** → 点击 **发送测试通知**。
+
+#### 方案 B：Resend / Brevo HTTP API（可发往任意收件箱，含同域邮箱）
+
+1. 上传 API Key 到 Cloudflare Secret：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+npx wrangler secret put RESEND_API_KEY
+# 若使用 Brevo 则改为: npx wrangler secret put BREVO_API_KEY
+```
+
+2. 在面板 **「节点接入与告警配置」** 将驱动切换为 `resend`（或 `brevo`），填写已验证的发件人与任意收件邮箱，保存并点 **发送测试通知**。
+
+#### 方案 C（可与邮件并行或独立使用）：企业微信群机器人 & Telegram Bot
+
+1. 上传对应 Secret 到 Cloudflare Worker（均以密文保存，前端仅展示绑定状态，绝不回传明文）：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+# 企业微信群机器人 Webhook URL
+npx wrangler secret put WECOM_WEBHOOK_URL
+
+# Telegram Bot Token 与目标 Chat ID
+npx wrangler secret put TG_BOT_TOKEN
+npx wrangler secret put TG_CHAT_ID
+```
+
+2. 在面板 **「节点接入与告警配置」** 勾选「企业微信群机器人 Webhook」和/或「Telegram Bot 即时推送」（若无需邮件可将邮件驱动选为「不启用邮件」），点击 **保存通知设置** → **发送测试通知** 即可一次验证全部已启用通道。
+
+### 2.6 构建双架构只读 Agent 二进制（同源托管）
+
+QuietPulse 默认通过你的 Worker 同源托管静态二进制（`https://<YOUR_DOMAIN>/releases/`），无需公开 GitHub 仓库。以下两种构建方式任选其一：
+
+#### 方式 1：本机 Go 交叉编译（推荐，30 秒完成）
+
+```powershell
+$ErrorActionPreference = "Continue"
+Set-Location "<PROJECT_DIR>\agent"
+$env:CGO_ENABLED = "0"
+go vet ./...
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+go test -v ./...
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$outDir = "<PROJECT_DIR>\worker\public\releases"
+New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+$env:GOOS = "linux"; $env:GOARCH = "amd64"
+go build -trimpath -ldflags="-s -w" -o "$outDir\qp-agent-linux-amd64" ./cmd/qp-agent
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+$env:GOARCH = "arm64"
+go build -trimpath -ldflags="-s -w" -o "$outDir\qp-agent-linux-arm64" ./cmd/qp-agent
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# 生成无 BOM、LF 换行的 SHA256SUMS.txt
+$hAmd = (Get-FileHash "$outDir\qp-agent-linux-amd64" -Algorithm SHA256).Hash.ToLower()
+$hArm = (Get-FileHash "$outDir\qp-agent-linux-arm64" -Algorithm SHA256).Hash.ToLower()
+$sums = "$hAmd  qp-agent-linux-amd64`n$hArm  qp-agent-linux-arm64`n"
+[System.IO.File]::WriteAllText("$outDir\SHA256SUMS.txt", $sums, (New-Object System.Text.UTF8Encoding($false)))
+Get-Content "$outDir\SHA256SUMS.txt"
+```
+
+#### 方式 2：使用 GitHub Actions 构建（本机未装 Go 时）
+
+1. 将仓库推送到私有或公开 GitHub 仓库，手动触发 `.github/workflows/build-agent.yml`（或打 `v*` 标签）。
+2. 下载构建产物中的 `qp-agent-linux-amd64`、`qp-agent-linux-arm64`、`SHA256SUMS.txt`，放入 `<PROJECT_DIR>\worker\public\releases\`。
+
+### 2.7 发布上线与 6 项强制验收
+
+1. **构建、静态类型检查、运行单测并部署**：
+
+```powershell
+$ErrorActionPreference = "Continue"
+Set-Location "<PROJECT_DIR>\worker"
+$env:WRANGLER_HIDE_BANNER = "true"
+pnpm run build:web
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+pnpm run typecheck
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+pnpm test
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+pnpm run deploy
+```
+
+2. **上线后 6 项强制验收**（将 `pulse.example.com` 替换为你的实际域名）：
+
+```powershell
+$domain = "https://pulse.example.com"
+Write-Output "1. 首页安全头与 200:"
+curl.exe -sSI --max-time 25 "$domain/" | Select-String -Pattern "HTTP/|x-frame-options|x-content-type-options|content-security-policy|referrer-policy"
+Write-Output "2. 鉴权检查 (应返回 password_configured:true):"
+curl.exe -sS --max-time 25 "$domain/api/v1/auth/check"
+Write-Output "`n3. 未登录拦截 (必须返回 401):"
+curl.exe -sS -o NUL -w "HTTP %{http_code}`n" --max-time 25 "$domain/api/v1/overview"
+Write-Output "4. 安装脚本可达且含重启与校验:"
+curl.exe -fsSL --max-time 25 "$domain/install-agent.sh" | Select-String -Pattern "systemctl restart qp-agent.service|SHA256SUMS.txt"
+Write-Output "5. SHA256SUMS.txt:"
+curl.exe -fsSL --max-time 25 "$domain/releases/SHA256SUMS.txt"
+Write-Output "6. theme-init.js 状态:"
+curl.exe -sS -o NUL -w "HTTP %{http_code}`n" --max-time 25 "$domain/theme-init.js"
+```
+
+| 验收项 | 合格标准 |
+| :--- | :--- |
+| `GET /` | `HTTP 200`，响应头包含 `X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Content-Security-Policy` |
+| `GET /api/v1/auth/check` | `password_configured: true` 且 `default_dev_password: false` |
+| `GET /api/v1/overview`（无 Cookie） | 必须返回 `HTTP 401` |
+| `GET /install-agent.sh` | `HTTP 200`，包含 `systemctl restart qp-agent.service` 与 `SHA256SUMS.txt` |
+| `GET /releases/SHA256SUMS.txt` | `HTTP 200`，列出 `amd64` 与 `arm64` 两个 64 位十六进制哈希 |
+| 浏览器登录面板 + 测试邮件 | 密码登录成功，点击「发送测试通知」在 10 秒内收到邮件 |
+
+---
+
+## 第三章：Linux 服务器接入、升级、轮换与卸载 SOP
+
+### 3.1 方式一（推荐）：单次自动接入（用过即作废）
+
+最适合快速接入多台 Linux VPS，**零第三方 IP 查询、用完瞬间作废**：
+
+1. 登录面板 → 点击工具栏 **`⚡ 单次自动接入`**（或进入「节点接入与告警配置」顶部卡片）。
+2. （可选）填写「预设节点名称」（保存在服务端 D1，不会拼进命令行），选择未使用有效期（默认 30 分钟），点 **「生成单次接入命令」**。
+3. 复制命令粘贴到目标 Linux 服务器 SSH 中运行：
+
+```bash
+curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- \
+  --enroll-key "qpe_<单次接入码>"
+```
+
+4. **执行机制**：脚本会**先下载并校验 SHA-256 静态二进制**，确认下载成功后再向 `/api/v1/enroll` 原子核销接入码（防止国内机偶发下载超时浪费接入码），Cloudflare 边缘根据 `request.cf` 自动判别国内/海外并设置推荐离线阈值（国内 `12m` / 海外 `3m`），签发该机独立 Token 写入 `/etc/quietpulse/agent.env` 并启动服务。
+5. 回到面板点该卡片 **「配置」**，按需补充月流量配额、计费口径、重置日、到期日、价格与用途备注。
+
+### 3.2 方式二：手动新建节点接入
+
+1. 面板点击 **「+ 新增服务器」**，填好节点名、地区、计费口径、重置日与到期日并保存。
+2. 面板会自动切到「节点接入与告警配置」并展示带明文独立 Token 的一键命令（明文仅展示一次），复制到目标 VPS 执行即可。
+
+#### `install-agent.sh` 支持的全部参数
+
+| 参数 | 说明 | 默认值 |
+| :--- | :--- | :--- |
+| `--enroll-key <key>` | 单次自动接入码（与 `--token` 二选一） | 空 |
+| `--token <token>` | 节点独立永久 Token（与 `--enroll-key` 二选一） | 空 |
+| `--endpoint <url>` | 心跳上报接口 URL | `https://<当前域名>/api/v1/report` |
+| `--enroll-url <url>` | 自动接入接口 URL | `https://<当前域名>/api/v1/enroll` |
+| `--name <name>` | 覆盖自动注册时的节点显示名 | 优先用服务端预设名或 `hostname` |
+| `--interval <dur>` | 采样与上报周期（最低 `30s`） | `60s` |
+| `--buffer-points <n>` | 断网内存环形缓冲点数（`10`–`180`） | `120`（60s 下约 2 小时） |
+| `--iface <csv>` | 手动指定采集网卡（逗号分隔），留空自动过滤虚拟接口 | 空（自动） |
+| `--release-base <url>` | 自定义二进制下载基址 | `https://<当前域名>/releases` |
+| `--binary <path>` | 使用本机已有二进制路径（离线安装） | 空 |
+| `--skip-checksum` | 显式跳过 SHA-256 校验（默认 Fail-Closed 强校验，仅应急使用） | 关闭 |
+| `--upgrade-only` | 原地无感升级二进制与 systemd 沙箱，保留现有 `/etc/quietpulse/agent.env` | 关闭 |
+| `--uninstall` | 彻底卸载服务、二进制与配置目录 | 关闭 |
+
+### 3.3 已有节点无感原地升级 Agent（不更换 Token，通用一条命令）
+
+当你发布了新版 Agent（如升级到 `v1.2.1` 获取 WireGuard/VXLAN 虚拟网卡识别、多优选 IP 自动降级与对齐 `df` 的磁盘统计）时，**所有已接入机器无论 `amd64` 还是 `arm64` 都只需跑下面这同一条命令**，强制通过 ELF + SHA-256 校验、自动同步最新 systemd 只读沙箱，并**原封不动保留 `/etc/quietpulse/agent.env`（含独立 Token、优选 IP 与累计流量）**：
+
+```bash
+curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- --upgrade-only
+```
+
+> **验收标准**：输出 `Verified binary SHA-256`、`--upgrade-only mode: preserved existing /etc/quietpulse/agent.env untouched.` 且服务为 `Active: active (running)`；1 分钟内面板详情弹窗可见最新版本与硬件信息。
+
+### 3.4 安全轮换单机 Token
+
+若某台机器的永久 Token 曾在聊天框或日志中明文露出，按以下 3 步收口：
+
+1. 面板 → **「节点接入与告警配置」** → 选中目标节点 → 点击 **「轮换独立 Token」**（旧 Token 立即失效）。
+2. 点击 **「复制部署命令」**。
+3. 在对应 VPS 上粘贴执行该命令——新版 `install-agent.sh` 会自动更新 `/etc/quietpulse/agent.env` 并执行 `systemctl restart qp-agent.service`。
+4. 1 分钟后在 VPS 执行 `sudo journalctl -u qp-agent -n 10 --no-pager` 确认无 `HTTP 403`，且面板心跳秒数正常刷新。
+
+### 3.5 主机端环境变量配置（`/etc/quietpulse/agent.env`）
+
+> **重要提醒**：Agent 为纯单向只读进程。在 Web 面板修改「上报间隔」或「指定主网卡」**不会**远程下发到主机；需手动编辑 `/etc/quietpulse/agent.env`（或重跑部署脚本）并重启服务生效。
+
+| 环境变量 | 对应 CLI Flag | 说明 | 默认值 |
+| :--- | :--- | :--- | :--- |
+| `QP_ENDPOINT` | `--endpoint` | Worker 上报地址 | 必填 |
+| `QP_TOKEN` | `--token` | 该机独立 Bearer Token | 必填 |
+| `QP_INTERVAL` | `--interval` | 采样间隔（如 `60s`，最小 `30s`） | `60s` |
+| `QP_BUFFER_POINTS` | `--buffer-points` | 断网内存缓存点数（`10`–`180`） | `120` |
+| `QP_IFACE` | `--iface` | 显式指定物理网卡（如 `eth0`），留空自动过滤网桥/TUN/虚拟网卡 | 空 |
+| `QP_DISK_PATH` | `--disk-path` | 监控磁盘挂载点 | `/` |
+| `QP_RESOLVE_IP` | `--resolve-ip` | 国内机指定优选 Cloudflare 边缘 IP（支持逗号分隔多 IP 故障切换与默认 DNS 回退，保留完整 HTTPS SNI 校验） | 空 |
+
+修改后生效命令：
+
+```bash
+sudo nano /etc/quietpulse/agent.env
+sudo systemctl restart qp-agent.service
+```
+
+### 3.6 国内服务器特别优化
+
+1. **离线告警阈值**：自动接入识别为 `CN` 时默认设为 **`12 分钟`（720s）**，配合 Agent 120 点内存缓存，可无感扛过晚高峰跨境抖动并自动补传（不误报离线、不丢历史曲线）。
+2. **直连优选 Cloudflare IP**：若某台国内机默认解析到的 CF IP 丢包严重，在 `/etc/quietpulse/agent.env` 追加一行 `QP_RESOLVE_IP=<优选CF_IP>` 后 `sudo systemctl restart qp-agent.service` 即可。
+3. **备用子域名兜底**：若个别省份机房 DNS 拦截纯数字 `.xyz` 域名，可在 `worker/wrangler.jsonc` 的 `routes` 数组中给**同一个 Worker** 追加第二个自定义域名（如 `qp.example.com`）并部署，仅把受影响国内机的 `QP_ENDPOINT` 改为新域名，无需新建数据库或 Worker。
+
+### 3.7 常见云商月流量计费口径与校准速查
+
+| 云厂商 / 机型 | 推荐计费口径 (`billing_mode`) | 重置日 (`billing_reset_day`) | 说明 |
+| :--- | :--- | :--- | :--- |
+| **腾讯云轻量（Lighthouse）** | `单向出站 (tx_only)` | **购买日**（如到期日 `2027-06-11` → `11`） | 仅扣公网出方向 TX；同地域内网与公网入方向免费（`eth0` 会略偏保守包含内网 TX） |
+| **阿里云 / 华为云轻量** | `单向出站 (tx_only)` 或按套餐页为准 | 购买日或每月 `1` 日（以控制台流量包页为准） | 首次接入后可在面板「校准当前已用流量」抄一次后台数字对齐 |
+| **Oracle Cloud ARM 免费机** | `单向出站 (tx_only)` | `1`（配额 `10000 GB`） | 永久免费，到期日留空，价格备注填 `永久免费` |
+| **常见海外 KVM（如日本/美国 VPS）** | `双向 (bidirectional)`（部分商家为 `tx_only` 或 `max_dir`） | 账单开通日（如 `18` / `19`） | 以商家控制台流量条口径为准 |
+
+- **自动续算原理**：首次接入从 `0` 基线起步（不把开机前几个月的历史流量算进本月）；中途系统重启靠内核 `boot_id` 自动无损续算；网卡切换（如去掉 `safeline-ce`）自动重设基线不产生暴涨；跨重置日（UTC+8 零点）自动归零进入新周期；在面板修改重置日或手动校准已用流量时会同步更新 `current_cycle_key`，不会被 Cron 清零。
+
+### 3.8 彻底卸载 Agent
+
+1. 在目标 Linux 主机执行（清理服务、二进制与 `/etc/quietpulse` 目录）：
+
+```bash
+curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- --uninstall
+```
+
+2. 在 Web 面板点击对应节点 **「配置」→「删除节点」**，同步清理该节点在 D1 中的主记录与历史时序数据（`events` 审计记录保留）。
+
+---
+
+## 第四章：日常运维、升级、备份与回滚 SOP
+
+### 4.1 Worker 与前端代码标准发版流
+
+> **防踩坑提示**：改过 `worker/web/*` 后务必用 `pnpm run deploy`（会自动先跑 `build:web` 同步 `worker/public/`），不要直接裸跑 `npx wrangler deploy`。
+
+```powershell
+$ErrorActionPreference = "Continue"
+Set-Location "<PROJECT_DIR>\worker"
+$env:WRANGLER_HIDE_BANNER = "true"
+
+# 1. 构建前端并执行全栈（Worker + Web UI）严格类型检查
+pnpm run build:web
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+pnpm run typecheck
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# 2. 运行全部单测与 SQLite 集成测试
+pnpm test
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# 3. 如有新增 migrations/*.sql，先应用远程迁移再部署！
+pnpm run db:migrate:remote
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# 4. 发布 Worker 与静态资产
+pnpm run deploy
+```
+
+### 4.2 数据库备份、Time Travel 恢复与 Worker 一键回滚
+
+1. **手动导出生产 D1 备份（`.sql` 快照）**：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+$env:WRANGLER_HIDE_BANNER = "true"
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+npx wrangler d1 export quietpulse-db --remote --output "quietpulse-backup-$stamp.sql"
+```
+
+> 备份文件包含服务器配置与历史监控数据，请存放在安全位置，**切勿提交到公开 Git 仓库**。
+
+2. **D1 时间点恢复（Time Travel，误删数据时救命）**：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+# 查看可恢复书签信息（时间戳为 RFC3339 UTC）
+npx wrangler d1 time-travel info quietpulse-db --timestamp="2026-12-19T05:00:00Z"
+# 确认无误后执行恢复（会覆盖当前远程库，操作前建议先 export 备份！）
+# npx wrangler d1 time-travel restore quietpulse-db --timestamp="2026-12-19T05:00:00Z"
+```
+
+3. **Worker 发版异常秒级回滚**：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+# 查看最近 10 次部署版本号
+npx wrangler deployments list
+# 回滚到上一个稳定版本（或传入具体 version-id）
+npx wrangler rollback
+```
+
+### 4.3 D1 免费配额预算与容量边界
+
+Cloudflare D1 免费套餐硬限制：**每日 500 万行读（5M rows read） / 每日 10 万行写（100K rows written） / 5 GB 存储**。
+
+> **索引写放大优化说明（`0004_optimize_d1_indexes.sql`）**：移除 `metrics_raw` 与 `metrics_hourly` 上冗余的时间戳二级索引后，历史查询、小时归档与每日清理全部命中 `WITHOUT ROWID` 复合主键 `(server_id, ts/hour_ts)`，稳态单节点 60s 采样写入公式降至 `~4,416N + 25` 行/天（较优化前立降约 40%）。
+
+| 规模（60s 上报间隔） | 预估日写入（raw + servers + 每日清理 + 4h回溯小时归档） | 占 10 万日写额度 | 预估日读取 | 结论 |
+| :--- | :--- | :--- | :--- | :--- |
+| **5–6 台服务器** | `~22,100 – 26,600 行/天` | `~22% – 27%` | `~1.3%` | 极其宽裕，可长期免费稳跑 |
+| **10–15 台服务器** | `~44,200 – 66,300 行/天` | `~44% – 66%` | `~3.0%` | 安全范围（60s 采样最高可稳跑约 22 台） |
+| **23+ 台服务器** | `~101,600+ 行/天` | `> 100%` | `~4.5%` | 建议将各机 `QP_INTERVAL` 调为 `120s` 即可将写入减半 |
+
+### 4.4 生产安全加固核对清单
+
+- [ ] **Cloudflare 账号开启 2FA 两步验证**（安装脚本的信任根是你的 CF 账号）。
+- [ ] **保持 `workers_dev: false`**（仅通过自定义域名访问）。
+- [ ] **保留 `worker/web/_headers`**（`build:web` 会复制到 `worker/public/_headers`，为静态页注入 `X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 与严格 `script-src 'self'` CSP）。
+- [ ] **可选：Cloudflare 免费版 WAF Rate Limiting**：针对 `/api/v1/auth/login` 与 `/api/v1/enroll` 设置限流规则（例如单 IP 每 10 秒超过 10 次拦截），彻底防密码爆破与垃圾接入码刷 D1。
+- [ ] **可选：若整站叠加 Cloudflare Access (Zero Trust)**，务必将以下 **4 条路径**设为 **Bypass**，否则 Linux Agent 无法安装或上报：
+  1. `/api/v1/report`
+  2. `/api/v1/enroll`
+  3. `/install-agent.sh`
+  4. `/releases/*`（若二进制同源托管在 Worker 上）
+- [ ] **建议初始化本地 Git 仓库**：在 `<PROJECT_DIR>` 执行 `git init` 做版本控制（`.gitignore` 已屏蔽 `.wrangler/`、`node_modules/`、`worker/public/releases/`、`worker/.dev.vars`）。
+
+---
+
+## 第五章：高频故障排查手册（按现象速查）
+
+### 5.1 邮件告警报错：`destination address is not a verified address`
+
+- **原因**：使用 Cloudflare 原生 `cf_email`（`SEND_EMAIL` 绑定）时，收件邮箱未在 Cloudflare「电子邮件路由 → 目标地址」中验证，或填了发件域名自身的同域邮箱（如 `@example.com`）。
+- **解决**：
+  1. 去 Cloudflare 控制台 → 发件域名 → **电子邮件 → 电子邮件路由 → 目标地址** → 添加常用**外部邮箱**并点验证邮件直至状态为 **已验证**（不影响 `cloud-mail` 等现有 Worker 邮箱收发）。
+  2. 回面板将接收邮箱改为该已验证外部邮箱，点 **保存通知设置** 后再点 **发送测试通知**。
+  3. 若必须发到同域邮箱，改用 **Resend / Brevo**（见 2.5 方案 B）。
+
+### 5.2 登录报 `503`、`401` 或忘记管理员密码
+
+- **现象 A（`503`：生产环境尚未设置 `ADMIN_PASSWORD`）**：公网安全锁生效，在本机 `<PROJECT_DIR>\worker` 执行 `npx wrangler secret put ADMIN_PASSWORD` 设强口令即可，无需重部署。
+- **现象 B（`401` 或忘记密码）**：在本地直接重跑一次 `npx wrangler secret put ADMIN_PASSWORD` 覆写新密码；如需强制踢掉所有已登录浏览器的旧会话，再同时轮换一次 `SESSION_SECRET`（见 2.4 第 3 步）。
+
+### 5.3 节点一直显示「待首次上报」或突然「离线」
+
+在对应 Linux 主机按顺序执行诊断：
+
+```bash
+sudo systemctl status qp-agent.service --no-pager -n 10
+sudo journalctl -u qp-agent -n 30 --no-pager
+sudo ls -la /etc/quietpulse/agent.env
+```
+
+按日志对照处理：
+
+| 日志关键词 | 原因 | 修复方式 |
+| :--- | :--- | :--- |
+| `HTTP 403` / `HTTP 401` | Token 已轮换、写错或节点已在面板被删除 | 在面板轮换/查看 Token，重跑安装命令或更新 `/etc/quietpulse/agent.env` 后 `systemctl restart qp-agent` |
+| `context deadline exceeded` / `i/o timeout` / `no such host` | 国内机跨境抖动或 DNS 解析受阻 | 先 `curl -Iv https://<你的域名>/api/v1/auth/check` 测连通；国内机在 `agent.env` 配 `QP_RESOLVE_IP=<优选CF_IP>` 后重启 |
+| `OOMKilled` / `status=137` | 极端情况触发 `MemoryMax=32M` | 检查 `qp-agent.service` 是否包含 `Environment=GOMEMLIMIT=16MiB`（新版脚本已内置） |
+| 服务 `inactive (dead)` | 未启开机自启或被手工停掉 | `sudo systemctl enable qp-agent.service && sudo systemctl restart qp-agent.service` |
+
+### 5.4 国内机晚高峰偶发掉线但其实机器没宕机
+
+- **排查**：查看面板该节点「配置」→「离线告警判定阈值（分钟）」是否错设成了海外默认的 `3` 分钟。
+- **修复**：改为 **`12` 分钟**，并确认分组为「中国大陆节点」。若长期丢包，见 3.6 配置 `QP_RESOLVE_IP`。
+
+### 5.5 月流量统计翻倍或异常暴涨
+
+- **排查**：点击节点卡片打开详情弹窗，查看右栏 **「采集网卡」**，或在 D1 查 `detected_nic`：
+  - 若看到类似 `eth0,safeline-ce`、`eth0,xxx-br` 等多个网卡名，说明宿主机装了自定义命名的容器/WAF 网桥或 TUN 接口，且 Agent 仍是旧版本 `v1.0`。
+- **修复**：
+  1. 先按 **3.3 节**将主机 Agent 升级到 `v1.2.0`（已内置 Linux sysfs `/bridge` 与 `/tun_flags` 自动排除，覆盖一切自定义网桥与 TUN 接口）。
+  2. 若仍有双物理网卡（如公网 `eth0` + 内网 `eth1`）只想采公网口，在 `/etc/quietpulse/agent.env` 设置 `QP_IFACE=eth0` 并执行 `sudo systemctl restart qp-agent.service`。
+  3. 后端检测到 `detected_nic` 变化会自动静默重设基线（不叠加历史流量），最后在面板「校准当前已用流量」按云商后台对齐一次即可。
+
+### 5.6 修改账单重置日或校准已用流量后数值不对
+
+- **说明**：当前代码（`worker/src/api.ts`）在修改 `billing_reset_day` 或填写 `manual_used_gb` 时，会自动把 `current_cycle_key` 对齐到新重置日并重置 `max_dir`/`tx_only` 的旧 `cycle_rx_bytes`。
+- **排查**：若数值与预期不符，先核对 D1 中该节点的 `billing_mode`、`billing_reset_day`、`current_cycle_key`、`cycle_rx_bytes`、`cycle_tx_bytes`（见 6.2 诊断 SQL #1），确认 `billing_mode` 没有选错（例如腾讯云轻量错选成 `bidirectional` 会把入站 RX 也加进去）。
+
+### 5.7 自动接入后国内服务器显示的城市不对（例如上海机显示成北京）
+
+- **原因**：QuietPulse 为保护隐私不让 VPS 外连第三方查 IP，而是直接读取 Cloudflare 边缘自带的国际 GeoIP（MaxMind）城市字段，国内云商 IP 段常被统一标为公司总部城市。**国家代码 `CN` 与国内 `12m` 阈值仍然是准确的，不影响监控与告警。**
+- **修复**：在面板该卡片点 **「配置」**，手动改一下「地区/线路备注」保存即可，无需动服务器。
+
+### 5.8 运行 `install-agent.sh` 报错 `not a valid Linux ELF binary` 或 `SHA-256 mismatch`
+
+- **常见原因**：
+  1. 域名套了 Cloudflare Access 但未把 `/releases/*` 设为 Bypass，导致下载回来的是登录跳转 HTML 页面（ELF 校验成功拦截了损坏覆盖）。
+  2. 本地重新编译二进制后忘记同步更新 `worker/public/releases/SHA256SUMS.txt` 或忘记执行 `pnpm run deploy`。
+  3. 宿主机网络存在劫持或下载中途被截断。
+- **排查**：在目标 VPS 执行 `curl -sSI https://<YOUR_DOMAIN>/releases/qp-agent-linux-amd64` 确认返回 `HTTP 200` 且 `content-type` 不是 `text/html`。
+
+### 5.9 轮换 Token 后节点不再上报
+
+- **原因**：老版脚本误用 `systemctl enable --now` 不会重启已在运行的服务，导致内存里仍是旧 Token（新版 `installer.ts` 已修复为 `systemctl restart`）。
+- **修复**：在目标主机执行 `sudo systemctl restart qp-agent.service` 并查 `sudo journalctl -u qp-agent -n 10 --no-pager` 确认不再出现 `HTTP 403`。
+
+### 5.10 详情弹窗里处理器显示「待升级 Agent 获取」或版本为 `v1.0`
+
+- **原因**：该主机运行的是早期 `v1.0` 二进制（只读请求头识别出 `v1.0`，尚未上报 `cpu_model`、`virt_type`、`load_15`）。
+- **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.2.0`，1 分钟内字段全部补齐。
+
+### 5.11 30 天 / 90 天历史图表为空，或怀疑 Cron 未执行
+
+- **排查**：
+  1. 新上线不足 1 小时时 `metrics_hourly` 为空属正常（整点后由 Cron 从 `metrics_raw` 聚合并写入 `kv_meta.last_hourly_rollup`）。
+  2. 执行 6.2 诊断 SQL #2 检查 `kv_meta` 中的 `last_hourly_rollup` 与 `last_daily_maint` 是否在持续推进。
+  3. 在面板 **「事件与告警流」** 页签右上角点击 **「手动执行一次巡检与小时归档」**（触发 `POST /api/v1/cron/run`），或本地用 `npx wrangler tail` 观察 Cron 实时日志。
+
+### 5.12 Windows 本地 PowerShell 5.1 常见操作报错
+
+- **`&&` 报错**：PowerShell 5.1 不支持 `&&`，改用分号 `;` 或分行写，每步后判断 `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`。
+- **`$ErrorActionPreference = "Stop"` 导致 `npx` / `pnpm` 误中断**：PowerShell 5.1 中 `npx` 输出的 `npm notice` 走 stderr，若开了 `"Stop"` 并合并 `2>&1` 会被当成致命异常中断；保持默认 `"Continue"` 并检查 `$LASTEXITCODE` 即可。
+- **把脚本通过管道传给 `ssh ... bash -s` 报 `sudo: command not found`（前面带不可见字符）**：PowerShell 编码带 UTF-8 BOM；改用单行命令或先用 `[System.IO.File]::WriteAllText(..., [System.Text.UTF8Encoding]::new($false))` 写无 BOM 文件。
+- **Wrangler 偶发超时/连不上 CF API**：检查本机代理设置，必要时配置终端 `HTTPS_PROXY` 或切换直连；查看实时 Worker 日志用 `npx wrangler tail --format pretty`。
+- **改了前端页面但线上没变化**：确认改的是 `worker/web/*`（不是会被覆盖的 `worker/public/*`）并且用的是 `pnpm run deploy`（而非裸 `wrangler deploy`），浏览器按 `Ctrl + F5` 强刷。
+
+---
+
+## 第六章：运维速查表（一页纸索引）
+
+### 6.1 Worker API 路由与鉴权速查
+
+| 路径 | 方法 | 鉴权方式 | 用途 |
+| :--- | :--- | :--- | :--- |
+| `/install-agent.sh` | `GET` | 公开（CF Access 需 Bypass） | 动态生成只读安装脚本 |
+| `/releases/*` | `GET` | 公开静态资产（CF Access 需 Bypass） | 托管 `qp-agent-linux-amd64`/`arm64` 与 `SHA256SUMS.txt` |
+| `/api/v1/report` | `POST` | `Authorization: Bearer <节点Token>`（需 Bypass） | Agent 60s 心跳与批量补传 |
+| `/api/v1/enroll` | `POST` | `Authorization: Bearer <qpe_单次码>`（需 Bypass） | 单次自动注册建档（原子销毁） |
+| `/api/v1/auth/login` | `POST` | 管理员口令（生产 fail-closed） | 签发 `HttpOnly; SameSite=Strict` 会话 Cookie |
+| `/api/v1/auth/logout` | `POST` | 公开 | 清除会话 Cookie |
+| `/api/v1/auth/check` | `GET` | 公开（零 D1 读） | 返回登录态与密码配置状态 |
+| `/api/v1/overview` | `GET` | 会话 Cookie | 总览数据、全部节点快照、最近事件与 D1 预算 |
+| `/api/v1/servers` | `POST` | 会话 Cookie | 手动创建节点并签发独立 Token |
+| `/api/v1/servers/:id` | `PUT` / `DELETE` | 会话 Cookie | 编辑节点参数/校准流量 / 删除节点及历史 |
+| `/api/v1/servers/:id/history?range=24h\|7d\|30d\|90d` | `GET` | 会话 Cookie | 读取 `metrics_raw`（24h/7d）或 `metrics_hourly`（30d/90d） |
+| `/api/v1/servers/:id/rotate-token` | `POST` | 会话 Cookie | 轮换单机独立 Token |
+| `/api/v1/servers/reorder` | `POST` | 会话 Cookie | 持久化卡片自定义排序 |
+| `/api/v1/enroll-tokens` | `GET` / `POST` | 会话 Cookie | 查看未核销单次码 / 生成新单次码 |
+| `/api/v1/enroll-tokens/:id` | `DELETE` | 会话 Cookie | 立即作废未使用的单次接入码 |
+| `/api/v1/events?category=all\|offline\|traffic\|expiry` | `GET` | 会话 Cookie | 查询历史事件与告警投递记录 |
+| `/api/v1/settings` | `GET` / `PUT` | 会话 Cookie | 读取/保存告警邮件通道配置 |
+| `/api/v1/notify/test` | `POST` | 会话 Cookie | 手动发送一条测试通知邮件 |
+| `/api/v1/cron/run` | `POST` | 会话 Cookie | 手动触发一次离线巡检、小时归档与每日维护 |
+
+### 6.2 生产 D1 只读诊断 SQL（在 `<PROJECT_DIR>\worker` 执行）
+
+> 执行模板：`npx wrangler d1 execute quietpulse-db --remote --command "<SQL>"`
+
+```sql
+-- 1. 全节点状态、网卡、Agent 版本、计费周期与流量总览
+SELECT id, name, status, agent_version, detected_nic, cpu_cores, arch, cpu_model, virt_type,
+       billing_mode, billing_reset_day, current_cycle_key,
+       ROUND(cycle_rx_bytes / 1073741824.0, 2) AS rx_gb,
+       ROUND(cycle_tx_bytes / 1073741824.0, 2) AS tx_gb,
+       monthly_quota_gb, expiry_date, price_label, last_seen_at, last_sample_ts, offline_notified
+FROM servers
+ORDER BY sort_order ASC, created_at ASC;
+
+-- 2. 检查告警配置、Cron 游标与未核销的单次接入码
+SELECT key, value, updated_at FROM kv_meta ORDER BY key ASC;
+
+-- 3. 检查各表行数（监控存储与保留期清理是否正常）
+SELECT
+  (SELECT COUNT(*) FROM servers) AS servers_cnt,
+  (SELECT COUNT(*) FROM metrics_raw) AS raw_cnt,
+  (SELECT COUNT(*) FROM metrics_hourly) AS hourly_cnt,
+  (SELECT COUNT(*) FROM events) AS events_cnt;
+
+-- 4. 查看最近 20 条事件与告警投递状态 (notified: 1=成功, -1=失败, 0=静默)
+SELECT id, ts, server_id, category, severity, title, detail, notified, notify_channel
+FROM events
+ORDER BY ts DESC
+LIMIT 20;
+```
+
+### 6.3 Linux 被监控主机常用排障命令
+
+```bash
+# 查看服务状态与资源占用 (内存应 < 15MB / 上限 32MB)
+sudo systemctl status qp-agent.service --no-pager -n 10
+
+# 查看 Agent 实时/最近运行日志
+sudo journalctl -u qp-agent -n 50 --no-pager
+
+# 核验零入站监听端口 & 无常驻长连接
+sudo ss -tulpn | grep qp-agent || echo "OK: zero inbound ports"
+sudo ss -tnp | grep qp-agent || echo "OK: zero persistent outbound connections"
+
+# 核验最小权限配置
+sudo ls -la /etc/quietpulse/agent.env
+
+# 检查本机系统时间与 NTP 同步状态
+timedatectl status
+
+# 查看系统物理与虚拟网卡及桥接属性
+for i in /sys/class/net/*; do n=$(basename "$i"); b=no; t=no; [ -d "$i/bridge" ] && b=yes; [ -e "$i/tun_flags" ] && t=yes; echo "$n bridge=$b tun=$t"; done
+```
+
+### 6.4 本地 Windows PowerShell 常用运维命令
+
+```powershell
+# 进入 Worker 目录并隐藏 Wrangler 提示横幅
+Set-Location "<PROJECT_DIR>\worker"; $env:WRANGLER_HIDE_BANNER = "true"
+
+# 实时查看线上 Worker 与 Cron 日志
+npx wrangler tail --format pretty
+
+# 查看已配置的 Secret 名称列表（不显示明文）
+npx wrangler secret list
+
+# 查看最近部署历史 / 一键回滚
+npx wrangler deployments list
+npx wrangler rollback
+
+# 导出生产 D1 SQL 备份
+npx wrangler d1 export quietpulse-db --remote --output "quietpulse-backup-$(Get-Date -Format 'yyyyMMdd-HHmmss').sql"
+```

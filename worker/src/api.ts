@@ -1,0 +1,1014 @@
+import {
+  checkLoginRateLimit,
+  clearLoginFailures,
+  clearSessionCookie,
+  createSessionCookie,
+  getClientIp,
+  isAdminPasswordConfigured,
+  isLocalRequest,
+  isUsingDefaultDevPassword,
+  randomHex,
+  recordLoginFailure,
+  sha256Hex,
+  verifyAdminPassword,
+} from "./auth";
+import {
+  computeBillableBytes,
+  computeBillingCycleKey,
+  daysUntilExpiry,
+  daysUntilNextReset,
+} from "./billing";
+import {
+  dispatchAlert,
+  evaluateNotifyConfigStatus,
+  hasTelegramBinding,
+  hasWeComBinding,
+  isValidNotifyProvider,
+  loadRuntimeNotifySettings,
+  mergeNotifySettings,
+  sanitizeEmailHeader,
+} from "./notify";
+import type { BillingMode, Env, ServerRow, SparkPoint } from "./types";
+
+const GB_BYTES = 1024 ** 3;
+const VALID_BILLING_MODES = new Set<BillingMode>(["bidirectional", "tx_only", "max_dir"]);
+
+async function readJsonObject(req: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed: unknown = await req.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function parseValidatedNumber(
+  raw: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  fieldLabel: string,
+  integer = false
+): { ok: true; value: number } | { ok: false; error: string } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { ok: true, value: fallback };
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    return { ok: false, error: `${fieldLabel}必须是有效数字` };
+  }
+  const normalized = integer ? Math.floor(num) : num;
+  return { ok: true, value: Math.max(min, Math.min(max, normalized)) };
+}
+
+function isValidExpiryDate(val: string): boolean {
+  if (!val) return true;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(val)) return false;
+  const [y, m, d] = val.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+function isValidEmailFormat(val: string): boolean {
+  if (!val) return true;
+  return /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(val);
+}
+
+function sanitizeNicList(input: string): string {
+  return (input || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9._,:-]+/g, "")
+    .slice(0, 64);
+}
+
+function slugifyId(input: string): string {
+  const clean = input
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  return clean || `node-${randomHex(3)}`;
+}
+
+function serializeServerForClient(s: ServerRow, nowSec: number) {
+  const cycleKey = computeBillingCycleKey(nowSec, s.billing_reset_day);
+  const sameCycle = !s.current_cycle_key || s.current_cycle_key === cycleKey;
+  const rxBytes = sameCycle ? s.cycle_rx_bytes : 0;
+  const txBytes = sameCycle ? s.cycle_tx_bytes : 0;
+  const billableBytes = computeBillableBytes(rxBytes, txBytes, s.billing_mode);
+  const quotaBytes = Math.max(1, s.monthly_quota_gb * GB_BYTES);
+  const trafficPct = Math.min(100, Math.round((billableBytes / quotaBytes) * 1000) / 10);
+
+  let sparkline: SparkPoint[] = [];
+  try {
+    const parsed = JSON.parse(s.sparkline_json || "[]");
+    if (Array.isArray(parsed)) sparkline = parsed;
+  } catch {
+    sparkline = [];
+  }
+
+  return {
+    id: s.id,
+    name: s.name,
+    region_code: s.region_code,
+    region_label: s.region_label,
+    is_domestic: Boolean(s.is_domestic),
+    token_hint: s.token_hint,
+    sort_order: s.sort_order,
+    primary_nic: s.primary_nic,
+    billing_mode: s.billing_mode,
+    billing_reset_day: s.billing_reset_day,
+    monthly_quota_gb: s.monthly_quota_gb,
+    cycle_key: cycleKey,
+    cycle_rx_bytes: rxBytes,
+    cycle_tx_bytes: txBytes,
+    cycle_billable_bytes: billableBytes,
+    traffic_pct: trafficPct,
+    days_until_reset: daysUntilNextReset(nowSec, s.billing_reset_day),
+    expiry_date: s.expiry_date,
+    days_until_expiry: daysUntilExpiry(s.expiry_date, nowSec),
+    price_label: s.price_label,
+    offline_threshold_sec: s.offline_threshold_sec,
+    report_interval_sec: s.report_interval_sec,
+    notes: s.notes,
+
+    status: s.status,
+    os_info: s.os_info,
+    kernel_info: s.kernel_info,
+    arch: s.arch,
+    cpu_cores: s.cpu_cores,
+    cpu_model: s.cpu_model || "",
+    virt_type: s.virt_type || "",
+    agent_version: s.agent_version || "",
+    boot_id: s.boot_id,
+    uptime_sec: s.uptime_sec,
+    cpu_pct: s.cpu_pct,
+    load_1: s.load_1,
+    load_5: s.load_5,
+    load_15: s.load_15 || 0,
+    mem_used_bytes: s.mem_used_bytes,
+    mem_total_bytes: s.mem_total_bytes,
+    swap_used_bytes: s.swap_used_bytes,
+    swap_total_bytes: s.swap_total_bytes,
+    disk_used_bytes: s.disk_used_bytes,
+    disk_total_bytes: s.disk_total_bytes,
+    rx_rate_bps: s.rx_rate_bps,
+    tx_rate_bps: s.tx_rate_bps,
+    detected_nic: s.detected_nic,
+    sparkline,
+    last_seen_at: s.last_seen_at,
+    offline_since: s.offline_since,
+  };
+}
+
+export async function handleAuthLogin(req: Request, env: Env): Promise<Response> {
+  const clientIp = getClientIp(req);
+  const limitCheck = checkLoginRateLimit(clientIp);
+  if (!limitCheck.allowed) {
+    const waitMin = Math.max(1, Math.ceil(limitCheck.retryAfterSec / 60));
+    return Response.json(
+      { ok: false, error: `登录失败次数过多，请 ${waitMin} 分钟后再试` },
+      {
+        status: 429,
+        headers: { "Retry-After": String(limitCheck.retryAfterSec) },
+      }
+    );
+  }
+
+  const body = (await readJsonObject(req)) as { password?: unknown } | null;
+  if (!body) {
+    return Response.json({ ok: false, error: "请求格式错误" }, { status: 400 });
+  }
+
+  const isLocal = isLocalRequest(req);
+  if (!isLocal && !isAdminPasswordConfigured(env)) {
+    return Response.json(
+      {
+        ok: false,
+        error: "生产环境尚未设置 ADMIN_PASSWORD，请先在本机终端执行 npx wrangler secret put ADMIN_PASSWORD 设置管理员强口令。",
+      },
+      { status: 503 }
+    );
+  }
+
+  const candidate = typeof body.password === "string" ? body.password : "";
+  const valid = await verifyAdminPassword(env, candidate, isLocal);
+  if (!valid) {
+    const failState = recordLoginFailure(clientIp);
+    if (failState.locked) {
+      const waitMin = Math.max(1, Math.ceil(failState.retryAfterSec / 60));
+      return Response.json(
+        { ok: false, error: `口令连续错误过多，当前 IP 已临时锁定 ${waitMin} 分钟` },
+        {
+          status: 429,
+          headers: { "Retry-After": String(failState.retryAfterSec) },
+        }
+      );
+    }
+    return Response.json(
+      { ok: false, error: `管理员访问口令不正确（还可尝试 ${failState.remainingAttempts} 次）` },
+      { status: 401 }
+    );
+  }
+
+  clearLoginFailures(clientIp);
+  const isHttps = new URL(req.url).protocol === "https:";
+  const { cookie, expiresAt } = await createSessionCookie(env, isHttps, isLocal);
+  return Response.json(
+    {
+      ok: true,
+      expires_at: expiresAt,
+      default_dev_password: isUsingDefaultDevPassword(env, req),
+    },
+    { headers: { "Set-Cookie": cookie } }
+  );
+}
+
+export function handleAuthLogout(req: Request): Response {
+  const isHttps = new URL(req.url).protocol === "https:";
+  return Response.json(
+    { ok: true },
+    { headers: { "Set-Cookie": clearSessionCookie(isHttps) } }
+  );
+}
+
+export async function handleOverview(env: Env, req?: Request): Promise<Response> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  // Read ONLY `servers` + `kv_meta(notify_settings)` — avoids scanning `events` on every 30s dashboard poll
+  const [srvRes, notifySettings] = await Promise.all([
+    env.DB.prepare("SELECT * FROM servers ORDER BY sort_order ASC, created_at ASC").all<ServerRow>(),
+    loadRuntimeNotifySettings(env),
+  ]);
+
+  const servers = srvRes.results.map((s) => serializeServerForClient(s, nowSec));
+  const notifyStatus = evaluateNotifyConfigStatus(notifySettings, env);
+
+  // Estimate steady-state daily D1 Free-tier consumption (post-0004 PK-only time-series tables):
+  // - Writes: per report (1 metrics_raw + 1 servers) + daily raw purge (1) + hourly 4h-window rollup & hourly purge (120/node) + meta (25)
+  // - Reads: 1m cron (servers + 2 meta) + heartbeat token lookup (1) + 4h-window hourly rollup (4) + daily purge (1)
+  const activeCount = Math.max(1, servers.length);
+  const avgInterval =
+    servers.length > 0
+      ? servers.reduce((acc, s) => acc + Math.max(30, s.report_interval_sec || 60), 0) /
+        servers.length
+      : 60;
+  const estDailyReports = Math.round((86400 / avgInterval) * activeCount);
+  const estDailyWrites = estDailyReports * 3 + 120 * activeCount + 25;
+  const estDailyReads = 1440 * (activeCount + 2) + estDailyReports * 6;
+
+  return Response.json({
+    ok: true,
+    server_time: nowSec,
+    default_dev_password: isUsingDefaultDevPassword(env, req),
+    servers,
+    recent_events: [],
+    notify_summary: {
+      provider: notifySettings.provider,
+      enabled: notifySettings.enabled,
+      email_to: notifySettings.emailTo,
+      wecom_enabled: notifySettings.wecomEnabled,
+      telegram_enabled: notifySettings.telegramEnabled,
+      config_ready: notifyStatus.ready,
+      config_issue: notifyStatus.issue,
+      wecom_reserved: hasWeComBinding(env),
+      telegram_reserved: hasTelegramBinding(env),
+    },
+    d1_budget_estimate: {
+      daily_writes: estDailyWrites,
+      daily_writes_limit: 100000,
+      writes_pct: Math.round((estDailyWrites / 100000) * 1000) / 10,
+      daily_reads: estDailyReads,
+      daily_reads_limit: 5000000,
+      reads_pct: Math.round((estDailyReads / 5000000) * 1000) / 10,
+    },
+  });
+}
+
+export async function handleServerHistory(
+  serverId: string,
+  url: URL,
+  env: Env
+): Promise<Response> {
+  const range = url.searchParams.get("range") || "24h";
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  if (range === "24h" || range === "7d") {
+    const windowSec = range === "24h" ? 24 * 3600 : 7 * 86400;
+    const since = nowSec - windowSec;
+
+    if (range === "24h") {
+      // 1-minute raw detail (~1440 points max; downsample to 5-min buckets if dense for smooth SVG)
+      const { results } = await env.DB.prepare(
+        `SELECT
+           (ts / 300) * 300 AS bucket_ts,
+           ROUND(AVG(cpu_pct), 1) AS cpu_avg,
+           ROUND(MAX(cpu_pct), 1) AS cpu_max,
+           ROUND(AVG(mem_pct), 1) AS mem_avg,
+           ROUND(MAX(disk_pct), 1) AS disk_pct,
+           CAST(AVG(rx_rate_bps) AS INTEGER) AS rx_rate_bps,
+           CAST(AVG(tx_rate_bps) AS INTEGER) AS tx_rate_bps,
+           SUM(rx_delta_bytes) AS rx_bytes,
+           SUM(tx_delta_bytes) AS tx_bytes
+         FROM metrics_raw
+         WHERE server_id = ? AND ts >= ?
+         GROUP BY (ts / 300) * 300
+         ORDER BY bucket_ts ASC`
+      )
+        .bind(serverId, since)
+        .all();
+
+      return Response.json({
+        ok: true,
+        source: "metrics_raw",
+        granularity: "5m (自 1m 原始表实时聚合)",
+        range,
+        points: results,
+      });
+    }
+
+    // 7d: group 1m raw points into 30-minute buckets (~336 points)
+    const { results } = await env.DB.prepare(
+      `SELECT
+         (ts / 1800) * 1800 AS bucket_ts,
+         ROUND(AVG(cpu_pct), 1) AS cpu_avg,
+         ROUND(MAX(cpu_pct), 1) AS cpu_max,
+         ROUND(AVG(mem_pct), 1) AS mem_avg,
+         ROUND(MAX(disk_pct), 1) AS disk_pct,
+         CAST(AVG(rx_rate_bps) AS INTEGER) AS rx_rate_bps,
+         CAST(AVG(tx_rate_bps) AS INTEGER) AS tx_rate_bps,
+         SUM(rx_delta_bytes) AS rx_bytes,
+         SUM(tx_delta_bytes) AS tx_bytes
+       FROM metrics_raw
+       WHERE server_id = ? AND ts >= ?
+       GROUP BY (ts / 1800) * 1800
+       ORDER BY bucket_ts ASC`
+    )
+      .bind(serverId, since)
+      .all();
+
+    return Response.json({
+      ok: true,
+      source: "metrics_raw",
+      granularity: "30m (自 7 天 1m 明细聚合)",
+      range,
+      points: results,
+    });
+  }
+
+  // 30d or 90d -> query `metrics_hourly` (only ~720 or ~2160 rows scanned!)
+  const days = range === "90d" ? 90 : 30;
+  const since = nowSec - days * 86400;
+  const bucketSec = days === 90 ? 6 * 3600 : 3600;
+
+  const { results } = await env.DB.prepare(
+    `SELECT
+       CAST(hour_ts / ? AS INTEGER) * ? AS bucket_ts,
+       ROUND(AVG(cpu_avg), 1) AS cpu_avg,
+       ROUND(MAX(cpu_max), 1) AS cpu_max,
+       ROUND(AVG(mem_avg), 1) AS mem_avg,
+       ROUND(MAX(disk_max), 1) AS disk_pct,
+       MAX(rx_rate_max) AS rx_rate_bps,
+       MAX(tx_rate_max) AS tx_rate_bps,
+       SUM(rx_bytes) AS rx_bytes,
+       SUM(tx_bytes) AS tx_bytes
+     FROM metrics_hourly
+     WHERE server_id = ? AND hour_ts >= ?
+     GROUP BY CAST(hour_ts / ? AS INTEGER) * ?
+     ORDER BY bucket_ts ASC`
+  )
+    .bind(bucketSec, bucketSec, serverId, since, bucketSec, bucketSec)
+    .all();
+
+  return Response.json({
+    ok: true,
+    source: "metrics_hourly",
+    granularity: days === 90 ? "6h (自 90 天小时归档表)" : "1h (自小时归档表)",
+    range,
+    points: results,
+  });
+}
+
+export async function handleEventsList(url: URL, env: Env): Promise<Response> {
+  const category = (url.searchParams.get("category") || "all").trim();
+  const rawLimit = Number(url.searchParams.get("limit") || "100");
+  const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(10, Math.floor(rawLimit))) : 100;
+
+  if (category === "offline") {
+    // 4-way indexed top-N UNION ALL keeps rows scanned bounded at <= 4 * limit instead of full category history
+    const { results } = await env.DB.prepare(
+      `SELECT * FROM (
+         SELECT * FROM (SELECT * FROM events WHERE category = 'offline' ORDER BY ts DESC LIMIT ?)
+         UNION ALL
+         SELECT * FROM (SELECT * FROM events WHERE category = 'recovery' ORDER BY ts DESC LIMIT ?)
+         UNION ALL
+         SELECT * FROM (SELECT * FROM events WHERE category = 'jitter_healed' ORDER BY ts DESC LIMIT ?)
+         UNION ALL
+         SELECT * FROM (SELECT * FROM events WHERE category = 'reboot' ORDER BY ts DESC LIMIT ?)
+       ) ORDER BY ts DESC LIMIT ?`
+    )
+      .bind(limit, limit, limit, limit, limit)
+      .all();
+    return Response.json({ ok: true, events: results });
+  }
+
+  if (category !== "all") {
+    const { results } = await env.DB.prepare(
+      `SELECT * FROM events WHERE category = ? ORDER BY ts DESC LIMIT ?`
+    )
+      .bind(category, limit)
+      .all();
+    return Response.json({ ok: true, events: results });
+  }
+
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM events ORDER BY ts DESC LIMIT ?`
+  )
+    .bind(limit)
+    .all();
+  return Response.json({ ok: true, events: results });
+}
+
+interface UpsertServerBody {
+  id?: string;
+  name?: string;
+  region_code?: string;
+  region_label?: string;
+  is_domestic?: boolean;
+  sort_order?: number;
+  primary_nic?: string;
+  billing_mode?: BillingMode;
+  billing_reset_day?: number;
+  monthly_quota_gb?: number;
+  expiry_date?: string;
+  price_label?: string;
+  offline_threshold_sec?: number;
+  report_interval_sec?: number;
+  notes?: string;
+  manual_used_gb?: number;
+}
+
+export async function handleCreateServer(req: Request, env: Env): Promise<Response> {
+  const rawBody = await readJsonObject(req);
+  if (!rawBody) {
+    return Response.json({ ok: false, error: "请求体不是合法的 JSON 对象" }, { status: 400 });
+  }
+  const body = rawBody as UpsertServerBody;
+  const name = typeof body.name === "string" ? body.name.trim().slice(0, 64) : "";
+  if (!name) {
+    return Response.json({ ok: false, error: "节点名称不能为空" }, { status: 400 });
+  }
+
+  const billingMode = (
+    typeof body.billing_mode === "string" && body.billing_mode.trim()
+      ? body.billing_mode.trim()
+      : "bidirectional"
+  ) as BillingMode;
+  if (!VALID_BILLING_MODES.has(billingMode)) {
+    return Response.json(
+      { ok: false, error: "计费口径无效，仅支持 bidirectional / tx_only / max_dir" },
+      { status: 400 }
+    );
+  }
+
+  const isDomestic = body.is_domestic ? 1 : 0;
+  const defaultThreshold = isDomestic ? 720 : 180;
+
+  const resetDayRes = parseValidatedNumber(body.billing_reset_day, 1, 1, 31, "账单重置日", true);
+  if (!resetDayRes.ok) return Response.json({ ok: false, error: resetDayRes.error }, { status: 400 });
+
+  const quotaRes = parseValidatedNumber(
+    body.monthly_quota_gb,
+    1000,
+    1,
+    1_000_000,
+    "月流量配额上限",
+    false
+  );
+  if (!quotaRes.ok) return Response.json({ ok: false, error: quotaRes.error }, { status: 400 });
+
+  const thresholdRes = parseValidatedNumber(
+    body.offline_threshold_sec,
+    defaultThreshold,
+    60,
+    7200,
+    "离线告警阈值",
+    true
+  );
+  if (!thresholdRes.ok) return Response.json({ ok: false, error: thresholdRes.error }, { status: 400 });
+
+  const intervalRes = parseValidatedNumber(
+    body.report_interval_sec,
+    60,
+    30,
+    600,
+    "上报间隔",
+    true
+  );
+  if (!intervalRes.ok) return Response.json({ ok: false, error: intervalRes.error }, { status: 400 });
+
+  const expiryDate = typeof body.expiry_date === "string" ? body.expiry_date.trim() : "";
+  if (!isValidExpiryDate(expiryDate)) {
+    return Response.json({ ok: false, error: "到期日格式无效，应为 YYYY-MM-DD" }, { status: 400 });
+  }
+
+  let sortOrder: number | null = null;
+  if (body.sort_order !== undefined && body.sort_order !== null && (body.sort_order as unknown) !== "") {
+    const sortRes = parseValidatedNumber(body.sort_order, 0, -100000, 100000, "排序权重", true);
+    if (!sortRes.ok) return Response.json({ ok: false, error: sortRes.error }, { status: 400 });
+    sortOrder = sortRes.value;
+  }
+
+  const id = slugifyId((typeof body.id === "string" ? body.id : "") || name);
+  const existing = await env.DB.prepare("SELECT id FROM servers WHERE id = ?")
+    .bind(id)
+    .first();
+  const finalId = existing ? `${id}-${randomHex(2)}` : id;
+
+  const rawToken = `qp_${finalId.replace(/-/g, "_")}_${randomHex(16)}`;
+  const tokenHash = await sha256Hex(rawToken);
+  const tokenHint = `${rawToken.slice(0, 10)}...${rawToken.slice(-4)}`;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const resetDay = resetDayRes.value;
+  const cycleKey = computeBillingCycleKey(nowSec, resetDay);
+
+  if (sortOrder === null) {
+    const maxRow = await env.DB.prepare("SELECT MAX(sort_order) AS m FROM servers").first<{ m: number | null }>();
+    sortOrder = maxRow && maxRow.m !== null ? maxRow.m + 10 : 0;
+  }
+
+  await env.DB.prepare(
+    `INSERT INTO servers (
+      id, name, region_code, region_label, is_domestic, token_hash, token_hint,
+      sort_order, primary_nic, billing_mode, billing_reset_day, monthly_quota_gb,
+      current_cycle_key, expiry_date, price_label, offline_threshold_sec,
+      report_interval_sec, notes, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  )
+    .bind(
+      finalId,
+      name,
+      (typeof body.region_code === "string" ? body.region_code : "JP").trim().toUpperCase().slice(0, 8) || "JP",
+      (typeof body.region_label === "string" ? body.region_label : "").trim().slice(0, 48),
+      isDomestic,
+      tokenHash,
+      tokenHint,
+      sortOrder,
+      sanitizeNicList(typeof body.primary_nic === "string" ? body.primary_nic : ""),
+      billingMode,
+      resetDay,
+      quotaRes.value,
+      cycleKey,
+      expiryDate,
+      (typeof body.price_label === "string" ? body.price_label : "").trim().slice(0, 48),
+      thresholdRes.value,
+      intervalRes.value,
+      (typeof body.notes === "string" ? body.notes : "").trim().slice(0, 200),
+      nowSec,
+      nowSec
+    )
+    .run();
+
+  return Response.json({
+    ok: true,
+    id: finalId,
+    token: rawToken, // Displayed ONCE on creation!
+    token_hint: tokenHint,
+  });
+}
+
+export async function handleUpdateServer(
+  serverId: string,
+  req: Request,
+  env: Env
+): Promise<Response> {
+  const rawBody = await readJsonObject(req);
+  if (!rawBody) {
+    return Response.json({ ok: false, error: "请求体不是合法的 JSON 对象" }, { status: 400 });
+  }
+  const body = rawBody as UpsertServerBody;
+
+  const existing = await env.DB.prepare("SELECT * FROM servers WHERE id = ?")
+    .bind(serverId)
+    .first<ServerRow>();
+  if (!existing) {
+    return Response.json({ ok: false, error: "节点不存在" }, { status: 404 });
+  }
+
+  const nextName =
+    body.name !== undefined
+      ? typeof body.name === "string"
+        ? body.name.trim().slice(0, 64)
+        : ""
+      : existing.name;
+  if (!nextName) {
+    return Response.json({ ok: false, error: "节点名称不能为空" }, { status: 400 });
+  }
+
+  const nextBillingMode = (
+    body.billing_mode !== undefined
+      ? typeof body.billing_mode === "string"
+        ? body.billing_mode.trim()
+        : ""
+      : existing.billing_mode
+  ) as BillingMode;
+  if (!VALID_BILLING_MODES.has(nextBillingMode)) {
+    return Response.json(
+      { ok: false, error: "计费口径无效，仅支持 bidirectional / tx_only / max_dir" },
+      { status: 400 }
+    );
+  }
+
+  const resetDayRes = parseValidatedNumber(
+    body.billing_reset_day,
+    existing.billing_reset_day,
+    1,
+    31,
+    "账单重置日",
+    true
+  );
+  if (!resetDayRes.ok) return Response.json({ ok: false, error: resetDayRes.error }, { status: 400 });
+
+  const quotaRes = parseValidatedNumber(
+    body.monthly_quota_gb,
+    existing.monthly_quota_gb,
+    1,
+    1_000_000,
+    "月流量配额上限",
+    false
+  );
+  if (!quotaRes.ok) return Response.json({ ok: false, error: quotaRes.error }, { status: 400 });
+
+  const sortRes = parseValidatedNumber(
+    body.sort_order,
+    existing.sort_order,
+    -100000,
+    100000,
+    "排序权重",
+    true
+  );
+  if (!sortRes.ok) return Response.json({ ok: false, error: sortRes.error }, { status: 400 });
+
+  const thresholdRes = parseValidatedNumber(
+    body.offline_threshold_sec,
+    existing.offline_threshold_sec,
+    60,
+    7200,
+    "离线告警阈值",
+    true
+  );
+  if (!thresholdRes.ok) return Response.json({ ok: false, error: thresholdRes.error }, { status: 400 });
+
+  const intervalRes = parseValidatedNumber(
+    body.report_interval_sec,
+    existing.report_interval_sec,
+    30,
+    600,
+    "上报间隔",
+    true
+  );
+  if (!intervalRes.ok) return Response.json({ ok: false, error: intervalRes.error }, { status: 400 });
+
+  const expiryDate =
+    body.expiry_date !== undefined
+      ? typeof body.expiry_date === "string"
+        ? body.expiry_date.trim()
+        : ""
+      : existing.expiry_date;
+  if (!isValidExpiryDate(expiryDate)) {
+    return Response.json({ ok: false, error: "到期日格式无效，应为 YYYY-MM-DD" }, { status: 400 });
+  }
+
+  let manualUsedGb: number | null = null;
+  if (
+    body.manual_used_gb !== undefined &&
+    body.manual_used_gb !== null &&
+    (body.manual_used_gb as unknown) !== ""
+  ) {
+    const manualRes = parseValidatedNumber(
+      body.manual_used_gb,
+      0,
+      0,
+      1_000_000,
+      "校准已用流量",
+      false
+    );
+    if (!manualRes.ok) return Response.json({ ok: false, error: manualRes.error }, { status: 400 });
+    manualUsedGb = manualRes.value;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const resetDay = resetDayRes.value;
+  const nextQuotaGb = quotaRes.value;
+  const expiryChanged = expiryDate !== existing.expiry_date;
+
+  const expectedCycleKey = computeBillingCycleKey(nowSec, resetDay);
+  const resetDayChanged = resetDay !== existing.billing_reset_day;
+  const manualCalibrated = manualUsedGb !== null;
+
+  // Sync current_cycle_key whenever reset day changes or traffic is manually calibrated
+  // so the next minute's Cron/Ingest won't mistake the new cycle key for a cycle rollover and wipe traffic to 0.
+  const currentCycleKey =
+    resetDayChanged || manualCalibrated || !existing.current_cycle_key
+      ? expectedCycleKey
+      : existing.current_cycle_key;
+
+  let cycleRx = existing.cycle_rx_bytes;
+  let cycleTx = existing.cycle_tx_bytes;
+  let trafficAlertLevel = existing.traffic_alert_level;
+
+  if (manualCalibrated && manualUsedGb !== null) {
+    const targetBytes = Math.max(0, Math.floor(manualUsedGb * GB_BYTES));
+    if (nextBillingMode === "bidirectional") {
+      cycleRx = Math.floor(targetBytes / 2);
+      cycleTx = targetBytes - cycleRx;
+    } else {
+      // For both tx_only and max_dir, zero cycleRx so downward calibration and detail readouts stay accurate
+      cycleRx = 0;
+      cycleTx = targetBytes;
+    }
+  }
+
+  // Keep traffic alert threshold aligned with the updated quota / billing mode / calibrated traffic
+  const updatedBillable = computeBillableBytes(cycleRx, cycleTx, nextBillingMode);
+  const updatedPct = (updatedBillable / Math.max(1, nextQuotaGb * GB_BYTES)) * 100;
+  if (manualCalibrated) {
+    trafficAlertLevel = updatedPct >= 95 ? 95 : updatedPct >= 80 ? 80 : 0;
+  } else if (updatedPct < 80) {
+    trafficAlertLevel = 0;
+  } else if (updatedPct < 95) {
+    trafficAlertLevel = Math.min(trafficAlertLevel, 80);
+  }
+
+  const nextRegionCode =
+    body.region_code !== undefined
+      ? (typeof body.region_code === "string" ? body.region_code : existing.region_code)
+          .trim()
+          .toUpperCase()
+          .slice(0, 8) || existing.region_code
+      : existing.region_code;
+
+  await env.DB.prepare(
+    `UPDATE servers SET
+      name = ?,
+      region_code = ?,
+      region_label = ?,
+      is_domestic = ?,
+      sort_order = ?,
+      primary_nic = ?,
+      billing_mode = ?,
+      billing_reset_day = ?,
+      monthly_quota_gb = ?,
+      current_cycle_key = ?,
+      cycle_rx_bytes = ?,
+      cycle_tx_bytes = ?,
+      traffic_alert_level = ?,
+      expiry_date = ?,
+      expiry_alert_level = CASE WHEN ? = 1 THEN 0 ELSE expiry_alert_level END,
+      price_label = ?,
+      offline_threshold_sec = ?,
+      report_interval_sec = ?,
+      notes = ?,
+      updated_at = ?
+     WHERE id = ?`
+  )
+    .bind(
+      nextName,
+      nextRegionCode,
+      (typeof body.region_label === "string" ? body.region_label : existing.region_label)
+        .trim()
+        .slice(0, 48),
+      body.is_domestic !== undefined ? (body.is_domestic ? 1 : 0) : existing.is_domestic,
+      sortRes.value,
+      sanitizeNicList(typeof body.primary_nic === "string" ? body.primary_nic : existing.primary_nic),
+      nextBillingMode,
+      resetDay,
+      nextQuotaGb,
+      currentCycleKey,
+      cycleRx,
+      cycleTx,
+      trafficAlertLevel,
+      expiryDate,
+      expiryChanged ? 1 : 0,
+      (typeof body.price_label === "string" ? body.price_label : existing.price_label)
+        .trim()
+        .slice(0, 48),
+      thresholdRes.value,
+      intervalRes.value,
+      (typeof body.notes === "string" ? body.notes : existing.notes).trim().slice(0, 200),
+      nowSec,
+      serverId
+    )
+    .run();
+
+  return Response.json({ ok: true, id: serverId });
+}
+
+export async function handleRotateToken(serverId: string, env: Env): Promise<Response> {
+  const existing = await env.DB.prepare("SELECT id FROM servers WHERE id = ?")
+    .bind(serverId)
+    .first();
+  if (!existing) {
+    return Response.json({ ok: false, error: "节点不存在" }, { status: 404 });
+  }
+
+  const rawToken = `qp_${serverId.replace(/-/g, "_")}_${randomHex(16)}`;
+  const tokenHash = await sha256Hex(rawToken);
+  const tokenHint = `${rawToken.slice(0, 10)}...${rawToken.slice(-4)}`;
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  await env.DB.prepare(
+    "UPDATE servers SET token_hash = ?, token_hint = ?, updated_at = ? WHERE id = ?"
+  )
+    .bind(tokenHash, tokenHint, nowSec, serverId)
+    .run();
+
+  return Response.json({ ok: true, id: serverId, token: rawToken, token_hint: tokenHint });
+}
+
+export async function handleReorderServers(req: Request, env: Env): Promise<Response> {
+  let body: { ids?: unknown };
+  try {
+    body = (await req.json()) as { ids?: unknown };
+  } catch {
+    return Response.json({ ok: false, error: "请求格式错误" }, { status: 400 });
+  }
+
+  if (!Array.isArray(body.ids) || body.ids.length === 0) {
+    return Response.json({ ok: false, error: "排序列表不能为空" }, { status: 400 });
+  }
+
+  const seen = new Set<string>();
+  const cleanIds: string[] = [];
+  for (const item of body.ids) {
+    if (typeof item === "string") {
+      const id = item.trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        cleanIds.push(id);
+      }
+    }
+  }
+
+  if (cleanIds.length === 0) {
+    return Response.json({ ok: false, error: "无有效的节点 ID" }, { status: 400 });
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const stmts = cleanIds.map((id, idx) =>
+    env.DB.prepare("UPDATE servers SET sort_order = ?, updated_at = ? WHERE id = ?").bind(
+      idx * 10,
+      nowSec,
+      id
+    )
+  );
+  await env.DB.batch(stmts);
+  return Response.json({ ok: true, count: cleanIds.length });
+}
+
+export async function handleDeleteServer(serverId: string, env: Env): Promise<Response> {
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM servers WHERE id = ?").bind(serverId),
+    env.DB.prepare("DELETE FROM metrics_raw WHERE server_id = ?").bind(serverId),
+    env.DB.prepare("DELETE FROM metrics_hourly WHERE server_id = ?").bind(serverId),
+  ]);
+  return Response.json({ ok: true });
+}
+
+export async function handleGetSettings(env: Env): Promise<Response> {
+  // Single kv_meta roundtrip for both notify settings and Cron health cursors
+  const metaRows = await env.DB.prepare(
+    "SELECT key, value, updated_at FROM kv_meta WHERE key IN ('notify_settings', 'last_hourly_rollup', 'last_daily_maint')"
+  ).all<{ key: string; value: string; updated_at: number }>();
+
+  const metaMap = new Map(metaRows.results.map((r) => [r.key, r]));
+  const cfg = mergeNotifySettings(env, metaMap.get("notify_settings")?.value);
+
+  const hourlyRow = metaMap.get("last_hourly_rollup");
+  const dailyRow = metaMap.get("last_daily_maint");
+  const notifyStatus = evaluateNotifyConfigStatus(cfg, env);
+
+  return Response.json({
+    ok: true,
+    notify: cfg,
+    notify_status: notifyStatus,
+    bindings: {
+      has_cf_send_email: Boolean(env.SEND_EMAIL),
+      has_resend_key: Boolean((env.RESEND_API_KEY || "").trim()),
+      has_brevo_key: Boolean((env.BREVO_API_KEY || "").trim()),
+      has_wecom: hasWeComBinding(env),
+      has_telegram: hasTelegramBinding(env),
+      has_tg_token: Boolean((env.TG_BOT_TOKEN || "").trim()),
+      has_tg_chat_id: Boolean((env.TG_CHAT_ID || "").trim()),
+    },
+    cron_health: {
+      last_hourly_rollup: Number(hourlyRow?.value || "0") || 0,
+      last_hourly_updated_at: Number(hourlyRow?.updated_at || "0") || 0,
+      last_daily_maint: dailyRow?.value || "",
+      last_daily_updated_at: Number(dailyRow?.updated_at || "0") || 0,
+    },
+  });
+}
+
+export async function handlePutSettings(req: Request, env: Env): Promise<Response> {
+  const rawBody = await readJsonObject(req);
+  if (!rawBody) {
+    return Response.json({ ok: false, error: "请求体不是合法的 JSON 对象" }, { status: 400 });
+  }
+  const body = rawBody as {
+    provider?: unknown;
+    emailFrom?: unknown;
+    emailTo?: unknown;
+    enabled?: unknown;
+    wecomEnabled?: unknown;
+    telegramEnabled?: unknown;
+  };
+  const cur = await loadRuntimeNotifySettings(env);
+  const nextProvider = (
+    body.provider !== undefined
+      ? typeof body.provider === "string"
+        ? body.provider.trim()
+        : ""
+      : cur.provider
+  ).trim();
+  if (!isValidNotifyProvider(nextProvider)) {
+    return Response.json(
+      { ok: false, error: "不支持的邮件驱动，仅允许 cf_email / resend / brevo / console / none" },
+      { status: 400 }
+    );
+  }
+
+  const nextEmailFrom = sanitizeEmailHeader(
+    typeof body.emailFrom === "string" ? body.emailFrom : cur.emailFrom
+  );
+  const nextEmailTo = sanitizeEmailHeader(
+    typeof body.emailTo === "string" ? body.emailTo : cur.emailTo
+  );
+  if (!isValidEmailFormat(nextEmailFrom)) {
+    return Response.json({ ok: false, error: "发件人邮箱格式不正确" }, { status: 400 });
+  }
+  if (!isValidEmailFormat(nextEmailTo)) {
+    return Response.json({ ok: false, error: "接收告警邮箱格式不正确" }, { status: 400 });
+  }
+
+  const next = {
+    provider: nextProvider,
+    emailFrom: nextEmailFrom,
+    emailTo: nextEmailTo,
+    enabled: typeof body.enabled === "boolean" ? body.enabled : cur.enabled,
+    wecomEnabled: typeof body.wecomEnabled === "boolean" ? body.wecomEnabled : cur.wecomEnabled,
+    telegramEnabled:
+      typeof body.telegramEnabled === "boolean" ? body.telegramEnabled : cur.telegramEnabled,
+  };
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  await env.DB.prepare(
+    "INSERT OR REPLACE INTO kv_meta (key, value, updated_at) VALUES ('notify_settings', ?, ?)"
+  )
+    .bind(JSON.stringify(next), nowSec)
+    .run();
+
+  return Response.json({
+    ok: true,
+    notify: next,
+    notify_status: evaluateNotifyConfigStatus(next, env),
+  });
+}
+
+export async function handleTestNotify(env: Env): Promise<Response> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const res = await dispatchAlert(
+    env,
+    {
+      serverId: "test-probe",
+      serverName: "QuietPulse 自检探针",
+      severity: "info",
+      subject: "[测试通知] QuietPulse 告警通道连通性正常",
+      summary: "这是一条由你在监控面板手动触发的测试通知。",
+      details: [
+        "架构模式: Cloudflare Workers + D1 + 60s 无状态短连接",
+        "防骚扰机制: 状态边沿跃迁触发 + 冷却窗口去重已启用",
+      ],
+      occurredAtSec: nowSec,
+    },
+    true
+  );
+
+  const detailText = res.sent
+    ? res.error
+      ? `测试通知已通过 [${res.channel}] 发出，但${res.error}。`
+      : `测试通知已通过 [${res.channel}] 成功发出。`
+    : `测试通知发送失败 (${res.channel}): ${res.error || "未知错误"}`;
+
+  await env.DB.prepare(
+    `INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel)
+     VALUES (?, 'system', 'QuietPulse 系统', 'system', ?, '手动触发告警通道自检', ?, ?, ?)`
+  )
+    .bind(nowSec, res.sent && !res.error ? "ok" : "warn", detailText, res.sent ? 1 : -1, res.channel)
+    .run();
+
+  return Response.json({ ok: res.sent && !res.error, result: res });
+}

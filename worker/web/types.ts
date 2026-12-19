@@ -1,0 +1,153 @@
+export interface SparkPoint {
+  t: number;
+  c: number;
+  m: number;
+  n: number;
+}
+
+export interface ClientServer {
+  id: string;
+  name: string;
+  region_code: string;
+  region_label: string;
+  is_domestic: boolean;
+  token_hint: string;
+  sort_order: number;
+  primary_nic: string;
+  billing_mode: "bidirectional" | "tx_only" | "max_dir";
+  billing_reset_day: number;
+  monthly_quota_gb: number;
+  cycle_key: string;
+  cycle_rx_bytes: number;
+  cycle_tx_bytes: number;
+  cycle_billable_bytes: number;
+  traffic_pct: number;
+  days_until_reset: number;
+  expiry_date: string;
+  days_until_expiry: number | null;
+  price_label: string;
+  offline_threshold_sec: number;
+  report_interval_sec: number;
+  notes: string;
+  status: "pending" | "online" | "offline";
+  os_info: string;
+  kernel_info: string;
+  arch: string;
+  cpu_cores: number;
+  cpu_model?: string;
+  virt_type?: string;
+  agent_version?: string;
+  boot_id: string;
+  uptime_sec: number;
+  cpu_pct: number;
+  load_1: number;
+  load_5: number;
+  load_15?: number;
+  mem_used_bytes: number;
+  mem_total_bytes: number;
+  swap_used_bytes: number;
+  swap_total_bytes: number;
+  disk_used_bytes: number;
+  disk_total_bytes: number;
+  rx_rate_bps: number;
+  tx_rate_bps: number;
+  detected_nic: string;
+  sparkline: SparkPoint[];
+  last_seen_at: number;
+  offline_since: number;
+}
+
+export interface EventRecord {
+  id: number;
+  ts: number;
+  server_id: string;
+  server_name: string;
+  category: string;
+  severity: string;
+  title: string;
+  detail: string;
+  notified: number;
+  notify_channel: string;
+}
+
+export interface NotifySummary {
+  provider: string;
+  enabled: boolean;
+  email_to: string;
+  wecom_enabled?: boolean;
+  telegram_enabled?: boolean;
+  config_ready?: boolean;
+  config_issue?: string;
+}
+
+export interface OverviewResponse {
+  ok: boolean;
+  server_time: number;
+  default_dev_password: boolean;
+  servers: ClientServer[];
+  recent_events?: EventRecord[];
+  notify_summary: NotifySummary;
+  d1_budget_estimate: {
+    daily_writes: number;
+    daily_writes_limit: number;
+    writes_pct: number;
+    daily_reads: number;
+    daily_reads_limit: number;
+    reads_pct: number;
+  };
+}
+
+export interface HistoryPoint {
+  bucket_ts: number;
+  cpu_avg: number;
+  cpu_max: number;
+  mem_avg: number;
+  disk_pct: number;
+  rx_rate_bps: number;
+  tx_rate_bps: number;
+  rx_bytes: number;
+  tx_bytes: number;
+}
+
+export interface EnrollTokenItem {
+  id: string;
+  hint: string;
+  preset_name: string;
+  created_at: number;
+  expires_at: number;
+}
+
+export interface NotifyBindings {
+  has_cf_send_email: boolean;
+  has_resend_key: boolean;
+  has_brevo_key: boolean;
+  has_wecom: boolean;
+  has_telegram: boolean;
+  has_tg_token?: boolean;
+  has_tg_chat_id?: boolean;
+}
+
+export interface CronHealthInfo {
+  last_hourly_rollup: number;
+  last_hourly_updated_at: number;
+  last_daily_maint: string;
+  last_daily_updated_at: number;
+}
+
+export interface SettingsResponse {
+  ok: boolean;
+  notify: {
+    provider: string;
+    emailFrom: string;
+    emailTo: string;
+    enabled: boolean;
+    wecomEnabled?: boolean;
+    telegramEnabled?: boolean;
+  };
+  notify_status?: {
+    ready: boolean;
+    issue: string;
+  };
+  bindings?: NotifyBindings;
+  cron_health?: CronHealthInfo;
+}

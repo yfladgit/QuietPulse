@@ -1,0 +1,14 @@
+node_modules/
+.wrangler/
+worker/public/
+worker/wrangler.jsonc
+worker/.dev.vars
+dist/
+bin/
+*.exe
+*.db
+*.sqlite
+quietpulse-backup-*.sql
+worker/backup*.sql
+*.backup.sql
+.DS_Store
