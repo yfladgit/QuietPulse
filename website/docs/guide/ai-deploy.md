@@ -40,7 +40,7 @@
 收到 AI 的《生产交付卡片》后：
 1. 浏览器打开你的监控面板域名（如 `https://pulse.yourdomain.com`），用刚才设置的管理员密码登录。
 2. 在 **节点接入与告警配置 → 告警通知通道**，可直接加密填写企业微信 Webhook、Telegram Bot Token 或验证 Cloudflare 免费邮箱，点 **发送测试通知**。
-3. 点击顶部工具栏 **`⚡ 单次自动接入`**，复制生成的一行 `curl ... | sudo bash -s -- --enroll-key ...` 命令粘贴到任意 Linux VPS 执行，1 分钟内卡片就会亮起绿灯！
+3. 点击顶部工具栏 **`⚡ 单次自动接入`**，复制生成的一行 `curl ... | sudo sh -s -- --enroll-key ...` 命令粘贴到任意 Linux / OpenWrt / FreeBSD 节点执行，1 分钟内卡片就会亮起绿灯！
 
 ::: tip 想看懂背后发生了什么？
 查看带图解的 [从 0 到 1 部署指南（含原理示意图与 3 种部署路径）](/guide/getting-started)。

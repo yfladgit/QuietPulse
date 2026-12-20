@@ -6,6 +6,8 @@ const DEV_FALLBACK_PASSWORD = "quietpulse-dev-admin";
 const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const LOGIN_LOCK_MS = 10 * 60 * 1000;
 const LOGIN_MAX_FAILURES = 5;
+const PASSKEY_OPT_WINDOW_MS = 10 * 60 * 1000;
+const PASSKEY_OPT_MAX_REQUESTS = 12;
 const MAX_TRACKED_LOGIN_IPS = 2048;
 
 interface LoginAttemptRecord {
@@ -14,7 +16,13 @@ interface LoginAttemptRecord {
   lockedUntil: number;
 }
 
+interface PasskeyOptionQuotaRecord {
+  count: number;
+  windowStart: number;
+}
+
 const loginAttempts = new Map<string, LoginAttemptRecord>();
+const passkeyOptionQuotas = new Map<string, PasskeyOptionQuotaRecord>();
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -211,8 +219,42 @@ export function clearLoginFailures(ip: string): void {
   loginAttempts.delete(ip);
 }
 
+export function consumePasskeyChallengeQuota(
+  ip: string,
+  nowMs = Date.now()
+): { allowed: boolean; retryAfterSec: number } {
+  if (passkeyOptionQuotas.size >= MAX_TRACKED_LOGIN_IPS / 2) {
+    for (const [k, rec] of passkeyOptionQuotas) {
+      if (nowMs - rec.windowStart > PASSKEY_OPT_WINDOW_MS) {
+        passkeyOptionQuotas.delete(k);
+      }
+    }
+    while (passkeyOptionQuotas.size >= MAX_TRACKED_LOGIN_IPS) {
+      const oldestKey = passkeyOptionQuotas.keys().next().value;
+      if (oldestKey === undefined) break;
+      passkeyOptionQuotas.delete(oldestKey);
+    }
+  }
+  const existing = passkeyOptionQuotas.get(ip);
+  if (!existing || nowMs - existing.windowStart > PASSKEY_OPT_WINDOW_MS) {
+    passkeyOptionQuotas.set(ip, { count: 1, windowStart: nowMs });
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  if (existing.count >= PASSKEY_OPT_MAX_REQUESTS) {
+    const retryAfterSec = Math.max(
+      1,
+      Math.ceil((existing.windowStart + PASSKEY_OPT_WINDOW_MS - nowMs) / 1000)
+    );
+    return { allowed: false, retryAfterSec };
+  }
+  existing.count += 1;
+  passkeyOptionQuotas.set(ip, existing);
+  return { allowed: true, retryAfterSec: 0 };
+}
+
 export function resetLoginRateLimiterForTest(): void {
   loginAttempts.clear();
+  passkeyOptionQuotas.clear();
 }
 
 export function isSameOriginRequest(

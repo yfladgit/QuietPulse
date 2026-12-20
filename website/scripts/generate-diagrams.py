@@ -172,8 +172,8 @@ def draw_deploy_workflow() -> Image.Image:
 
     for i, (t1, t2) in enumerate([
         ("worker/web & src/*.ts", "前后端 TypeScript 源码"),
-        ("migrations/0001-0006", "6 份 D1 数据库建表图纸"),
-        ("GitHub Releases", "已编译好的 Linux 探针二进制"),
+        ("migrations/0001-0007", "7 份 D1 数据库建表图纸"),
+        ("GitHub Releases", "预编译 Linux/FreeBSD 二进制"),
     ]):
         by = y0 + 126 + i * 74
         draw_card(img, (c1x0 + 16, by, c1x1 - 16, by + 64), 11, (8, 13, 22, 210), (148, 163, 184, 38))
@@ -192,7 +192,7 @@ def draw_deploy_workflow() -> Image.Image:
 
     for i, (t1, t2) in enumerate([
         ("1. esbuild 打包前端", "编译生成纯静态 public/app.js"),
-        ("2. wrangler 迁移建表", "在云端 D1 自动执行 6 份 SQL"),
+        ("2. wrangler 迁移建表", "在云端 D1 自动执行 7 份 SQL"),
         ("3. 写 Secret 并发布", "加密注入密码并上传到 CF 边缘"),
     ]):
         by = y0 + 126 + i * 74
@@ -211,9 +211,9 @@ def draw_deploy_workflow() -> Image.Image:
     d.text(((c3x0 + 18) * S, (y0 + 90) * S), "彻底脱离本地电脑，7×24 免费稳跑", font=f_body, fill=hex_rgba("#94a3b8"))
 
     for i, (t1, t2) in enumerate([
-        ("HTTPS 私有监控看板", "自定义域名 + Cookie 强鉴权"),
+        ("HTTPS 私有监控看板", "自定义域名 + Passkey/Cookie"),
         ("D1 免费 SQLite + Cron", "稳跑 20+ VPS · 1 分钟自动巡检"),
-        ("一键装 Linux 探针", "VPS 一行 curl 接入，无需 Go"),
+        ("一键装全平台探针", "一行 POSIX sh 接入，无需 Go"),
     ]):
         by = y0 + 126 + i * 74
         draw_card(img, (c3x0 + 16, by, c3x1 - 16, by + 64), 11, (8, 13, 22, 210), (129, 140, 248, 48))
@@ -308,7 +308,7 @@ def draw_system_architecture() -> Image.Image:
 
     for i, (t1, t2) in enumerate([
         ("Go 静态只读 Agent", "零 WebSSH · 零远控 · 零自动更新"),
-        ("qpagent 最小权限沙箱", "systemd 32MB / LXC / Alpine OpenRC"),
+        ("qpagent 最小权限沙箱", "systemd / OpenRC / procd / rc.d"),
         ("2–3 小时断网内存缓冲", "国内晚高峰抖动恢复后批量补传"),
         ("0 监听端口 · 0 主动拨测", "支持优选 CF IP 与 CF Access"),
     ]):
@@ -332,8 +332,8 @@ def draw_system_architecture() -> Image.Image:
     d.text(((mx0 + 18) * S, (y0 + 90) * S), "0 台中心运维 · 未鉴权零 D1 读", font=f_body, fill=hex_rgba("#94a3b8"))
 
     for i, (t1, t2) in enumerate([
-        ("API & 边缘鉴权网关", "HMAC Cookie · CSRF · 413 上限"),
-        ("1 分钟 Cron 定时巡检", "离线跃迁 · 小时聚合 · 到期提醒"),
+        ("API & 边缘鉴权网关", "Passkey · Cookie · CSRF · 限流"),
+        ("1 分钟 Cron 定时巡检", "离线跃迁 · 小时聚合 · 周报提醒"),
         ("D1 极简索引 SQLite", "servers + 8天 raw + 180天 hourly"),
         ("AES-256-GCM 凭证金库", "只写不回显 · 脱敏 JSON 备份迁移"),
     ]):
@@ -353,10 +353,10 @@ def draw_system_architecture() -> Image.Image:
     d = ImageDraw.Draw(img)
     d.text(((rx0 + 16) * S, (y0 + 56) * S), "原生私有看板", font=f_h2, fill=hex_rgba("#f8fafc"))
     for i, line in enumerate([
-        "• 零框架纯静态 · 严格 CSP",
-        "• 24h–90d 交互 SVG 双曲线",
-        "• 1000/1024 进制 + 时区",
-        "• CPU Steal · FLIP 拖拽排序",
+        "• 中英双语 PWA · 严格 CSP",
+        "• 24h–90d 实时加权 SVG 曲线",
+        "• 1000/1024 进制 + 时区回溯",
+        "• FinOps · OOM · 拖拽排序",
     ]):
         d.text(((rx0 + 16) * S, (y0 + 98 + i * 36) * S), line, font=f_body, fill=hex_rgba("#e2e8f0"))
 
@@ -368,9 +368,9 @@ def draw_system_architecture() -> Image.Image:
     d.text(((rx0 + 16) * S, (ay0 + 56) * S), "多通道并行告警", font=f_h2, fill=hex_rgba("#f8fafc"))
     for i, line in enumerate([
         "• 邮件：CF / Resend / Brevo",
-        "• IM：企业微信 + Telegram",
-        "• 离线/恢复 · 流量 · 续费",
-        "• 防挖矿高 CPU · 爆盘 · Swap",
+        "• 8 通道：企微/TG/Bark/飞书等",
+        "• 离线/恢复 · 流量 · 周报",
+        "• OOM/防挖矿/爆盘 · 维护静音",
     ]):
         d.text(((rx0 + 16) * S, (ay0 + 98 + i * 36) * S), line, font=f_body, fill=hex_rgba("#e2e8f0"))
 

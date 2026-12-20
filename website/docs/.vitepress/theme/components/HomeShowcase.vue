@@ -39,7 +39,7 @@ function setDemoTheme(mode: "dark" | "light") {
         <h2 id="sec-demo-title">免部署，即刻上手真实 v1.4.0 监控看板</h2>
         <p>
           直接复用生产版纯静态前端并在浏览器内存模拟 6 节点 90 天时序数据：
-          可自由切换浅/深色、点击卡片体验 24h–90d 交互式 SVG 双曲线、拖拽排序卡片、测试告警流与脱敏 JSON 备份。
+          可自由切换中/英双语与浅/深色、体验 24h–90d 实时加权 SVG 双曲线、维护静音、FinOps 成本折算、拖拽排序卡片与脱敏 JSON 备份。
         </p>
       </div>
 
@@ -215,12 +215,12 @@ function setDemoTheme(mode: "dark" | "light") {
             </div>
           </div>
           <p>
-            支持单节点 1000 GB / 1024 GiB、自定义账单时区、排除总流量池、<code>CPU Steal %</code> 超售透视与防挖矿持续高载告警。纯复合主键 <code>WITHOUT ROWID</code> 极简索引让 D1 免费 10 万写/天轻松承载 20+ 节点。
+            支持单节点 1000 GB / 1024 GiB、自定义账单时区历史回溯重算、FinOps 成本折算、<code>CPU Steal %</code>、内核 OOM 与 8 通道加密边沿告警（含 WebAuthn Passkey 免密解锁）。纯复合主键 <code>WITHOUT ROWID</code> 极简索引让 D1 免费 10 万写/天轻松承载 20+ 节点。
           </p>
           <div class="qp-tag-row">
-            <span class="qp-mini-tag">1000/1024 双进制</span>
-            <span class="qp-mini-tag">LXC / OpenRC 自适应</span>
-            <span class="qp-mini-tag">AES-256-GCM 凭证金库</span>
+            <span class="qp-mini-tag">Passkey 免密解锁</span>
+            <span class="qp-mini-tag">OpenWrt / FreeBSD</span>
+            <span class="qp-mini-tag">8 通道 AES 金库</span>
           </div>
         </article>
       </div>

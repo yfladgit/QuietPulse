@@ -59,7 +59,7 @@ pnpm run db:migrate:local
 pnpm run dev
 ```
 
-另开终端注入本地演示数据：`pnpm run seed:local`，浏览器打开 `http://127.0.0.1:8788`（本地调试默认口令 `quietpulse-dev-admin`，公网域名下自动禁用并 fail-closed 返回 `503`）。
+另开终端注入本地演示数据：`pnpm run seed:local`，浏览器打开 `http://127.0.0.1:8788`（本地调试默认口令 `quietpulse-dev-admin`，公网域名下自动禁用并 fail-closed 返回 `503`；若需在本地调试 WebAuthn Passkey，请改用 `http://localhost:8788` 访问）。
 
 ### 3. 登录 Cloudflare、创建 D1 数据库并执行 7 份迁移
 
@@ -109,18 +109,20 @@ npx wrangler secret list
 Worker 首次部署后，也可直接在 Cloudflare Dashboard → **Workers & Pages** → `quietpulse` → **Settings** → **Variables and Secrets** 网页端增改所有 Secret。
 :::
 
-### 5. 准备双架构只读 Agent 二进制（无需装 Go）
+### 5. 准备跨平台只读 Agent 二进制（无需装 Go）
 
-你可以通过以下两种方式之一向被监控 Linux VPS 提供 `qp-agent` 静态二进制：
+你可以通过以下方式之一向被监控 Linux / OpenWrt / FreeBSD 节点提供 `qp-agent` 静态二进制：
 
-- **推荐（同源托管，国内/海外 VPS 均快速稳定）**：直接从官方公开 Release 下载 3 个文件放入 `worker/public/releases/`，发布时自动随 Worker 托管在 `https://<你的域名>/releases/`：
+- **推荐方式 1（一键自动化）**：在 `worker/` 目录直接运行 `pnpm run upgrade -- --skip-git`，自动拉取并校验 Linux 与 FreeBSD 全部静态二进制、执行远程 D1 迁移与全量测试并完成上线。
+- **推荐方式 2（手工同源托管，国内/海外 VPS 均快速稳定）**：直接从官方公开 Release 下载放入 `worker/public/releases/`，发布时自动随 Worker 托管在 `https://<你的域名>/releases/`：
   ```bash
   mkdir -p worker/public/releases
   BASE="https://github.com/yfladgit/QuietPulse/releases/latest/download"
   curl -fsSL "$BASE/qp-agent-linux-amd64" -o worker/public/releases/qp-agent-linux-amd64
   curl -fsSL "$BASE/qp-agent-linux-arm64" -o worker/public/releases/qp-agent-linux-arm64
+  # 如需同时接入 FreeBSD 节点，可一并拉取 qp-agent-freebsd-amd64 / qp-agent-freebsd-arm64
   curl -fsSL "$BASE/SHA256SUMS.txt"       -o worker/public/releases/SHA256SUMS.txt
-  (cd worker/public/releases && sha256sum -c SHA256SUMS.txt)
+  (cd worker/public/releases && sha256sum -c --ignore-missing SHA256SUMS.txt)
   ```
 - **备选（零下载，直连官方 GitHub Release）**：在 `worker/wrangler.jsonc` 的 `vars` 中增加一行：
   ```jsonc
@@ -150,12 +152,14 @@ pnpm run deploy
 | **二进制校验文件** | `curl -fsSL https://pulse.example.com/releases/SHA256SUMS.txt` | 列出 `amd64` 与 `arm64` 两个 64 位 SHA-256（直连模式请核对脚本内 `RELEASE_BASE`） |
 | **登录与告警测试** | 浏览器打开域名登录面板 | 在「节点接入与告警配置」配置邮件 / 企微 / Telegram 并点 **发送测试通知** |
 
-### 7. 配置告警通道（邮件 / 企业微信 / Telegram）
+### 7. 配置告警通道、Passkey 与后续一键升级
 
-QuietPulse 支持**多通道并行推送**，也可以纯用企微/Telegram 不启用邮件：
-- **企业微信 & Telegram（最省事，免命令行）**：登录面板 → **节点接入与告警配置 → 告警通知通道**，勾选通道后直接填写 Webhook URL / Bot Token / Chat ID 并保存（服务端用基于 `SESSION_SECRET` 派生的 **AES-256-GCM** 加密存入 D1，只写不回显）。
+QuietPulse 支持 **8 大通道并行推送**，也可以纯用 IM / Webhook 不启用邮件：
+- **企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy（免命令行，面板直配）**：登录面板 → **节点接入与告警配置 → 告警通知通道**，勾选通道后直接填写 Webhook URL / Token / 加签密钥并保存（服务端用基于 `SESSION_SECRET` 派生的 **AES-256-GCM** 加密存入 D1，只写不回显；支持中/英双语模板与每周一健康周报）。
 - **Cloudflare 原生免费邮件 (`cf_email`)**：在 Cloudflare 控制台为发件域名开启 **Email Routing**，在 **目标地址** 添加并验证常用外部邮箱（如 QQ 邮箱 / Gmail），回到面板填好收发邮箱保存测试即可。
 - **Resend / Brevo**：在 Cloudflare Secret 添加 `RESEND_API_KEY`（或 `BREVO_API_KEY`），面板切到对应驱动即可。
+- **硬件 Passkey 免密解锁**：登录后在 **节点接入与告警配置 → 系统健康与运维** 绑定 Touch ID / Face ID / Windows Hello / YubiKey（最多 5 把）。
+- **后续版本一键升级**：新版本发布后只需在 `worker/` 目录执行 `pnpm run upgrade`，自动完成拉取 tag、远程 D1 增量迁移、静态二进制 SHA-256 校验、全量测试与发布。
 
 ---
 

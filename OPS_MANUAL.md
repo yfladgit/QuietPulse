@@ -375,7 +375,7 @@ curl.exe -sS -o NUL -w "HTTP %{http_code}`n" --max-time 25 "$domain/theme-init.j
 3. 复制命令粘贴到目标 Linux 服务器 SSH 中运行：
 
 ```bash
-curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- \
+curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- \
   --enroll-key "qpe_<单次接入码>"
 ```
 
@@ -416,7 +416,7 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- \
 当你发布了新版 Agent（如升级到 `v1.3.0` 获取 LXC/Alpine 容器自适应、`CPU Steal %` 超售观测、WireGuard/VXLAN 虚拟网卡排除与多优选 IP 自动降级）时，**所有已接入机器无论 `amd64` 还是 `arm64` 都只需跑下面这同一条命令**，强制通过 ELF + SHA-256 校验、自动同步最新 systemd/OpenRC 只读沙箱，并**原封不动保留 `/etc/quietpulse/agent.env`（含独立 Token、优选 IP 与累计流量）**：
 
 ```bash
-curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- --upgrade-only
+curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --upgrade-only
 ```
 
 > **验收标准**：输出 `Verified binary SHA-256`、`--upgrade-only mode: preserved existing /etc/quietpulse/agent.env untouched.` 且服务为 `Active: active (running)`；1 分钟内面板详情弹窗可见最新版本与硬件信息。
@@ -477,7 +477,7 @@ sudo systemctl restart qp-agent.service
 1. 在目标 Linux 主机执行（清理服务、二进制与 `/etc/quietpulse` 目录）：
 
 ```bash
-curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- --uninstall
+curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --uninstall
 ```
 
 2. 在 Web 面板点击对应节点 **「配置」→「删除节点」**，同步清理该节点在 D1 中的主记录与历史时序数据（`events` 审计记录保留）。

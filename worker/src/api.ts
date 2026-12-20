@@ -2,6 +2,7 @@ import {
   checkLoginRateLimit,
   clearLoginFailures,
   clearSessionCookie,
+  consumePasskeyChallengeQuota,
   createSessionCookie,
   encryptVaultSecret,
   getClientIp,
@@ -301,6 +302,14 @@ export async function handlePasskeyLoginOptions(req: Request, env: Env): Promise
     return Response.json(
       { ok: false, error: `登录失败次数过多，请 ${waitMin} 分钟后再试` },
       { status: 429, headers: { "Retry-After": String(limitCheck.retryAfterSec) } }
+    );
+  }
+  const quota = consumePasskeyChallengeQuota(clientIp);
+  if (!quota.allowed) {
+    const waitMin = Math.max(1, Math.ceil(quota.retryAfterSec / 60));
+    return Response.json(
+      { ok: false, error: `Passkey 请求过于频繁，请 ${waitMin} 分钟后再试` },
+      { status: 429, headers: { "Retry-After": String(quota.retryAfterSec) } }
     );
   }
   const isLocal = isLocalRequest(req);

@@ -16,9 +16,9 @@ const regionLabels: Record<string, string> = {
 };
 
 const alertLabels: Record<string, string> = {
-  "panel-later": "先完成部署上线，稍后我自己在面板图形界面配置企微 / Telegram / 邮件",
+  "panel-later": "先完成部署上线，稍后我自己在面板图形界面配置企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy / 邮件",
   cf_email: "启用 Cloudflare 免费原生邮件 (cf_email)，发件域名与面板主域名一致",
-  "im-only": "不启用邮件 (provider=none)，上线后我在面板里直接加密配置企业微信 / Telegram",
+  "im-only": "不启用邮件 (provider=none)，上线后我在面板里直接加密配置企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy",
   resend: "使用 Resend 邮件 API（部署后我再按指引配置 RESEND_API_KEY Secret）",
 };
 
@@ -71,7 +71,7 @@ ${domainLine}
    - 暂停并给我一条可在本机终端盲输执行的 \`npx wrangler secret put ADMIN_PASSWORD\` 命令（同时提供 Cloudflare 网页端 Settings → Variables and Secrets 替代入口），等我确认「已设置好密码」后继续。
 5. ${
     binaryMode.value === "same-origin"
-      ? "从 https://github.com/yfladgit/QuietPulse/releases/latest/download/ 下载 qp-agent-linux-amd64、qp-agent-linux-arm64、SHA256SUMS.txt 放入 worker/public/releases/，并在本地校验两个二进制的 SHA-256 与 SHA256SUMS.txt 完全一致（全程无需安装 Go）。"
+      ? "从 https://github.com/yfladgit/QuietPulse/releases/latest/download/ 下载 qp-agent-linux-amd64、qp-agent-linux-arm64、SHA256SUMS.txt（如需接入 FreeBSD 节点可一并下载 freebsd 产物）放入 worker/public/releases/，并在本地按文件名校验 SHA-256 与 SHA256SUMS.txt 一致（若用 sha256sum 校验部分文件请加 --ignore-missing；全程无需安装 Go）。"
       : "核对 worker/wrangler.jsonc 的 vars 中已正确写入 AGENT_RELEASE_BASE_URL=\"https://github.com/yfladgit/QuietPulse/releases/latest/download\"。"
   }
 6. 依次运行 pnpm run build:web、pnpm run typecheck、pnpm test（确保全部通过），然后执行 pnpm run deploy 完成上线。
@@ -164,11 +164,11 @@ async function copyPrompt() {
 
         <div class="qp-ai-field">
           <label for="ai-alert">告警推送通道偏好</label>
-          <span id="ai-alert-hint" class="qp-ai-hint">企微与 Telegram 上线后均可在面板 AES 加密填写</span>
+          <span id="ai-alert-hint" class="qp-ai-hint">8 大通知通道上线后均可在面板 AES-256-GCM 加密填写</span>
           <select id="ai-alert" v-model="alertPref" aria-describedby="ai-alert-hint">
             <option value="panel-later">先上线，稍后在面板里配置（推荐）</option>
             <option value="cf_email">Cloudflare 免费原生邮件 (cf_email)</option>
-            <option value="im-only">仅用企业微信 / Telegram（关闭邮件）</option>
+            <option value="im-only">仅用 IM / Webhook 通道（关闭邮件）</option>
             <option value="resend">Resend 邮件 API</option>
           </select>
         </div>

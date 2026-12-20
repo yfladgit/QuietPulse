@@ -3108,10 +3108,13 @@ test("v1.4.0 Multi-channel push (Bark / Feishu HMAC / DingTalk HMAC / Discord / 
   assert.equal(finSummary.renewals30dCount, 1);
   assert.equal(finSummary.renewals30dAmountCny, 252);
 
-  // 5. Upgrade script JSONC parser handles comments + URLs inside strings cleanly
+  // 5. Upgrade script JSONC parser handles comments + URLs inside strings cleanly and detects template placeholders
   const exampleRaw = readFileSync(resolve(root, "wrangler.example.jsonc"), "utf-8");
   const parsedMeta = upgradeHelper.extractWranglerUpgradeMeta(exampleRaw);
   assert.equal(parsedMeta.dbName, "quietpulse-db");
+  assert.equal(upgradeHelper.isPlaceholderDatabaseId(parsedMeta.dbId), true);
+  assert.equal(upgradeHelper.isPlaceholderDatabaseId("REPLACE_WITH_YOUR_UUID"), true);
+  assert.equal(upgradeHelper.isPlaceholderDatabaseId("a1b2c3d4-e5f6-4789-abcd-0123456789ef"), false);
 });
 
 test("Web i18n integrity: every STATIC_ID_HTML and PLACEHOLDER_MAP key in i18n.ts exists in web/index.html", () => {
@@ -3588,5 +3591,60 @@ test("Zero-dependency WebAuthn / Passkey end-to-end registration, cryptographic 
   assert.equal(delResp.status, 200);
   const delJson = await delResp.json();
   assert.equal(delJson.passkeys.length, 0);
+
+  // 6. Security hardening: missing Origin rejected (403, 0 D1 reads), challenge flood rate-limited (429, 0 D1 reads),
+  //    and 127.0.0.1 clearly guided to http://localhost
+  auth.resetLoginRateLimiterForTest();
+  const forbiddenDb = {
+    prepare() {
+      throw new Error("D1 must not be touched when rejected before auth/rate-limit");
+    },
+  };
+  const noOriginResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkey/login-options", {
+      method: "POST",
+      headers: { "CF-Connecting-IP": "198.51.100.77", "Content-Type": "application/json" },
+      body: "{}",
+    }),
+    { ...env, DB: forbiddenDb }
+  );
+  assert.equal(noOriginResp.status, 403);
+
+  for (let i = 0; i < 12; i++) {
+    const r = await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/auth/passkey/login-options", {
+        method: "POST",
+        headers: {
+          "CF-Connecting-IP": "198.51.100.88",
+          Origin: "https://pulse.example.com",
+          "Content-Type": "application/json",
+        },
+        body: "{}",
+      }),
+      env
+    );
+    assert.equal(r.status, 404);
+  }
+  const throttledResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkey/login-options", {
+      method: "POST",
+      headers: {
+        "CF-Connecting-IP": "198.51.100.88",
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    }),
+    { ...env, DB: forbiddenDb }
+  );
+  assert.equal(throttledResp.status, 429);
+  assert.ok(Number(throttledResp.headers.get("Retry-After")) >= 1);
+
+  const loopbackIpRp = passkey.resolveRpIdAndOrigin(new Request("http://127.0.0.1:8788/api/v1/auth/passkeys"));
+  assert.equal(loopbackIpRp.ok, false);
+  assert.ok(loopbackIpRp.error.includes("localhost"));
+  const localhostRp = passkey.resolveRpIdAndOrigin(new Request("http://localhost:8788/api/v1/auth/passkeys"));
+  assert.equal(localhostRp.ok, true);
+  assert.equal(localhostRp.rpId, "localhost");
 });
 

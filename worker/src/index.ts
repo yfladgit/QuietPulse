@@ -88,7 +88,7 @@ export default {
         return withSecurityHeaders(await handleAgentEnroll(req, env), true);
       }
 
-      // 3. Auth Endpoints (Zero D1 reads!)
+      // 3. Auth Endpoints (Memory rate-limited; zero D1 reads on password login & auth/check)
       if (pathname === "/api/v1/auth/login" && method === "POST") {
         if (!isSameOriginRequest(req, url, false)) {
           return withSecurityHeaders(
@@ -99,7 +99,7 @@ export default {
         return withSecurityHeaders(await handleAuthLogin(req, env), true);
       }
       if (pathname === "/api/v1/auth/passkey/login-options" && method === "POST") {
-        if (!isSameOriginRequest(req, url, false)) {
+        if (!isSameOriginRequest(req, url, true)) {
           return withSecurityHeaders(
             Response.json({ ok: false, error: "Forbidden cross-origin request" }, { status: 403 }),
             true
@@ -108,7 +108,7 @@ export default {
         return withSecurityHeaders(await handlePasskeyLoginOptions(req, env), true);
       }
       if (pathname === "/api/v1/auth/passkey/login-verify" && method === "POST") {
-        if (!isSameOriginRequest(req, url, false)) {
+        if (!isSameOriginRequest(req, url, true)) {
           return withSecurityHeaders(
             Response.json({ ok: false, error: "Forbidden cross-origin request" }, { status: 403 }),
             true

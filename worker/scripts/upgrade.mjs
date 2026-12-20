@@ -75,6 +75,12 @@ export function parseJsoncText(raw) {
   return JSON.parse(withoutTrailingCommas);
 }
 
+export function isPlaceholderDatabaseId(dbId) {
+  const trimmed = typeof dbId === "string" ? dbId.trim() : "";
+  if (!trimmed) return true;
+  return /YOUR_D1_DATABASE_ID|REPLACE_WITH_YOUR|<[^>]+>/i.test(trimmed);
+}
+
 export function extractWranglerUpgradeMeta(jsoncRaw) {
   const parsed = parseJsoncText(jsoncRaw);
   const d1 = Array.isArray(parsed?.d1_databases) ? parsed.d1_databases[0] : null;
@@ -203,7 +209,7 @@ async function main() {
   const rawCfg = readFileSync(existsSync(wranglerPath) ? wranglerPath : fallbackExamplePath, "utf8");
   const meta = extractWranglerUpgradeMeta(rawCfg);
 
-  if (!dryRun && (!meta.dbId || meta.dbId.includes("REPLACE_WITH_YOUR"))) {
+  if (!dryRun && isPlaceholderDatabaseId(meta.dbId)) {
     throw new Error(`worker/wrangler.jsonc 中的 database_id 尚未填写有效 UUID`);
   }
 
@@ -242,12 +248,13 @@ async function main() {
     await downloadAndVerifyBinaries(targetTag, dryRun);
   }
 
+  runCmd("pnpm", ["run", "build:web"], workerRoot, dryRun);
   runCmd("pnpm", ["run", "typecheck"], workerRoot, dryRun);
   runCmd("pnpm", ["test"], workerRoot, dryRun);
   runCmd("pnpm", ["run", "deploy"], workerRoot, dryRun);
 
   console.log(
-    `\n✓ QuietPulse 升级完成！如需同步升级各 Linux 节点的只读 Agent 二进制，在面板复制通用升级命令 (--upgrade-only) 到节点执行即可。`
+    `\n✓ QuietPulse 升级完成！如需同步升级各 Linux / OpenWrt / FreeBSD 节点的只读 Agent 二进制，在面板复制通用升级命令 (--upgrade-only) 到节点执行即可。`
   );
 }
 

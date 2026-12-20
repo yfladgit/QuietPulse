@@ -66,16 +66,19 @@ export function resolveRpIdAndOrigin(req: Request): { ok: true; rpId: string; or
     return { ok: false, error: "Invalid request URL" };
   }
   const host = u.hostname.toLowerCase();
-  if (u.protocol !== "https:" && host !== "localhost" && host !== "127.0.0.1") {
+  if (host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+    return {
+      ok: false,
+      error: "WebAuthn Passkey 不支持纯 IP（127.0.0.1），本地调试请改用 http://localhost 访问",
+    };
+  }
+  if (u.protocol !== "https:" && host !== "localhost") {
     return { ok: false, error: "WebAuthn Passkey requires HTTPS or localhost" };
   }
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) && host !== "127.0.0.1") {
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":")) {
     return { ok: false, error: "WebAuthn Passkey requires a domain name (not a raw IP address)" };
   }
-  // WebAuthn spec: 127.0.0.1 is not a valid registrable domain RP ID in all browsers unless localhost,
-  // but if accessed via localhost, rpId is "localhost".
-  const rpId = host === "127.0.0.1" ? "localhost" : host;
-  return { ok: true, rpId, origin: u.origin };
+  return { ok: true, rpId: host, origin: u.origin };
 }
 
 export async function loadStoredPasskeys(env: Env): Promise<StoredPasskeyCredential[]> {
