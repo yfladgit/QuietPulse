@@ -1,0 +1,1400 @@
+/* =========================================================================
+   QuietPulse Zero-Backend Interactive Static Demo Shim
+   Intercepts /api/v1/* in browser memory so the authentic v1.3.0 QuietPulse
+   dashboard runs with zero servers, zero secrets, and zero external requests.
+   ========================================================================= */
+(function initQuietPulseDemo() {
+  "use strict";
+
+  const GB_BIN = 1024 ** 3;
+  const GB_DEC = 1_000_000_000;
+  const MB = 1024 ** 2;
+  const WORKER_VERSION = "1.3.0";
+  const DEMO_ORIGIN = "https://pulse.example.com";
+
+  // Allow explicit ?theme=dark or ?theme=light embed/link override (per Modern Web Guidance)
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const reqTheme = params.get("theme");
+    if (reqTheme === "dark" || reqTheme === "light") {
+      const meta = document.querySelector('meta[name="color-scheme"]');
+      if (meta) meta.setAttribute("content", reqTheme);
+      localStorage.setItem("qp-color-scheme", reqTheme);
+    }
+  } catch {
+    // Ignore storage/URL restrictions
+  }
+
+  function nowSec() {
+    return Math.floor(Date.now() / 1000);
+  }
+
+  function bytesPerUnit(unitBase) {
+    return unitBase === 1000 ? GB_DEC : GB_BIN;
+  }
+
+  function offsetParts(tsSec, offsetMin) {
+    const d = new Date((tsSec + offsetMin * 60) * 1000);
+    return {
+      y: d.getUTCFullYear(),
+      m: d.getUTCMonth() + 1,
+      day: d.getUTCDate(),
+    };
+  }
+
+  function formatDateYMD(y, m, d) {
+    return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  }
+
+  function futureDateStr(daysAhead, offsetMin = 480) {
+    const p = offsetParts(nowSec() + daysAhead * 86400, offsetMin);
+    return formatDateYMD(p.y, p.m, p.day);
+  }
+
+  function computeCycleKey(resetDay, tsSec, offsetMin = 480) {
+    const p = offsetParts(tsSec, offsetMin);
+    const clampDay = (y, m, day) => {
+      const maxD = new Date(Date.UTC(y, m, 0)).getUTCDate();
+      return Math.min(Math.max(1, day), maxD);
+    };
+    const curReset = clampDay(p.y, p.m, resetDay);
+    if (p.day >= curReset) {
+      return formatDateYMD(p.y, p.m, curReset);
+    }
+    const prevY = p.m === 1 ? p.y - 1 : p.y;
+    const prevM = p.m === 1 ? 12 : p.m - 1;
+    return formatDateYMD(prevY, prevM, clampDay(prevY, prevM, resetDay));
+  }
+
+  function daysUntilNextReset(resetDay, tsSec, offsetMin = 480) {
+    const p = offsetParts(tsSec, offsetMin);
+    const clampDay = (y, m, day) => {
+      const maxD = new Date(Date.UTC(y, m, 0)).getUTCDate();
+      return Math.min(Math.max(1, day), maxD);
+    };
+    const todayUtc = Date.UTC(p.y, p.m - 1, p.day);
+    let targetY = p.y;
+    let targetM = p.m;
+    let targetD = clampDay(p.y, p.m, resetDay);
+    if (p.day >= targetD) {
+      targetM += 1;
+      if (targetM > 12) {
+        targetM = 1;
+        targetY += 1;
+      }
+      targetD = clampDay(targetY, targetM, resetDay);
+    }
+    const nextUtc = Date.UTC(targetY, targetM - 1, targetD);
+    return Math.max(0, Math.round((nextUtc - todayUtc) / 86400000));
+  }
+
+  function daysUntilExpiry(expiryStr, tsSec, offsetMin = 480) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((expiryStr || "").trim());
+    if (!m) return null;
+    const p = offsetParts(tsSec, offsetMin);
+    const todayUtc = Date.UTC(p.y, p.m - 1, p.day);
+    const expUtc = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    return Math.round((expUtc - todayUtc) / 86400000);
+  }
+
+  function computeBillable(mode, rxBytes, txBytes) {
+    if (mode === "tx_only") return txBytes;
+    if (mode === "max_dir") return Math.max(rxBytes, txBytes);
+    return rxBytes + txBytes;
+  }
+
+  function slugify(raw) {
+    const cleaned = String(raw || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 42);
+    return cleaned || `node-${Math.random().toString(36).slice(2, 7)}`;
+  }
+
+  function randomHex(len) {
+    const chars = "0123456789abcdef";
+    let out = "";
+    for (let i = 0; i < len; i++) {
+      out += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return out;
+  }
+
+  function buildSparkline(seed, baseCpu, memPct, rxRate, txRate, isOffline, tNow) {
+    const pts = [];
+    for (let i = 0; i < 28; i++) {
+      const t = tNow - (27 - i) * 60;
+      const wave = Math.sin(i * 0.48 + seed) * 0.36 + Math.cos(i * 0.21 + seed * 0.5) * 0.18;
+      const c =
+        isOffline && i > 20
+          ? 0
+          : Math.max(1.1, Math.min(96, +(baseCpu * (1 + wave)).toFixed(1)));
+      const n = isOffline && i > 20 ? 0 : Math.max(12, Math.round(((rxRate + txRate) / 1024) * (1 + wave * 0.4)));
+      pts.push({ t, c, m: memPct, n });
+    }
+    return pts;
+  }
+
+  function createInitialState() {
+    const t = nowSec();
+    const rawFleet = [
+      {
+        id: "tokyo-edge-01",
+        name: "Tokyo-Edge-01",
+        region_code: "JP",
+        region_label: "东京 Lite",
+        is_domestic: false,
+        token_hint: "qp_tokyo_e...8a3f",
+        sort_order: 10,
+        primary_nic: "eth0",
+        billing_mode: "bidirectional",
+        billing_reset_day: 18,
+        monthly_quota_gb: 1000,
+        traffic_unit_base: 1000,
+        billing_tz_offset_min: 540,
+        exclude_from_total: false,
+        usedRxGB: 94.2,
+        usedTxGB: 90.4,
+        expiry_date: futureDateStr(29, 540),
+        price_label: "¥15.99/月",
+        offline_threshold_sec: 180,
+        report_interval_sec: 60,
+        notes: "AI 专属落地 · 禁拨测 · 零入站暴露（十进制 GB + UTC+9）",
+        status: "online",
+        os_info: "Debian GNU/Linux 12",
+        kernel_info: "6.1.0-32-cloud-amd64",
+        arch: "amd64",
+        cpu_cores: 1,
+        cpu_model: "AMD EPYC 7763 64-Core Processor",
+        virt_type: "KVM",
+        agent_version: "1.3.0",
+        boot_id: "tokyo-ed-6240-4a9c-9f12",
+        uptime_sec: 18 * 86400 + 14200,
+        cpu_pct: 4.8,
+        cpu_steal_pct: 0.4,
+        resource_alert_mask: 0,
+        load_1: 0.14,
+        load_5: 0.19,
+        load_15: 0.17,
+        mem_used_bytes: 214 * MB,
+        mem_total_bytes: 973 * MB,
+        swap_used_bytes: 0,
+        swap_total_bytes: 1024 * MB,
+        disk_used_bytes: Math.round(1.18 * GB_BIN),
+        disk_total_bytes: Math.round(9.7 * GB_BIN),
+        rx_rate_bps: 432 * 1024,
+        tx_rate_bps: 408 * 1024,
+        detected_nic: "eth0",
+        lastSeenOffset: 14,
+        seed: 1,
+      },
+      {
+        id: "oracle-seoul",
+        name: "Oracle-Seoul-ARM",
+        region_code: "KR",
+        region_label: "首尔 ARM",
+        is_domestic: false,
+        token_hint: "qp_oracle_...4d19",
+        sort_order: 20,
+        primary_nic: "enp0s6",
+        billing_mode: "tx_only",
+        billing_reset_day: 1,
+        monthly_quota_gb: 10000,
+        traffic_unit_base: 1024,
+        billing_tz_offset_min: 0,
+        exclude_from_total: false,
+        usedRxGB: 410.0,
+        usedTxGB: 612.4,
+        expiry_date: "",
+        price_label: "永久免费",
+        offline_threshold_sec: 180,
+        report_interval_sec: 60,
+        notes: "主力 Docker 容器服务机 (4C24G ARM64 · UTC+0 账单)",
+        status: "online",
+        os_info: "Ubuntu 24.04.1 LTS",
+        kernel_info: "6.8.0-49-generic",
+        arch: "arm64",
+        cpu_cores: 4,
+        cpu_model: "Ampere Altra Neoverse-N1",
+        virt_type: "KVM",
+        agent_version: "1.3.0",
+        boot_id: "oracle-s-8f21-41bb-a72c",
+        uptime_sec: 146 * 86400 + 38100,
+        cpu_pct: 19.4,
+        cpu_steal_pct: 0.1,
+        resource_alert_mask: 0,
+        load_1: 0.78,
+        load_5: 0.69,
+        load_15: 0.64,
+        mem_used_bytes: Math.round(6.4 * GB_BIN),
+        mem_total_bytes: 24 * GB_BIN,
+        swap_used_bytes: 0,
+        swap_total_bytes: 2 * GB_BIN,
+        disk_used_bytes: Math.round(38.5 * GB_BIN),
+        disk_total_bytes: 98 * GB_BIN,
+        rx_rate_bps: Math.round(1.42 * MB),
+        tx_rate_bps: 885 * 1024,
+        detected_nic: "enp0s6",
+        lastSeenOffset: 9,
+        seed: 2,
+      },
+      {
+        id: "cn-shanghai",
+        name: "CN-Shanghai-ECS",
+        region_code: "CN",
+        region_label: "上海 BGP",
+        is_domestic: true,
+        token_hint: "qp_cn_shan...92c1",
+        sort_order: 30,
+        primary_nic: "eth0",
+        billing_mode: "tx_only",
+        billing_reset_day: 5,
+        monthly_quota_gb: 1000,
+        traffic_unit_base: 1024,
+        billing_tz_offset_min: 480,
+        exclude_from_total: false,
+        usedRxGB: 310.5,
+        usedTxGB: 834.2,
+        expiry_date: futureDateStr(6, 480),
+        price_label: "¥99/年",
+        offline_threshold_sec: 720,
+        report_interval_sec: 60,
+        notes: "国内主力业务 · 12m 晚高峰防抖缓存保护（83.4% 预警 + 6 天到期）",
+        status: "online",
+        os_info: "Debian GNU/Linux 12",
+        kernel_info: "6.1.0-28-amd64",
+        arch: "amd64",
+        cpu_cores: 2,
+        cpu_model: "Intel Xeon Platinum 8369B @ 2.70GHz",
+        virt_type: "KVM",
+        agent_version: "1.3.0",
+        boot_id: "cn-shang-19da-4e88-b310",
+        uptime_sec: 63 * 86400 + 8200,
+        cpu_pct: 13.8,
+        cpu_steal_pct: 1.2,
+        resource_alert_mask: 0,
+        load_1: 0.42,
+        load_5: 0.38,
+        load_15: 0.35,
+        mem_used_bytes: 1190 * MB,
+        mem_total_bytes: 2048 * MB,
+        swap_used_bytes: 64 * MB,
+        swap_total_bytes: 1024 * MB,
+        disk_used_bytes: Math.round(16.4 * GB_BIN),
+        disk_total_bytes: 40 * GB_BIN,
+        rx_rate_bps: 224 * 1024,
+        tx_rate_bps: 368 * 1024,
+        detected_nic: "eth0",
+        lastSeenOffset: 24,
+        seed: 3,
+      },
+      {
+        id: "hk-bgp-mini",
+        name: "HK-BGP-Mini",
+        region_code: "HK",
+        region_label: "香港直连",
+        is_domestic: false,
+        token_hint: "qp_hk_bgp_...7e04",
+        sort_order: 40,
+        primary_nic: "eth0",
+        billing_mode: "bidirectional",
+        billing_reset_day: 12,
+        monthly_quota_gb: 500,
+        traffic_unit_base: 1000,
+        billing_tz_offset_min: 480,
+        exclude_from_total: true,
+        usedRxGB: 125.0,
+        usedTxGB: 121.8,
+        expiry_date: futureDateStr(44, 480),
+        price_label: "$12.9/年",
+        offline_threshold_sec: 180,
+        report_interval_sec: 60,
+        notes: "非特权 LXC + Alpine OpenRC · 已排除总流量池 · CPU Steal 超售观测",
+        status: "online",
+        os_info: "Alpine Linux v3.21",
+        kernel_info: "6.12.4-0-virt",
+        arch: "amd64",
+        cpu_cores: 1,
+        cpu_model: "AMD EPYC 7443P 24-Core Processor",
+        virt_type: "LXC",
+        agent_version: "1.3.0",
+        boot_id: "hk-bgp-m-402f-4b11-8c9a",
+        uptime_sec: 31 * 86400 + 21600,
+        cpu_pct: 7.6,
+        cpu_steal_pct: 6.4,
+        resource_alert_mask: 0,
+        load_1: 0.21,
+        load_5: 0.18,
+        load_15: 0.16,
+        mem_used_bytes: 156 * MB,
+        mem_total_bytes: 512 * MB,
+        swap_used_bytes: 12 * MB,
+        swap_total_bytes: 512 * MB,
+        disk_used_bytes: Math.round(2.1 * GB_BIN),
+        disk_total_bytes: 10 * GB_BIN,
+        rx_rate_bps: 108 * 1024,
+        tx_rate_bps: 96 * 1024,
+        detected_nic: "eth0",
+        lastSeenOffset: 11,
+        seed: 4,
+      },
+      {
+        id: "us-lax-backup",
+        name: "US-LAX-Backup",
+        region_code: "US",
+        region_label: "洛杉矶",
+        is_domestic: false,
+        token_hint: "qp_us_lax_...31bc",
+        sort_order: 50,
+        primary_nic: "eth0",
+        billing_mode: "tx_only",
+        billing_reset_day: 22,
+        monthly_quota_gb: 2000,
+        traffic_unit_base: 1000,
+        billing_tz_offset_min: -480,
+        exclude_from_total: false,
+        usedRxGB: 68.0,
+        usedTxGB: 118.5,
+        expiry_date: futureDateStr(112, -480),
+        price_label: "$10.99/年",
+        offline_threshold_sec: 180,
+        report_interval_sec: 60,
+        notes: "异地冷备节点（上游维护离线 & 旧版 Agent v1.2.1 升级提示演示）",
+        status: "offline",
+        os_info: "Debian GNU/Linux 12",
+        kernel_info: "6.1.0-31-amd64",
+        arch: "amd64",
+        cpu_cores: 1,
+        cpu_model: "Intel Xeon E5-2690 v4 @ 2.60GHz",
+        virt_type: "KVM",
+        agent_version: "1.2.1",
+        boot_id: "us-lax-b-77e2-4a01-991a",
+        uptime_sec: 89 * 86400 + 3600,
+        cpu_pct: 0,
+        cpu_steal_pct: 0,
+        resource_alert_mask: 0,
+        load_1: 0,
+        load_5: 0,
+        load_15: 0,
+        mem_used_bytes: 315 * MB,
+        mem_total_bytes: 1024 * MB,
+        swap_used_bytes: 0,
+        swap_total_bytes: 1024 * MB,
+        disk_used_bytes: Math.round(8.4 * GB_BIN),
+        disk_total_bytes: 20 * GB_BIN,
+        rx_rate_bps: 0,
+        tx_rate_bps: 0,
+        detected_nic: "eth0",
+        lastSeenOffset: 19 * 60,
+        seed: 5,
+      },
+      {
+        id: "cn-guangzhou",
+        name: "CN-Guangzhou-Light",
+        region_code: "CN",
+        region_label: "广州轻量",
+        is_domestic: true,
+        token_hint: "qp_cn_guan...5f82",
+        sort_order: 60,
+        primary_nic: "eth0",
+        billing_mode: "tx_only",
+        billing_reset_day: 1,
+        monthly_quota_gb: 1000,
+        traffic_unit_base: 1024,
+        billing_tz_offset_min: 480,
+        exclude_from_total: false,
+        usedRxGB: 142.0,
+        usedTxGB: 312.5,
+        expiry_date: futureDateStr(205, 480),
+        price_label: "¥68/年",
+        offline_threshold_sec: 720,
+        report_interval_sec: 60,
+        notes: "国内定时任务与备份辅助机（优选 CF IP 故障切换）",
+        status: "online",
+        os_info: "Ubuntu 22.04.5 LTS",
+        kernel_info: "5.15.0-126-generic",
+        arch: "amd64",
+        cpu_cores: 2,
+        cpu_model: "AMD EPYC 7K62 48-Core Processor",
+        virt_type: "KVM",
+        agent_version: "1.3.0",
+        boot_id: "cn-guang-54c0-49f1-81ee",
+        uptime_sec: 120 * 86400 + 5400,
+        cpu_pct: 9.6,
+        cpu_steal_pct: 0.6,
+        resource_alert_mask: 0,
+        load_1: 0.28,
+        load_5: 0.25,
+        load_15: 0.24,
+        mem_used_bytes: 890 * MB,
+        mem_total_bytes: 2048 * MB,
+        swap_used_bytes: 0,
+        swap_total_bytes: 1024 * MB,
+        disk_used_bytes: Math.round(19.8 * GB_BIN),
+        disk_total_bytes: 50 * GB_BIN,
+        rx_rate_bps: 156 * 1024,
+        tx_rate_bps: 218 * 1024,
+        detected_nic: "eth0",
+        lastSeenOffset: 31,
+        seed: 6,
+      },
+    ];
+
+    const servers = rawFleet.map((s) => {
+      const unitBytes = bytesPerUnit(s.traffic_unit_base);
+      const rxBytes = Math.round(s.usedRxGB * unitBytes);
+      const txBytes = Math.round(s.usedTxGB * unitBytes);
+      const billable = computeBillable(s.billing_mode, rxBytes, txBytes);
+      const quotaBytes = s.monthly_quota_gb * unitBytes;
+      const trafficPct = quotaBytes > 0 ? +((billable / quotaBytes) * 100).toFixed(1) : 0;
+      const memPct = s.mem_total_bytes > 0 ? +((s.mem_used_bytes / s.mem_total_bytes) * 100).toFixed(1) : 0;
+      const lastSeen = t - s.lastSeenOffset;
+      return {
+        id: s.id,
+        name: s.name,
+        region_code: s.region_code,
+        region_label: s.region_label,
+        is_domestic: s.is_domestic,
+        token_hint: s.token_hint,
+        sort_order: s.sort_order,
+        primary_nic: s.primary_nic,
+        billing_mode: s.billing_mode,
+        billing_reset_day: s.billing_reset_day,
+        monthly_quota_gb: s.monthly_quota_gb,
+        traffic_unit_base: s.traffic_unit_base,
+        billing_tz_offset_min: s.billing_tz_offset_min,
+        exclude_from_total: s.exclude_from_total,
+        cycle_key: computeCycleKey(s.billing_reset_day, t, s.billing_tz_offset_min),
+        cycle_rx_bytes: rxBytes,
+        cycle_tx_bytes: txBytes,
+        cycle_billable_bytes: billable,
+        traffic_pct: trafficPct,
+        days_until_reset: daysUntilNextReset(s.billing_reset_day, t, s.billing_tz_offset_min),
+        expiry_date: s.expiry_date,
+        days_until_expiry: daysUntilExpiry(s.expiry_date, t, s.billing_tz_offset_min),
+        price_label: s.price_label,
+        offline_threshold_sec: s.offline_threshold_sec,
+        report_interval_sec: s.report_interval_sec,
+        notes: s.notes,
+        status: s.status,
+        os_info: s.os_info,
+        kernel_info: s.kernel_info,
+        arch: s.arch,
+        cpu_cores: s.cpu_cores,
+        cpu_model: s.cpu_model,
+        virt_type: s.virt_type,
+        agent_version: s.agent_version,
+        boot_id: s.boot_id,
+        uptime_sec: s.uptime_sec,
+        cpu_pct: s.cpu_pct,
+        cpu_steal_pct: s.cpu_steal_pct,
+        resource_alert_mask: s.resource_alert_mask,
+        load_1: s.load_1,
+        load_5: s.load_5,
+        load_15: s.load_15,
+        mem_used_bytes: s.mem_used_bytes,
+        mem_total_bytes: s.mem_total_bytes,
+        swap_used_bytes: s.swap_used_bytes,
+        swap_total_bytes: s.swap_total_bytes,
+        disk_used_bytes: s.disk_used_bytes,
+        disk_total_bytes: s.disk_total_bytes,
+        rx_rate_bps: s.rx_rate_bps,
+        tx_rate_bps: s.tx_rate_bps,
+        detected_nic: s.detected_nic,
+        sparkline: buildSparkline(s.seed, s.cpu_pct || 5.4, memPct, s.rx_rate_bps || 64000, s.tx_rate_bps || 84000, s.status === "offline", t),
+        last_seen_at: lastSeen,
+        offline_since: s.status === "offline" ? lastSeen : 0,
+        _seed: s.seed,
+        _baseCpu: s.cpu_pct || 5.4,
+      };
+    });
+
+    const events = [
+      {
+        id: 108,
+        ts: t - 16 * 60,
+        server_id: "us-lax-backup",
+        server_name: "US-LAX-Backup",
+        category: "offline",
+        severity: "critical",
+        title: "节点失联告警 (逾 3 分钟)",
+        detail: "连续 19 分钟无心跳上报，状态跃迁 online → offline（演示数据，真实推送已在边缘闭环去重）。",
+        notified: 1,
+        notify_channel: "cf_email, telegram",
+      },
+      {
+        id: 107,
+        ts: t - 2 * 3600 - 15 * 60,
+        server_id: "oracle-seoul",
+        server_name: "Oracle-Seoul-ARM",
+        category: "resource",
+        severity: "ok",
+        title: "CPU 持续高负载已恢复",
+        detail: "连续 6 分钟 CPU ≥ 90%（容器镜像构建峰值）现已回落至 19.4%，状态位清零，防挖矿边沿监测恢复正常。",
+        notified: 1,
+        notify_channel: "telegram",
+      },
+      {
+        id: 106,
+        ts: t - 3 * 3600,
+        server_id: "cn-shanghai",
+        server_name: "CN-Shanghai-ECS",
+        category: "jitter_healed",
+        severity: "info",
+        title: "网络抖动缓存补传自愈",
+        detail: "晚高峰链路恢复后一次性补传 9 条内存环形缓存采样（未超过 12 分钟离线告警阈值），历史曲线与月流量零丢失。",
+        notified: 0,
+        notify_channel: "",
+      },
+      {
+        id: 105,
+        ts: t - 6 * 3600,
+        server_id: "cn-shanghai",
+        server_name: "CN-Shanghai-ECS",
+        category: "traffic",
+        severity: "warn",
+        title: "月流量跨过 80% 预警线",
+        detail: "本账单周期已消耗 834.2 / 1000 GiB (83.4%)，按单向出站 TX 口径统计。",
+        notified: 1,
+        notify_channel: "cf_email, wecom",
+      },
+      {
+        id: 104,
+        ts: t - 14 * 3600,
+        server_id: "cn-shanghai",
+        server_name: "CN-Shanghai-ECS",
+        category: "expiry",
+        severity: "warn",
+        title: "续费到期提醒 (剩余 6 天)",
+        detail: `到期日 ${futureDateStr(6, 480)}，续费参考 ¥99/年（可在编辑弹窗点「+1年」一键续期）。`,
+        notified: 1,
+        notify_channel: "cf_email",
+      },
+      {
+        id: 103,
+        ts: t - 3 * 86400,
+        server_id: "tokyo-edge-01",
+        server_name: "Tokyo-Edge-01",
+        category: "reboot",
+        severity: "info",
+        title: "系统重启流量自动续算",
+        detail: "检测到内核 boot_id 变更 (tokyo-ed-6240)，已从新零点无损续算当月双向流量。",
+        notified: 0,
+        notify_channel: "",
+      },
+      {
+        id: 102,
+        ts: t - 9 * 86400,
+        server_id: "hk-bgp-mini",
+        server_name: "HK-BGP-Mini",
+        category: "recovery",
+        severity: "ok",
+        title: "节点恢复在线 (历时 14 分钟)",
+        detail: "状态跃迁 offline → online，批量补传缓存采样 14 条，月流量已连续累加。",
+        notified: 1,
+        notify_channel: "cf_email, telegram",
+      },
+    ];
+
+    const todayStr = futureDateStr(0, 480);
+
+    return {
+      authenticated: true,
+      nextEventId: 200,
+      servers,
+      events,
+      enrollTokens: [],
+      notify: {
+        provider: "cf_email",
+        emailFrom: "pulse@example.com",
+        emailTo: "ops@example.com",
+        enabled: true,
+        wecomEnabled: true,
+        telegramEnabled: true,
+        tgChatId: "-1001987654321",
+        tgApiBase: "",
+        resourceAlertsEnabled: true,
+        cpuAlertPct: 90,
+        cpuAlertMinutes: 5,
+        diskAlertPct: 90,
+        swapAlertPct: 85,
+        customReportOrigin: DEMO_ORIGIN,
+      },
+      bindings: {
+        has_cf_send_email: true,
+        has_resend_key: false,
+        has_brevo_key: false,
+        has_wecom: true,
+        wecom_source: "panel",
+        wecom_hint: "...demo9a",
+        wecom_has_env: false,
+        wecom_decrypt_error: false,
+        has_telegram: true,
+        has_tg_token: true,
+        has_tg_chat_id: true,
+        tg_token_source: "panel",
+        tg_token_hint: "...demo4c",
+        tg_token_has_env: false,
+        tg_token_decrypt_error: false,
+        tg_chat_id_source: "panel",
+        tg_chat_id_has_env: false,
+        tg_api_base_source: "default",
+      },
+      cronHealth: {
+        last_hourly_rollup: Math.floor(t / 3600) * 3600,
+        last_hourly_updated_at: t - 180,
+        last_daily_maint: todayStr,
+        last_daily_updated_at: t - 3 * 3600,
+      },
+    };
+  }
+
+  let state = createInitialState();
+
+  function recomputeServerDerived(s, tNow) {
+    const tz = typeof s.billing_tz_offset_min === "number" ? s.billing_tz_offset_min : 480;
+    const unitBytes = bytesPerUnit(s.traffic_unit_base);
+    s.cycle_key = computeCycleKey(s.billing_reset_day, tNow, tz);
+    s.cycle_billable_bytes = computeBillable(s.billing_mode, s.cycle_rx_bytes, s.cycle_tx_bytes);
+    const quotaBytes = (s.monthly_quota_gb || 1000) * unitBytes;
+    s.traffic_pct = quotaBytes > 0 ? +((s.cycle_billable_bytes / quotaBytes) * 100).toFixed(1) : 0;
+    s.days_until_reset = daysUntilNextReset(s.billing_reset_day, tNow, tz);
+    s.days_until_expiry = daysUntilExpiry(s.expiry_date, tNow, tz);
+  }
+
+  function tickTelemetry() {
+    const tNow = nowSec();
+    state.servers.forEach((s) => {
+      if (s.status === "online") {
+        const phase = tNow * 0.04 + (s._seed || 1) * 1.7;
+        const delta = Math.sin(phase) * 0.14 + Math.cos(phase * 0.5) * 0.08;
+        const base = s._baseCpu || Math.max(3, s.cpu_pct || 6);
+        s.cpu_pct = Math.max(0.8, Math.min(95, +(base * (1 + delta)).toFixed(1)));
+        s.load_1 = Math.max(0.05, +(s.cpu_pct / 26).toFixed(2));
+        s.last_seen_at = tNow - ((tNow + (s._seed || 1) * 7) % 45) - 5;
+        s.rx_rate_bps = Math.max(8192, Math.round(s.rx_rate_bps * (1 + delta * 0.12)));
+        s.tx_rate_bps = Math.max(8192, Math.round(s.tx_rate_bps * (1 - delta * 0.1)));
+        const memPct = s.mem_total_bytes > 0 ? +((s.mem_used_bytes / s.mem_total_bytes) * 100).toFixed(1) : 0;
+        if (s.sparkline && s.sparkline.length > 0) {
+          const last = s.sparkline[s.sparkline.length - 1];
+          if (tNow - last.t >= 30) {
+            s.sparkline.push({
+              t: tNow,
+              c: s.cpu_pct,
+              m: memPct,
+              n: Math.round((s.rx_rate_bps + s.tx_rate_bps) / 1024),
+            });
+            if (s.sparkline.length > 28) s.sparkline.shift();
+          }
+        }
+      }
+      recomputeServerDerived(s, tNow);
+    });
+  }
+
+  function serializeServer(s) {
+    const out = { ...s };
+    delete out._seed;
+    delete out._baseCpu;
+    return out;
+  }
+
+  function generateHistory(server, range) {
+    const tNow = nowSec();
+    const seed = server._seed || 1;
+    const baseCpu = server._baseCpu || 8.0;
+    const memPct = server.mem_total_bytes > 0 ? (server.mem_used_bytes / server.mem_total_bytes) * 100 : 28;
+    const diskPct = server.disk_total_bytes > 0 ? +((server.disk_used_bytes / server.disk_total_bytes) * 100).toFixed(1) : 22;
+    const baseRx = Math.max(24 * 1024, server.rx_rate_bps || 120 * 1024);
+    const baseTx = Math.max(24 * 1024, server.tx_rate_bps || 140 * 1024);
+
+    let stepSec = 300;
+    let count = 288;
+    let source = "metrics_raw";
+    let granularity = "5m (自 1m 原始表实时聚合)";
+
+    if (range === "7d") {
+      stepSec = 1800;
+      count = 336;
+      source = "metrics_raw";
+      granularity = "30m (自 7 天 1m 明细聚合)";
+    } else if (range === "30d") {
+      stepSec = 7200;
+      count = 360;
+      source = "metrics_hourly";
+      granularity = "2h (自小时归档表)";
+    } else if (range === "90d") {
+      stepSec = 21600;
+      count = 360;
+      source = "metrics_hourly";
+      granularity = "6h (自 90 天小时归档表)";
+    }
+
+    const endTs = Math.floor(tNow / stepSec) * stepSec;
+    const points = [];
+    for (let i = 0; i < count; i++) {
+      const ts = endTs - (count - 1 - i) * stepSec;
+      if (server.status === "offline" && range === "24h" && ts > server.last_seen_at) {
+        continue;
+      }
+      const dailyWave = Math.sin((ts / 86400) * Math.PI * 2 + seed * 0.9) * 0.34;
+      const fineWave = Math.cos(i * 0.23 + seed * 1.4) * 0.22;
+      const spike = (i + seed * 17) % 53 === 0 ? 1.55 : 1.0;
+
+      const cpuAvg = Math.max(1.0, Math.min(94, +(baseCpu * (1 + dailyWave + fineWave) * spike).toFixed(1)));
+      const cpuMax = Math.min(99.2, +(cpuAvg * 1.48 + 3.2).toFixed(1));
+      const memAvg = Math.max(6.0, Math.min(95, +(memPct + Math.sin(i * 0.08 + seed) * 3.4).toFixed(1)));
+      const trafficMul = Math.max(0.25, 1 + dailyWave * 0.75 + fineWave * 0.45);
+      const rxRate = Math.round(baseRx * trafficMul);
+      const txRate = Math.round(baseTx * (trafficMul * 0.92 + 0.08));
+
+      points.push({
+        bucket_ts: ts,
+        cpu_avg: cpuAvg,
+        cpu_max: cpuMax,
+        mem_avg: memAvg,
+        disk_pct: diskPct,
+        rx_rate_bps: rxRate,
+        tx_rate_bps: txRate,
+        rx_bytes: Math.round(rxRate * stepSec),
+        tx_bytes: Math.round(txRate * stepSec),
+      });
+    }
+
+    return { ok: true, source, granularity, range, points };
+  }
+
+  function jsonResponse(data, status = 200) {
+    return new Response(JSON.stringify(data), {
+      status,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+
+  function buildNotifySummary() {
+    const n = state.notify;
+    return {
+      provider: n.provider,
+      enabled: n.enabled,
+      email_to: n.emailTo,
+      wecom_enabled: n.wecomEnabled,
+      telegram_enabled: n.telegramEnabled,
+      config_ready: true,
+      config_issue: "",
+    };
+  }
+
+  function parseBody(init) {
+    if (!init || typeof init.body !== "string") return {};
+    try {
+      return JSON.parse(init.body);
+    } catch {
+      return {};
+    }
+  }
+
+  async function handleDemoApi(url, method, init) {
+    const path = url.pathname;
+    const t = nowSec();
+
+    if (path === "/api/v1/auth/check" && method === "GET") {
+      return jsonResponse({
+        ok: true,
+        authenticated: state.authenticated,
+        password_configured: true,
+        default_dev_password: false,
+      });
+    }
+
+    if (path === "/api/v1/auth/login" && method === "POST") {
+      const body = parseBody(init);
+      if (!body.password || !String(body.password).trim()) {
+        return jsonResponse({ ok: false, error: "请输入任意演示口令（如 quietpulse-demo）" }, 400);
+      }
+      state.authenticated = true;
+      return jsonResponse({ ok: true, expires_at: t + 7 * 86400, default_dev_password: false });
+    }
+
+    if (path === "/api/v1/auth/logout" && method === "POST") {
+      state.authenticated = false;
+      return jsonResponse({ ok: true });
+    }
+
+    if (!state.authenticated) {
+      return jsonResponse({ ok: false, error: "未登录" }, 401);
+    }
+
+    if (path === "/api/v1/overview" && method === "GET") {
+      tickTelemetry();
+      const sorted = [...state.servers].sort((a, b) => a.sort_order - b.sort_order);
+      const nCount = Math.max(1, sorted.length);
+      const estDailyReports = 1440 * nCount;
+      const estDailyWrites = estDailyReports * 3 + 120 * nCount + 25;
+      const estDailyReads = 1440 * (nCount + 2) + estDailyReports * 6;
+      return jsonResponse({
+        ok: true,
+        worker_version: WORKER_VERSION,
+        custom_report_origin: state.notify.customReportOrigin || "",
+        server_time: t,
+        default_dev_password: false,
+        servers: sorted.map(serializeServer),
+        recent_events: [],
+        notify_summary: buildNotifySummary(),
+        d1_budget_estimate: {
+          daily_writes: estDailyWrites,
+          daily_writes_limit: 100000,
+          writes_pct: Math.round((estDailyWrites / 100000) * 1000) / 10,
+          daily_reads: estDailyReads,
+          daily_reads_limit: 5000000,
+          reads_pct: Math.round((estDailyReads / 5000000) * 1000) / 10,
+        },
+      });
+    }
+
+    const histMatch = /^\/api\/v1\/servers\/([^/]+)\/history$/.exec(path);
+    if (histMatch && method === "GET") {
+      const id = decodeURIComponent(histMatch[1]);
+      const srv = state.servers.find((s) => s.id === id);
+      if (!srv) return jsonResponse({ ok: false, error: "节点不存在" }, 404);
+      const range = url.searchParams.get("range") || "24h";
+      return jsonResponse(generateHistory(srv, range));
+    }
+
+    if (path === "/api/v1/servers/reorder" && method === "POST") {
+      const body = parseBody(init);
+      const ids = Array.isArray(body.ids) ? body.ids : [];
+      ids.forEach((id, idx) => {
+        const srv = state.servers.find((s) => s.id === id);
+        if (srv) srv.sort_order = (idx + 1) * 10;
+      });
+      return jsonResponse({ ok: true });
+    }
+
+    if (path === "/api/v1/servers" && method === "POST") {
+      const body = parseBody(init);
+      const name = String(body.name || "").trim();
+      if (!name) return jsonResponse({ ok: false, error: "节点名称不能为空" }, 400);
+      let id = slugify(body.id || name);
+      if (state.servers.some((s) => s.id === id)) {
+        id = `${id}-${randomHex(3)}`;
+      }
+      const token = `qp_${id.replace(/-/g, "_").slice(0, 14)}_${randomHex(16)}`;
+      const unitBase = Number(body.traffic_unit_base) === 1000 ? 1000 : 1024;
+      const tz = Number.isFinite(Number(body.billing_tz_offset_min)) ? Number(body.billing_tz_offset_min) : 480;
+      const manualGB = typeof body.manual_used_gb === "number" && Number.isFinite(body.manual_used_gb) ? Math.max(0, body.manual_used_gb) : 0;
+      const manualBytes = Math.round(manualGB * bytesPerUnit(unitBase));
+      const newSrv = {
+        id,
+        name,
+        region_code: String(body.region_code || "JP").trim().toUpperCase().slice(0, 8) || "JP",
+        region_label: String(body.region_label || "").trim(),
+        is_domestic: Boolean(body.is_domestic),
+        token_hint: `${token.slice(0, 10)}...${token.slice(-4)}`,
+        sort_order: typeof body.sort_order === "number" ? body.sort_order : (state.servers.length + 1) * 10,
+        primary_nic: String(body.primary_nic || "").trim(),
+        billing_mode: body.billing_mode || "bidirectional",
+        billing_reset_day: Number(body.billing_reset_day) || 1,
+        monthly_quota_gb: Number(body.monthly_quota_gb) || 1000,
+        traffic_unit_base: unitBase,
+        billing_tz_offset_min: tz,
+        exclude_from_total: Boolean(body.exclude_from_total),
+        cycle_key: computeCycleKey(Number(body.billing_reset_day) || 1, t, tz),
+        cycle_rx_bytes: 0,
+        cycle_tx_bytes: manualBytes,
+        cycle_billable_bytes: manualBytes,
+        traffic_pct: 0,
+        days_until_reset: 0,
+        expiry_date: String(body.expiry_date || "").trim(),
+        days_until_expiry: null,
+        price_label: String(body.price_label || "").trim(),
+        offline_threshold_sec: Number(body.offline_threshold_sec) || (body.is_domestic ? 720 : 180),
+        report_interval_sec: Number(body.report_interval_sec) || 60,
+        notes: String(body.notes || "").trim(),
+        status: "pending",
+        os_info: "待首次上报",
+        kernel_info: "",
+        arch: "",
+        cpu_cores: 0,
+        cpu_model: "",
+        virt_type: "",
+        agent_version: "",
+        boot_id: "",
+        uptime_sec: 0,
+        cpu_pct: 0,
+        cpu_steal_pct: 0,
+        resource_alert_mask: 0,
+        load_1: 0,
+        load_5: 0,
+        load_15: 0,
+        mem_used_bytes: 0,
+        mem_total_bytes: 0,
+        swap_used_bytes: 0,
+        swap_total_bytes: 0,
+        disk_used_bytes: 0,
+        disk_total_bytes: 0,
+        rx_rate_bps: 0,
+        tx_rate_bps: 0,
+        detected_nic: "",
+        sparkline: [],
+        last_seen_at: 0,
+        offline_since: 0,
+        _seed: state.servers.length + 7,
+        _baseCpu: 6.5,
+      };
+      recomputeServerDerived(newSrv, t);
+      state.servers.push(newSrv);
+      return jsonResponse({ ok: true, id, token });
+    }
+
+    const rotateMatch = /^\/api\/v1\/servers\/([^/]+)\/rotate-token$/.exec(path);
+    if (rotateMatch && method === "POST") {
+      const id = decodeURIComponent(rotateMatch[1]);
+      const srv = state.servers.find((s) => s.id === id);
+      if (!srv) return jsonResponse({ ok: false, error: "节点不存在" }, 404);
+      const token = `qp_${id.replace(/-/g, "_").slice(0, 14)}_${randomHex(16)}`;
+      srv.token_hint = `${token.slice(0, 10)}...${token.slice(-4)}`;
+      return jsonResponse({ ok: true, id, token });
+    }
+
+    const srvMatch = /^\/api\/v1\/servers\/([^/]+)$/.exec(path);
+    if (srvMatch && method === "PUT") {
+      const id = decodeURIComponent(srvMatch[1]);
+      const srv = state.servers.find((s) => s.id === id);
+      if (!srv) return jsonResponse({ ok: false, error: "节点不存在" }, 404);
+      const body = parseBody(init);
+      if (typeof body.name === "string" && body.name.trim()) srv.name = body.name.trim();
+      if (typeof body.region_code === "string" && body.region_code.trim()) srv.region_code = body.region_code.trim().toUpperCase();
+      if (typeof body.region_label === "string") srv.region_label = body.region_label.trim();
+      if (typeof body.is_domestic === "boolean") srv.is_domestic = body.is_domestic;
+      if (typeof body.billing_mode === "string") srv.billing_mode = body.billing_mode;
+      if (Number.isFinite(Number(body.billing_reset_day))) srv.billing_reset_day = Number(body.billing_reset_day);
+      if (Number.isFinite(Number(body.monthly_quota_gb))) srv.monthly_quota_gb = Number(body.monthly_quota_gb);
+      if (body.traffic_unit_base === 1000 || body.traffic_unit_base === 1024) srv.traffic_unit_base = body.traffic_unit_base;
+      if (Number.isFinite(Number(body.billing_tz_offset_min))) srv.billing_tz_offset_min = Number(body.billing_tz_offset_min);
+      if (typeof body.exclude_from_total === "boolean") srv.exclude_from_total = body.exclude_from_total;
+      if (typeof body.expiry_date === "string") srv.expiry_date = body.expiry_date.trim();
+      if (typeof body.price_label === "string") srv.price_label = body.price_label.trim();
+      if (Number.isFinite(Number(body.offline_threshold_sec))) srv.offline_threshold_sec = Number(body.offline_threshold_sec);
+      if (Number.isFinite(Number(body.report_interval_sec))) srv.report_interval_sec = Number(body.report_interval_sec);
+      if (typeof body.primary_nic === "string") srv.primary_nic = body.primary_nic.trim();
+      if (typeof body.notes === "string") srv.notes = body.notes.trim();
+      if (typeof body.sort_order === "number" && Number.isFinite(body.sort_order)) srv.sort_order = body.sort_order;
+      if (typeof body.manual_used_gb === "number" && Number.isFinite(body.manual_used_gb)) {
+        const bytes = Math.round(Math.max(0, body.manual_used_gb) * bytesPerUnit(srv.traffic_unit_base));
+        if (srv.billing_mode === "bidirectional") {
+          srv.cycle_rx_bytes = Math.floor(bytes / 2);
+          srv.cycle_tx_bytes = bytes - srv.cycle_rx_bytes;
+        } else {
+          srv.cycle_rx_bytes = 0;
+          srv.cycle_tx_bytes = bytes;
+        }
+      }
+      recomputeServerDerived(srv, t);
+      return jsonResponse({ ok: true, id: srv.id });
+    }
+
+    if (srvMatch && method === "DELETE") {
+      const id = decodeURIComponent(srvMatch[1]);
+      state.servers = state.servers.filter((s) => s.id !== id);
+      return jsonResponse({ ok: true });
+    }
+
+    if (path === "/api/v1/enroll-tokens" && method === "GET") {
+      state.enrollTokens = state.enrollTokens.filter((tk) => tk.expires_at > t);
+      return jsonResponse({ ok: true, server_time: t, tokens: state.enrollTokens });
+    }
+
+    if (path === "/api/v1/enroll-tokens" && method === "POST") {
+      const body = parseBody(init);
+      const ttlMin = Math.min(1440, Math.max(5, Number(body.ttl_minutes) || 30));
+      const preset = String(body.preset_name || "").trim().slice(0, 64);
+      const key = `qpe_demo_${randomHex(20)}`;
+      const item = {
+        id: `et_${randomHex(8)}`,
+        hint: `${key.slice(0, 12)}...${key.slice(-4)}`,
+        preset_name: preset,
+        created_at: t,
+        expires_at: t + ttlMin * 60,
+      };
+      state.enrollTokens.unshift(item);
+      return jsonResponse({
+        ok: true,
+        id: item.id,
+        enroll_key: key,
+        hint: item.hint,
+        preset_name: item.preset_name,
+        expires_at: item.expires_at,
+      });
+    }
+
+    const enrollDelMatch = /^\/api\/v1\/enroll-tokens\/([^/]+)$/.exec(path);
+    if (enrollDelMatch && method === "DELETE") {
+      const id = decodeURIComponent(enrollDelMatch[1]);
+      state.enrollTokens = state.enrollTokens.filter((tk) => tk.id !== id);
+      return jsonResponse({ ok: true });
+    }
+
+    if (path === "/api/v1/events" && method === "GET") {
+      const cat = (url.searchParams.get("category") || "all").trim();
+      const limit = Math.min(200, Math.max(10, Number(url.searchParams.get("limit")) || 100));
+      let filtered = state.events;
+      if (cat === "offline") {
+        const set = new Set(["offline", "recovery", "jitter_healed", "reboot"]);
+        filtered = state.events.filter((e) => set.has(e.category));
+      } else if (cat !== "all") {
+        filtered = state.events.filter((e) => e.category === cat);
+      }
+      return jsonResponse({ ok: true, events: filtered.slice(0, limit) });
+    }
+
+    if (path === "/api/v1/settings" && method === "GET") {
+      return jsonResponse({
+        ok: true,
+        worker_version: WORKER_VERSION,
+        notify: { ...state.notify },
+        notify_status: { ready: true, issue: "" },
+        bindings: { ...state.bindings },
+        cron_health: { ...state.cronHealth },
+      });
+    }
+
+    if (path === "/api/v1/settings" && method === "PUT") {
+      const body = parseBody(init);
+      if (body.clearWecomWebhook) {
+        state.bindings.has_wecom = false;
+        state.bindings.wecom_source = "none";
+        state.bindings.wecom_hint = "";
+      }
+      if (body.clearTgBotToken || body.clearTgChatId) {
+        state.bindings.has_telegram = false;
+        state.bindings.has_tg_token = false;
+        state.bindings.has_tg_chat_id = false;
+        state.bindings.tg_token_source = "none";
+        state.bindings.tg_token_hint = "";
+        state.notify.tgChatId = "";
+        state.notify.tgApiBase = "";
+      }
+      const copyKeys = [
+        "enabled",
+        "provider",
+        "emailFrom",
+        "emailTo",
+        "wecomEnabled",
+        "telegramEnabled",
+        "tgChatId",
+        "tgApiBase",
+        "resourceAlertsEnabled",
+        "cpuAlertPct",
+        "cpuAlertMinutes",
+        "diskAlertPct",
+        "swapAlertPct",
+        "customReportOrigin",
+      ];
+      copyKeys.forEach((k) => {
+        if (body[k] !== undefined) state.notify[k] = body[k];
+      });
+      if (typeof body.wecomWebhookUrl === "string" && body.wecomWebhookUrl.trim()) {
+        state.bindings.has_wecom = true;
+        state.bindings.wecom_source = "panel";
+        state.bindings.wecom_hint = `...${body.wecomWebhookUrl.trim().slice(-6)}`;
+      }
+      if (typeof body.tgBotToken === "string" && body.tgBotToken.trim()) {
+        state.bindings.has_tg_token = true;
+        state.bindings.has_telegram = Boolean(state.notify.tgChatId);
+        state.bindings.tg_token_source = "panel";
+        state.bindings.tg_token_hint = `...${body.tgBotToken.trim().slice(-6)}`;
+      }
+      return jsonResponse({
+        ok: true,
+        worker_version: WORKER_VERSION,
+        notify: { ...state.notify },
+        notify_status: { ready: true, issue: "" },
+        bindings: { ...state.bindings },
+      });
+    }
+
+    if (path === "/api/v1/notify/test" && method === "POST") {
+      const channels = [];
+      if (state.notify.enabled && state.notify.provider !== "none") channels.push(state.notify.provider);
+      if (state.notify.wecomEnabled && state.bindings.has_wecom) channels.push("wecom");
+      if (state.notify.telegramEnabled && state.bindings.has_telegram) channels.push("telegram");
+      const chStr = channels.length ? channels.join(", ") : "console";
+      state.events.unshift({
+        id: state.nextEventId++,
+        ts: t,
+        server_id: "system",
+        server_name: "QuietPulse 系统",
+        category: "system",
+        severity: "ok",
+        title: "手动触发告警通道自检（演示）",
+        detail: `零后端演示模式已模拟通过 [${chStr}] 完成多通道并行投递验证（不会实际发送外网请求）。`,
+        notified: 1,
+        notify_channel: chStr,
+      });
+      return jsonResponse({
+        ok: true,
+        result: { sent: true, channel: chStr },
+      });
+    }
+
+    if (path === "/api/v1/backup/export" && method === "GET") {
+      const nodes = [...state.servers]
+        .sort((a, b) => a.sort_order - b.sort_order)
+        .map((s) => ({
+          id: s.id,
+          name: s.name,
+          region_code: s.region_code,
+          region_label: s.region_label,
+          is_domestic: Boolean(s.is_domestic),
+          sort_order: s.sort_order,
+          primary_nic: s.primary_nic,
+          billing_mode: s.billing_mode,
+          billing_reset_day: s.billing_reset_day,
+          monthly_quota_gb: s.monthly_quota_gb,
+          traffic_unit_base: s.traffic_unit_base || 1024,
+          billing_tz_offset_min: s.billing_tz_offset_min ?? 480,
+          exclude_from_total: Boolean(s.exclude_from_total),
+          expiry_date: s.expiry_date,
+          price_label: s.price_label,
+          offline_threshold_sec: s.offline_threshold_sec,
+          report_interval_sec: s.report_interval_sec,
+          notes: s.notes,
+        }));
+      const n = state.notify;
+      return jsonResponse({
+        ok: true,
+        format: "quietpulse-backup-v1",
+        worker_version: WORKER_VERSION,
+        exported_at: t,
+        servers: nodes,
+        notify: {
+          enabled: n.enabled,
+          provider: n.provider,
+          emailFrom: n.emailFrom,
+          emailTo: n.emailTo,
+          wecomEnabled: n.wecomEnabled,
+          telegramEnabled: n.telegramEnabled,
+          tgChatId: n.tgChatId,
+          resourceAlertsEnabled: n.resourceAlertsEnabled,
+          cpuAlertPct: n.cpuAlertPct,
+          cpuAlertMinutes: n.cpuAlertMinutes,
+          diskAlertPct: n.diskAlertPct,
+          swapAlertPct: n.swapAlertPct,
+          customReportOrigin: n.customReportOrigin,
+        },
+      });
+    }
+
+    if (path === "/api/v1/backup/import" && method === "POST") {
+      const body = parseBody(init);
+      if (body.format !== "quietpulse-backup-v1" || !Array.isArray(body.servers)) {
+        return jsonResponse({ ok: false, error: "不支持的备份格式（仅支持 quietpulse-backup-v1）" }, 400);
+      }
+      let updated = 0;
+      let created = 0;
+      body.servers.slice(0, 200).forEach((item, idx) => {
+        if (!item || typeof item !== "object" || !item.name) return;
+        const id = slugify(item.id || item.name);
+        const existing = state.servers.find((s) => s.id === id);
+        if (existing) {
+          existing.name = String(item.name).trim();
+          if (item.region_code) existing.region_code = String(item.region_code).toUpperCase();
+          if (typeof item.region_label === "string") existing.region_label = item.region_label;
+          if (typeof item.notes === "string") existing.notes = item.notes;
+          if (typeof item.price_label === "string") existing.price_label = item.price_label;
+          if (typeof item.expiry_date === "string") existing.expiry_date = item.expiry_date;
+          if (typeof item.monthly_quota_gb === "number") existing.monthly_quota_gb = item.monthly_quota_gb;
+          if (item.traffic_unit_base === 1000 || item.traffic_unit_base === 1024) {
+            existing.traffic_unit_base = item.traffic_unit_base;
+          }
+          if (typeof item.exclude_from_total === "boolean") existing.exclude_from_total = item.exclude_from_total;
+          recomputeServerDerived(existing, t);
+          updated += 1;
+        } else {
+          const token = `qp_${id.replace(/-/g, "_").slice(0, 14)}_${randomHex(16)}`;
+          const added = {
+            id,
+            name: String(item.name).trim(),
+            region_code: String(item.region_code || "JP").toUpperCase(),
+            region_label: String(item.region_label || ""),
+            is_domestic: Boolean(item.is_domestic),
+            token_hint: `${token.slice(0, 10)}...${token.slice(-4)}`,
+            sort_order: typeof item.sort_order === "number" ? item.sort_order : (state.servers.length + idx + 1) * 10,
+            primary_nic: String(item.primary_nic || ""),
+            billing_mode: item.billing_mode || "bidirectional",
+            billing_reset_day: Number(item.billing_reset_day) || 1,
+            monthly_quota_gb: Number(item.monthly_quota_gb) || 1000,
+            traffic_unit_base: item.traffic_unit_base === 1000 ? 1000 : 1024,
+            billing_tz_offset_min: typeof item.billing_tz_offset_min === "number" ? item.billing_tz_offset_min : 480,
+            exclude_from_total: Boolean(item.exclude_from_total),
+            cycle_key: computeCycleKey(Number(item.billing_reset_day) || 1, t, 480),
+            cycle_rx_bytes: 0,
+            cycle_tx_bytes: 0,
+            cycle_billable_bytes: 0,
+            traffic_pct: 0,
+            days_until_reset: 0,
+            expiry_date: String(item.expiry_date || ""),
+            days_until_expiry: null,
+            price_label: String(item.price_label || ""),
+            offline_threshold_sec: Number(item.offline_threshold_sec) || 180,
+            report_interval_sec: Number(item.report_interval_sec) || 60,
+            notes: String(item.notes || ""),
+            status: "pending",
+            os_info: "待首次上报",
+            kernel_info: "",
+            arch: "",
+            cpu_cores: 0,
+            boot_id: "",
+            uptime_sec: 0,
+            cpu_pct: 0,
+            cpu_steal_pct: 0,
+            resource_alert_mask: 0,
+            load_1: 0,
+            load_5: 0,
+            mem_used_bytes: 0,
+            mem_total_bytes: 0,
+            swap_used_bytes: 0,
+            swap_total_bytes: 0,
+            disk_used_bytes: 0,
+            disk_total_bytes: 0,
+            rx_rate_bps: 0,
+            tx_rate_bps: 0,
+            detected_nic: "",
+            sparkline: [],
+            last_seen_at: 0,
+            offline_since: 0,
+            _seed: state.servers.length + 10,
+            _baseCpu: 5,
+          };
+          recomputeServerDerived(added, t);
+          state.servers.push(added);
+          created += 1;
+        }
+      });
+      return jsonResponse({ ok: true, updated, created, notify_restored: Boolean(body.notify) });
+    }
+
+    if (path === "/api/v1/cron/run" && method === "POST") {
+      state.cronHealth.last_hourly_rollup = Math.floor(t / 3600) * 3600;
+      state.cronHealth.last_hourly_updated_at = t;
+      state.cronHealth.last_daily_updated_at = t;
+      state.events.unshift({
+        id: state.nextEventId++,
+        ts: t,
+        server_id: "system",
+        server_name: "QuietPulse Cron",
+        category: "system",
+        severity: "info",
+        title: "手动巡检与小时归档完成（演示）",
+        detail: `已巡检 ${state.servers.length} 台演示节点，状态与小时聚合游标均已刷新。`,
+        notified: 0,
+        notify_channel: "",
+      });
+      return jsonResponse({ ok: true });
+    }
+
+    return jsonResponse({ ok: false, error: `Demo route not found: ${method} ${path}` }, 404);
+  }
+
+  // Patch window.fetch before app.js executes
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = async function demoFetch(input, init) {
+    if (init && init.signal && init.signal.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const parsed = new URL(rawUrl, window.location.origin);
+    if (parsed.pathname.startsWith("/api/v1/")) {
+      const method = (init && init.method ? init.method : typeof input === "object" && "method" in input ? input.method : "GET").toUpperCase();
+      return handleDemoApi(parsed, method, init);
+    }
+    return nativeFetch(input, init);
+  };
+
+  // Mount non-intrusive Demo ribbon and Lock Screen hint once DOM is ready
+  function mountDemoChrome() {
+    if (!document.querySelector(".qp-demo-ribbon")) {
+      const ribbon = document.createElement("aside");
+      ribbon.className = "qp-demo-ribbon";
+      ribbon.setAttribute("aria-label", "交互式静态演示说明");
+
+      const inner = document.createElement("div");
+      inner.className = "qp-demo-ribbon-inner";
+
+      const left = document.createElement("div");
+      left.className = "qp-demo-ribbon-left";
+
+      const badge = document.createElement("span");
+      badge.className = "qp-demo-badge";
+      const dot = document.createElement("span");
+      dot.className = "qp-demo-dot";
+      dot.setAttribute("aria-hidden", "true");
+      badge.appendChild(dot);
+      badge.appendChild(document.createTextNode("零后端交互式演示 · v1.3.0"));
+
+      const desc = document.createElement("span");
+      desc.className = "qp-demo-desc";
+      desc.textContent = "纯浏览器内存模拟 6 节点 90 天数据：可自由体验切主题、点卡片看双曲线、拖拽排序、编辑与脱敏备份";
+
+      left.appendChild(badge);
+      left.appendChild(desc);
+
+      const actions = document.createElement("div");
+      actions.className = "qp-demo-ribbon-actions";
+
+      const resetBtn = document.createElement("button");
+      resetBtn.type = "button";
+      resetBtn.className = "qp-demo-action";
+      resetBtn.textContent = "重置演示数据";
+      resetBtn.addEventListener("click", () => {
+        state = createInitialState();
+        const refreshBtn = document.getElementById("btn-refresh");
+        if (refreshBtn) refreshBtn.click();
+        resetBtn.textContent = "✓ 已重置";
+        window.setTimeout(() => {
+          resetBtn.textContent = "重置演示数据";
+        }, 1400);
+      });
+
+      const backLink = document.createElement("a");
+      backLink.className = "qp-demo-action qp-demo-action-primary";
+      backLink.href = "../";
+      backLink.textContent = "← 返回官网与文档";
+
+      actions.appendChild(resetBtn);
+      actions.appendChild(backLink);
+
+      inner.appendChild(left);
+      inner.appendChild(actions);
+      ribbon.appendChild(inner);
+
+      document.body.insertBefore(ribbon, document.body.firstChild);
+    }
+
+    const authCard = document.querySelector(".qp-auth-card");
+    if (authCard && !authCard.querySelector(".qp-demo-auth-note")) {
+      const note = document.createElement("div");
+      note.className = "qp-demo-auth-note";
+      const strong = document.createElement("strong");
+      strong.textContent = "演示模式提示：";
+      note.appendChild(strong);
+      note.appendChild(document.createTextNode("当前为纯静态演示，输入任意口令（如 quietpulse-demo）即可重新解锁看板。"));
+      const foot = authCard.querySelector(".qp-auth-foot");
+      if (foot) {
+        authCard.insertBefore(note, foot);
+      } else {
+        authCard.appendChild(note);
+      }
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", mountDemoChrome, { once: true });
+  } else {
+    mountDemoChrome();
+  }
+})();

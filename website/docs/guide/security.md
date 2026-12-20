@@ -1,0 +1,71 @@
+# 安全架构与红线设计
+
+QuietPulse 专为私有及对网络指纹高度敏感的 Linux VPS 机群打造，将以下纵深防御原则直接固化在协议、Agent 沙箱与边缘代码层面。
+
+## 1. 六项核心安全保证
+
+### ① 天生零远控（Zero-RCE）
+- `qp-agent` 是严格只读、单向出站推送程序。
+- 永久拒绝引入 WebSSH、远程命令下发、远程配置热拉取与静默自动更新。
+- 即使管理面板账号被盗，攻击者也无法向任何被监控宿主机注入命令或篡改配置。
+
+### ② 零入站端口与零主动拨测
+- Agent 不打开任何 TCP/UDP 监听端口（宿主机 `ss -tulpn | grep qp-agent` 为空）。
+- 不发起任何 ICMP Ping / TCP 延迟拨测，不访问第三方 IP 或 GeoIP 查询 API，避免暴露敏感落地机 IP 画像。
+
+### ③ 无状态短连接（Stateless Ephemeral HTTPS）
+- 每次心跳均采用显式关闭连接复用的独立 HTTPS POST（`DisableKeepAlives: true`、`KeepAlive: -1`、`req.Close = true`），保留完整 TLS 1.2+ 证书与 SNI 校验。
+- 即便启用 `QP_RESOLVE_IP` 指定优选 Cloudflare 边缘 IP，仍严格校验目标域名 TLS 证书与 SNI。
+
+### ④ 宿主机最小权限沙箱
+- 专用无登录账号 `qpagent` 运行，`/etc/quietpulse/agent.env` 以原子方式写入并严格锁定 `0640 root:qpagent`。
+- **systemd**：`ProtectSystem=strict`、`CapabilityBoundingSet=`、`RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX`、`MemoryMax=32M`、`CPUQuota=5%`（非特权 LXC/Podman 容器自动降级规避 `226/NAMESPACE` 仍保留低权与内存硬上限）。
+- **OpenRC（Alpine）**：采用逐行白名单读取 `QP_*` 键值，杜绝 Shell `source` 注入风险。
+
+### ⑤ Fail-Closed 安装校验
+- `install-agent.sh` 在替换 `/usr/local/bin/qp-agent` 前，强制校验 `\x7fELF` 魔数、64 位类别、`e_machine` 架构字节（`amd64` / `arm64`）及 `SHA256SUMS.txt` 完整摘要（离线 `--binary` 模式同样强校验）。
+- 任何中间人劫持、Cloudflare Access 登录页 HTML 重定向或架构错配均直接中止，绝不破坏现有二进制。
+
+### ⑥ 边缘鉴权、包体上限与配额隔离
+- **生产 Fail-Closed**：公网域名下若未设置 `ADMIN_PASSWORD` Secret，登录接口直接返回 `HTTP 503`。
+- **零未鉴权 D1 消耗**：未携带合法 HMAC-SHA256 签名 `HttpOnly; SameSite=Strict` Cookie 的 `/api/*` 请求在触达 D1 前即返回 `HTTP 401`。
+- **内存态防爆破**：登录限流运行于 Worker Isolate 内存（支持 `IPv4:port`、`[IPv6]:port` 与 IPv6 `/64` 归一化），零 D1 写放大。
+- **严格包体上限与 CSRF 防护**：所有上报、接入、管理与备份导入接口均强制 `readBoundedJson`（`32 KiB`–`256 KiB`，超限返回 `413`）；写操作强制校验同源 `Origin` 与 `Sec-Fetch-Site`；前端静态资源携带严格 `script-src 'self'` CSP 与 `X-Frame-Options: DENY`。
+
+---
+
+## 2. 面板 IM 告警凭证金库（AES-256-GCM）
+
+当你在面板直接填写企业微信 Webhook 或 Telegram Bot Token 时：
+- Worker 使用从 `SESSION_SECRET` 派生的 **AES-256-GCM** 密钥与每次独立的 96-bit 随机 IV 加密落库。
+- API 严格**只写不回显**（页面仅返回末位掩码与凭证来源标记 `panel` / `env`）。
+- 后端强校验企业微信官方域名、拒绝私网/环回 SSRF 地址、禁止重定向跟随；且环境变量 `TG_BOT_TOKEN` 与面板自定义 `tgApiBase` 严格隔离，变更反代基址时强制要求同次提交新 Bot Token，杜绝 Token 重定向外带。
+
+---
+
+## 3. Cloudflare Access (Zero Trust) 集成指南
+
+若你为监控域名叠加了 Cloudflare Access 保护，有两种安全兼容方案：
+
+- **方案 A（推荐，路径 Bypass）**：将以下 4 条路径在 Access Policy 中设为 **Bypass**（它们各自拥有独立 Bearer Token / 单次核销码 / 哈希校验保护）：
+  1. `/api/v1/report`
+  2. `/api/v1/enroll`
+  3. `/install-agent.sh`
+  4. `/releases/*`
+- **方案 B（全路径 Service Token）**：在 Zero Trust 创建 Service Token，并在安装 Agent 时传入 `--cf-access-id` 与 `--cf-access-secret`，Agent 每次上报自动附带 `CF-Access-Client-Id` 与 `CF-Access-Client-Secret` 请求头。
+- **方案 C（上报与面板域名解耦）**：给同一 Worker 绑定两个自定义域名——面板域名套 Access，独立上报域名在面板填入 `customReportOrigin` 专供 Agent 上报。
+
+---
+
+## 4. 生产安全加固核对清单
+
+- [ ] Cloudflare 账号已开启 **2FA 两步验证**（安装脚本与 D1 的信任根）
+- [ ] `worker/wrangler.jsonc` 中 `workers_dev` 保持 `false`
+- [ ] 已配置高强度 `ADMIN_PASSWORD` 与 256-bit 随机 `SESSION_SECRET`
+- [ ] `worker/web/_headers` 已随 `pnpm run deploy` 一并发布（确认响应头含严格 CSP）
+- [ ] （可选）在 Cloudflare 免费版 WAF 为 `/api/v1/auth/login` 与 `/api/v1/enroll` 增加单 IP 速率限制规则
+- [ ] 定期通过面板导出脱敏 JSON 备份或 `wrangler d1 export` 保存加密离线快照
+
+## 5. 安全漏洞披露
+
+请**勿**通过公开 GitHub Issue 报告安全漏洞，请通过仓库的 **Security → Advisories → Report a vulnerability** 私密提交，维护者将在 72 小时内响应并协同修复。

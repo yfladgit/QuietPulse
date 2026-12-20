@@ -1,6 +1,15 @@
 # QuietPulse（静默脉搏）
 
+[![CI](https://github.com/yfladgit/QuietPulse/actions/workflows/ci.yml/badge.svg)](https://github.com/yfladgit/QuietPulse/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/yfladgit/QuietPulse?display_name=tag&color=10b981)](https://github.com/yfladgit/QuietPulse/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-06b6d4.svg)](LICENSE)
+[![Cloudflare Free Tier](https://img.shields.io/badge/Cloudflare_Free_Tier-20%2B_Nodes-6366f1.svg)](OPS_MANUAL.md#43-d1-免费配额预算与容量边界)
+
 基于 **Cloudflare Workers + D1 + Cron Triggers** 的私有极简服务器监控探针，专为 **国内外混合 Linux VPS（含对网络指纹敏感节点）** 设计，零第三方运行时依赖，可在 Cloudflare 免费套餐内长期稳定运行。
+
+> 🌐 **官网与分章文档**：[https://yfladgit.github.io/QuietPulse/](https://yfladgit.github.io/QuietPulse/) ｜ ⚡ **零后端交互式在线 Demo（免登录体验）**：[打开在线演示](https://yfladgit.github.io/QuietPulse/demo/index.html) ｜ 源码：[`website/`](website/README.md)
+
+![QuietPulse 零远控边缘静默探针封面预览](docs/assets/social-preview.png)
 
 ## 核心特性与安全红线
 

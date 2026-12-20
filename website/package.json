@@ -1,0 +1,16 @@
+{
+  "name": "quietpulse-website",
+  "version": "1.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:demo": "node scripts/build-demo.mjs",
+    "dev": "node scripts/build-demo.mjs && vitepress dev docs",
+    "build": "node scripts/build-demo.mjs && vitepress build docs",
+    "preview": "vitepress preview docs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "vitepress": "^1.6.3"
+  }
+}

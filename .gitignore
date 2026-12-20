@@ -12,3 +12,6 @@ quietpulse-backup-*.sql
 worker/backup*.sql
 *.backup.sql
 .DS_Store
+website/docs/.vitepress/dist/
+website/docs/.vitepress/cache/
+website/docs/public/demo/

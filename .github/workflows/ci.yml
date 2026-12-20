@@ -59,3 +59,28 @@ jobs:
 
       - name: Unit Tests
         run: go test -race -v ./...
+
+  website-check:
+    name: Website & Static Demo Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: website
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+          cache: true
+          cache_dependency_path: website/pnpm-lock.yaml
+
+      - name: Install website dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build static Demo & VitePress docs
+        run: pnpm run build

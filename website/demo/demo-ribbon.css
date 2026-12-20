@@ -1,0 +1,154 @@
+/* =========================================================================
+   QuietPulse Interactive Static Demo Ribbon
+   Follows Modern Web Guidance: color-scheme inheritance, reduced-motion opt-in,
+   >= 24px accessible targets, focus-visible indicators.
+   ========================================================================= */
+
+.qp-demo-ribbon {
+  position: relative;
+  z-index: 30;
+  background: var(--surface);
+  backdrop-filter: blur(16px) saturate(150%);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  border-block-end: 1px solid var(--border-strong);
+  color: var(--fg);
+}
+
+.qp-demo-ribbon-inner {
+  max-inline-size: 84rem;
+  margin-inline: auto;
+  padding: 0.45rem 1.25rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.qp-demo-ribbon-left {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-inline-size: 0;
+  flex-wrap: wrap;
+}
+
+.qp-demo-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.18rem 0.6rem;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--c-emerald);
+  background: color-mix(in srgb, var(--c-emerald) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--c-emerald) 32%, transparent);
+  white-space: nowrap;
+}
+
+.qp-demo-dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 999px;
+  background: var(--c-emerald);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--c-emerald) 24%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .qp-demo-dot {
+    animation: qp-demo-pulse 2.4s ease-in-out infinite;
+  }
+}
+
+@keyframes qp-demo-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.85);
+  }
+}
+
+.qp-demo-desc {
+  font-size: 12.5px;
+  color: var(--fg-muted);
+  line-height: 1.4;
+}
+
+.qp-demo-ribbon-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-shrink: 0;
+}
+
+.qp-demo-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  min-block-size: 30px;
+  padding: 0.25rem 0.72rem;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-solid);
+  color: var(--fg);
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  white-space: nowrap;
+}
+
+.qp-demo-action:hover {
+  background: var(--surface-hover);
+  border-color: var(--c-cyan);
+}
+
+.qp-demo-action:focus-visible {
+  outline: 2px solid var(--c-cyan);
+  outline-offset: 2px;
+}
+
+.qp-demo-action-primary {
+  background: var(--brand-grad);
+  border-color: transparent;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.qp-demo-action-primary:hover {
+  background: var(--brand-grad);
+  filter: brightness(1.07);
+  border-color: transparent;
+}
+
+.qp-demo-auth-note {
+  margin-block-start: 0.85rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+  background: color-mix(in srgb, var(--c-cyan) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--c-cyan) 28%, transparent);
+}
+
+.qp-demo-auth-note strong {
+  color: var(--fg);
+}
+
+@media (max-width: 720px) {
+  .qp-demo-ribbon-inner {
+    padding: 0.45rem 0.85rem;
+  }
+  .qp-demo-desc {
+    display: none;
+  }
+}
