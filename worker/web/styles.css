@@ -1282,6 +1282,22 @@ html.qp-dragging * {
   border-color: var(--c-cyan);
 }
 
+.qp-mini-action:focus-visible {
+  outline: 2px solid var(--c-cyan);
+  outline-offset: 2px;
+}
+
+.qp-mini-trend {
+  color: var(--c-cyan);
+  border-color: rgba(6, 182, 212, 0.32);
+}
+
+.qp-mini-trend:hover {
+  color: var(--c-cyan);
+  border-color: var(--c-cyan);
+  background: rgba(6, 182, 212, 0.1);
+}
+
 /* ================= Container-Query Responsive Table ================= */
 .qp-table-region {
   container-type: inline-size;
@@ -2322,6 +2338,23 @@ dialog.qp-dialog[open][data-closing] {
   border-radius: 0.55rem;
   background: rgba(16, 185, 129, 0.12);
   border: 1px solid rgba(16, 185, 129, 0.3);
+  color: var(--fg);
+}
+
+.qp-status-note.is-info {
+  background: rgba(6, 182, 212, 0.11);
+  border-color: rgba(6, 182, 212, 0.32);
+}
+
+.qp-status-note.is-warn {
+  background: rgba(245, 158, 11, 0.13);
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.qp-status-note.is-error {
+  background: rgba(244, 63, 94, 0.12);
+  border-color: rgba(244, 63, 94, 0.35);
+  color: var(--c-rose);
 }
 
 .qp-reserved-channels {

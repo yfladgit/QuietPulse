@@ -85,13 +85,16 @@ export function computeMonotonicDelta(
   sampleRawRx: number,
   sampleRawTx: number,
   prevNic = "",
-  sampleNic = ""
+  sampleNic = "",
+  prevUptimeSec = 0,
+  sampleUptimeSec = 0
 ): {
   rxDelta: number;
   txDelta: number;
   rebooted: boolean;
   firstBaseline: boolean;
   nicChanged: boolean;
+  outOfOrder: boolean;
 } {
   const safeRx = Math.max(0, Math.floor(sampleRawRx || 0));
   const safeTx = Math.max(0, Math.floor(sampleRawTx || 0));
@@ -99,7 +102,14 @@ export function computeMonotonicDelta(
   // First-ever baseline report for a newly registered server:
   // Record current kernel counters without dumping pre-existing uptime traffic into the cycle.
   if (prevLastSeenAt <= 0) {
-    return { rxDelta: 0, txDelta: 0, rebooted: false, firstBaseline: true, nicChanged: false };
+    return {
+      rxDelta: 0,
+      txDelta: 0,
+      rebooted: false,
+      firstBaseline: true,
+      nicChanged: false,
+      outOfOrder: false,
+    };
   }
 
   // If the monitored NIC set changed (e.g. excluding a Docker/WAF bridge or setting QP_IFACE),
@@ -107,11 +117,19 @@ export function computeMonotonicDelta(
   const normPrevNic = (prevNic || "").trim();
   const normSampleNic = (sampleNic || "").trim();
   if (normPrevNic && normSampleNic && normPrevNic !== normSampleNic) {
-    return { rxDelta: 0, txDelta: 0, rebooted: false, firstBaseline: true, nicChanged: true };
+    return {
+      rxDelta: 0,
+      txDelta: 0,
+      rebooted: false,
+      firstBaseline: true,
+      nicChanged: true,
+      outOfOrder: false,
+    };
   }
 
-  const bootChanged =
-    Boolean(prevBootId) && Boolean(sampleBootId) && prevBootId !== sampleBootId;
+  const normPrevBoot = (prevBootId || "").trim();
+  const normSampleBoot = (sampleBootId || "").trim();
+  const bootChanged = Boolean(normPrevBoot) && Boolean(normSampleBoot) && normPrevBoot !== normSampleBoot;
 
   if (bootChanged) {
     return {
@@ -120,18 +138,36 @@ export function computeMonotonicDelta(
       rebooted: true,
       firstBaseline: false,
       nicChanged: false,
+      outOfOrder: false,
     };
   }
+
+  const sameBoot = Boolean(normPrevBoot) && Boolean(normSampleBoot) && normPrevBoot === normSampleBoot;
+  const uptimeNonIncreasing =
+    sameBoot && prevUptimeSec > 0 && sampleUptimeSec > 0 && sampleUptimeSec <= prevUptimeSec;
 
   const rxWrapped = safeRx < prevRawRx;
   const txWrapped = safeTx < prevRawTx;
   if (rxWrapped || txWrapped) {
+    // Under the exact same boot_id, a sample with non-increasing monotonic uptime_sec is an out-of-order
+    // or NTP-skewed older point — never treat it as a counter reset or dump full cumulative bytes!
+    if (uptimeNonIncreasing) {
+      return {
+        rxDelta: 0,
+        txDelta: 0,
+        rebooted: false,
+        firstBaseline: false,
+        nicChanged: false,
+        outOfOrder: true,
+      };
+    }
     return {
       rxDelta: rxWrapped ? safeRx : Math.max(0, safeRx - prevRawRx),
       txDelta: txWrapped ? safeTx : Math.max(0, safeTx - prevRawTx),
       rebooted: true,
       firstBaseline: false,
       nicChanged: false,
+      outOfOrder: false,
     };
   }
 
@@ -141,6 +177,7 @@ export function computeMonotonicDelta(
     rebooted: false,
     firstBaseline: false,
     nicChanged: false,
+    outOfOrder: false,
   };
 }
 

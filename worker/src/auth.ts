@@ -19,11 +19,82 @@ const loginAttempts = new Map<string, LoginAttemptRecord>();
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+function expandIpv6Hextets(ip: string): string[] | null {
+  const halves = ip.split("::");
+  if (halves.length > 2) return null;
+
+  const parsePart = (part: string): string[] | null => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const out: string[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.includes(".")) {
+        // Embedded IPv4 tail (e.g. ::ffff:192.0.2.1)
+        if (i !== tokens.length - 1) return null;
+        const octets = tok.split(".");
+        if (octets.length !== 4) return null;
+        const nums = octets.map((o) => (/^\d{1,3}$/.test(o) ? Number(o) : -1));
+        if (nums.some((n) => n < 0 || n > 255)) return null;
+        out.push(((nums[0] << 8) | nums[1]).toString(16).padStart(4, "0"));
+        out.push(((nums[2] << 8) | nums[3]).toString(16).padStart(4, "0"));
+      } else if (/^[0-9a-f]{1,4}$/.test(tok)) {
+        out.push(tok.padStart(4, "0"));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+
+  const left = parsePart(halves[0]);
+  if (!left) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parsePart(halves[1]);
+  if (!right) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 1) return null;
+  return [...left, ...Array<string>(missing).fill("0000"), ...right];
+}
+
+export function normalizeRateLimitIp(rawIp: string): string {
+  const cleaned = (rawIp || "")
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .split("%")[0]
+    .trim()
+    .toLowerCase();
+  if (!cleaned) return "local";
+  if (!cleaned.includes(":")) return cleaned;
+
+  const hextets = expandIpv6Hextets(cleaned);
+  if (!hextets) return cleaned;
+
+  // Map IPv4-mapped IPv6 (::ffff:a.b.c.d) onto the equivalent IPv4 bucket
+  if (
+    hextets[0] === "0000" &&
+    hextets[1] === "0000" &&
+    hextets[2] === "0000" &&
+    hextets[3] === "0000" &&
+    hextets[4] === "0000" &&
+    hextets[5] === "ffff"
+  ) {
+    const hi = parseInt(hextets[6], 16);
+    const lo = parseInt(hextets[7], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+
+  // Group IPv6 clients by /64 prefix so host-ID rotation within a /64 cannot flood or bypass rate limits
+  return `${hextets.slice(0, 4).join(":")}::/64`;
+}
+
 export function getClientIp(req: Request): string {
   const cfIp = (req.headers.get("CF-Connecting-IP") || "").trim();
-  if (cfIp) return cfIp;
+  if (cfIp) return normalizeRateLimitIp(cfIp);
   const xff = (req.headers.get("X-Forwarded-For") || "").split(",")[0].trim();
-  if (xff) return xff;
+  if (xff) return normalizeRateLimitIp(xff);
   return "local";
 }
 
@@ -32,6 +103,15 @@ function pruneLoginAttempts(nowMs: number): void {
   for (const [k, rec] of loginAttempts) {
     if (rec.lockedUntil <= nowMs && nowMs - rec.windowStart > LOGIN_WINDOW_MS) {
       loginAttempts.delete(k);
+    }
+  }
+  if (loginAttempts.size >= MAX_TRACKED_LOGIN_IPS) {
+    // Prefer evicting non-locked entries first so IP flooding cannot evict actively locked attackers
+    for (const [k, rec] of loginAttempts) {
+      if (loginAttempts.size < MAX_TRACKED_LOGIN_IPS) break;
+      if (rec.lockedUntil <= nowMs) {
+        loginAttempts.delete(k);
+      }
     }
   }
   while (loginAttempts.size >= MAX_TRACKED_LOGIN_IPS) {
@@ -213,7 +293,11 @@ export async function createSessionCookie(
   if (!secret) {
     throw new Error("ADMIN_PASSWORD is not configured");
   }
-  const ttlHours = Math.max(1, Number(env.SESSION_TTL_HOURS || "720"));
+  const parsedTtl = Number((env.SESSION_TTL_HOURS || "").trim() || "720");
+  const ttlHours =
+    Number.isFinite(parsedTtl) && parsedTtl > 0
+      ? Math.min(8760, Math.max(1, Math.floor(parsedTtl)))
+      : 720;
   const nowSec = Math.floor(Date.now() / 1000);
   const expiresAt = nowSec + ttlHours * 3600;
   const nonce = randomHex(12);
@@ -236,25 +320,33 @@ export async function isAdminAuthenticated(req: Request, env: Env): Promise<bool
   if (!secret) return false;
 
   const cookieHdr = req.headers.get("Cookie") || "";
-  const match = cookieHdr
+  const prefix = `${COOKIE_NAME}=`;
+  const candidates = cookieHdr
     .split(";")
     .map((c) => c.trim())
-    .find((c) => c.startsWith(`${COOKIE_NAME}=`));
-  if (!match) return false;
+    .filter((c) => c.startsWith(prefix))
+    .slice(0, 16);
+  if (candidates.length === 0) return false;
 
-  const raw = match.slice(COOKIE_NAME.length + 1);
-  const parts = raw.split(".");
-  if (parts.length !== 3) return false;
-
-  const [expStr, nonce, sig] = parts;
-  const exp = Number(expStr);
   const nowSec = Math.floor(Date.now() / 1000);
-  if (!Number.isFinite(exp) || exp <= nowSec || !nonce || !sig) {
-    return false;
-  }
+  // Check every matching cookie so a sibling subdomain's bogus qp_session cookie cannot shadow the valid one
+  for (const match of candidates) {
+    const raw = match.slice(prefix.length).trim();
+    const parts = raw.split(".");
+    if (parts.length !== 3) continue;
 
-  const expected = await hmacSignHex(secret, `${expStr}.${nonce}`);
-  return timingSafeEqualStr(expected, sig);
+    const [expStr, nonce, sig] = parts;
+    const exp = Number(expStr);
+    if (!Number.isFinite(exp) || exp <= nowSec || !nonce || !sig) {
+      continue;
+    }
+
+    const expected = await hmacSignHex(secret, `${expStr}.${nonce}`);
+    if (timingSafeEqualStr(expected, sig)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function extractBearerToken(req: Request): string {

@@ -536,7 +536,7 @@
                           </div>
                           <div class="qp-field">
                             <label for="cfg-tg-api-base">自定义 API 反代基址（可选）</label>
-                            <span id="tg-api-hint" class="qp-field-hint">留空默认直连官方 <code>https://api.telegram.org</code>（仅允许公网 HTTPS 域名）</span>
+                            <span id="tg-api-hint" class="qp-field-hint">留空默认直连官方 <code>https://api.telegram.org</code>（仅允许公网 HTTPS 域名；变更自定义反代需同次填写 Bot Token）</span>
                             <input
                               type="url"
                               id="cfg-tg-api-base"
@@ -806,7 +806,7 @@
         <button type="button" id="btn-delete-node" class="qp-btn qp-btn-danger" hidden>删除节点</button>
         <div class="qp-btn-row" style="margin-inline-start: auto;">
           <button type="button" id="btn-editor-cancel" class="qp-btn qp-btn-ghost">取消</button>
-          <button type="submit" class="qp-btn qp-btn-primary">保存节点配置</button>
+          <button type="submit" id="btn-editor-submit" class="qp-btn qp-btn-primary">保存节点配置</button>
         </div>
       </div>
     </form>

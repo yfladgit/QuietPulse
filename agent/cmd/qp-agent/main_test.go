@@ -3,6 +3,7 @@ package main
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	"quietpulse/agent/internal/collector"
 )
@@ -23,6 +24,37 @@ func TestParseResolveIPs(t *testing.T) {
 		if !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("parseResolveIPs(%q) = %#v, want %#v", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestComputeShortConnTimeoutsReservesDNSFallbackBudget(t *testing.T) {
+	for _, count := range []int{0, 1, 2, 3, 4, 5, 8} {
+		perDial, clientTimeout, maxProbes := computeShortConnTimeouts(count)
+		if clientTimeout >= 30*time.Second {
+			t.Errorf("count=%d clientTimeout=%s exceeds 30s minimum report interval", count, clientTimeout)
+		}
+		if count > 0 {
+			worstProbeBudget := time.Duration(maxProbes) * perDial
+			remainingForFallback := clientTimeout - worstProbeBudget
+			if remainingForFallback < 10*time.Second {
+				t.Errorf("count=%d remaining DNS fallback budget=%s < 10s (clientTimeout=%s, probes=%d*%s)",
+					count, remainingForFallback, clientTimeout, maxProbes, perDial)
+			}
+		}
+	}
+}
+
+func TestSelectProbeCandidatesRotatesLargePools(t *testing.T) {
+	pool := []string{"1.1.1.1", "1.0.0.1", "104.16.1.1", "104.16.1.2", "172.67.1.1", "172.67.1.2"}
+	r0 := selectProbeCandidates(pool, 4, 0)
+	r1 := selectProbeCandidates(pool, 4, 1)
+	want0 := []string{"1.1.1.1", "1.0.0.1", "104.16.1.1", "104.16.1.2"}
+	want1 := []string{"172.67.1.1", "172.67.1.2", "1.1.1.1", "1.0.0.1"}
+	if !reflect.DeepEqual(r0, want0) {
+		t.Errorf("round 0 = %#v, want %#v", r0, want0)
+	}
+	if !reflect.DeepEqual(r1, want1) {
+		t.Errorf("round 1 = %#v, want %#v", r1, want1)
 	}
 }
 

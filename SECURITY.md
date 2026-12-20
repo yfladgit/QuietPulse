@@ -15,7 +15,7 @@ QuietPulse is intentionally engineered for private, sensitive Linux VPS fleets u
    - Login brute-force protection runs in Worker isolate memory (zero D1 write amplification).
    - Cookie-authenticated write endpoints enforce strict same-origin `Origin` and `Sec-Fetch-Site` checks, plus `Cache-Control: no-store`.
    - Per-node Bearer tokens and single-use enrollment keys are stored only as SHA-256 hashes; enrollment keys are atomically burned via `DELETE ... RETURNING`.
-   - Panel-configured IM alert credentials (`WECOM_WEBHOOK_URL`, `TG_BOT_TOKEN`) are encrypted at rest with **AES-256-GCM** (key derived from `SESSION_SECRET` / `ADMIN_PASSWORD`, random 96-bit IV), write-only in the API (never echoed back in plaintext or ciphertext), and strictly validated server-side against official endpoints and private/loopback SSRF hosts.
+   - Panel-configured IM alert credentials (`WECOM_WEBHOOK_URL`, `TG_BOT_TOKEN`) are encrypted at rest with **AES-256-GCM** (key derived from `SESSION_SECRET` / `ADMIN_PASSWORD`, random 96-bit IV), write-only in the API (never echoed back in plaintext or ciphertext), and strictly validated server-side against official endpoints, private/loopback SSRF hosts, redirect-following, and custom-proxy token redirection (Worker Secret `TG_BOT_TOKEN` is isolated from panel proxy overrides, and changing a custom `tgApiBase` requires supplying a fresh `tgBotToken`).
 
 ## Supported Versions
 

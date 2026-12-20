@@ -21,6 +21,7 @@ import {
   daysUntilNextReset,
 } from "./billing";
 import {
+  OFFICIAL_TELEGRAM_API_BASE,
   dispatchAlert,
   evaluateNotifyConfigStatus,
   isValidNotifyProvider,
@@ -955,17 +956,30 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     );
   }
 
-  const nextEmailFrom = sanitizeEmailHeader(
-    typeof body.emailFrom === "string" ? body.emailFrom : cur.emailFrom
-  );
-  const nextEmailTo = sanitizeEmailHeader(
-    typeof body.emailTo === "string" ? body.emailTo : cur.emailTo
-  );
-  if (!isValidEmailFormat(nextEmailFrom)) {
-    return Response.json({ ok: false, error: "发件人邮箱格式不正确" }, { status: 400 });
-  }
-  if (!isValidEmailFormat(nextEmailTo)) {
-    return Response.json({ ok: false, error: "接收告警邮箱格式不正确" }, { status: 400 });
+  let nextEmailFrom = cur.emailFrom;
+  let nextEmailTo = cur.emailTo;
+  if (nextProvider !== "none") {
+    nextEmailFrom = sanitizeEmailHeader(
+      typeof body.emailFrom === "string" ? body.emailFrom : cur.emailFrom
+    );
+    nextEmailTo = sanitizeEmailHeader(
+      typeof body.emailTo === "string" ? body.emailTo : cur.emailTo
+    );
+    if (!isValidEmailFormat(nextEmailFrom)) {
+      return Response.json({ ok: false, error: "发件人邮箱格式不正确" }, { status: 400 });
+    }
+    if (!isValidEmailFormat(nextEmailTo)) {
+      return Response.json({ ok: false, error: "接收告警邮箱格式不正确" }, { status: 400 });
+    }
+  } else {
+    if (typeof body.emailFrom === "string") {
+      const candidateFrom = sanitizeEmailHeader(body.emailFrom);
+      if (isValidEmailFormat(candidateFrom)) nextEmailFrom = candidateFrom;
+    }
+    if (typeof body.emailTo === "string") {
+      const candidateTo = sanitizeEmailHeader(body.emailTo);
+      if (isValidEmailFormat(candidateTo)) nextEmailTo = candidateTo;
+    }
   }
 
   // Telegram Chat ID (optional panel override; clearable to fall back to Worker Secret)
@@ -984,7 +998,8 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
   }
 
   // Optional custom Telegram API proxy base URL
-  let nextTgApiBase = cur.tgApiBase || "";
+  const prevTgApiBase = (cur.tgApiBase || "").trim().replace(/\/+$/, "");
+  let nextTgApiBase = prevTgApiBase;
   if (body.tgApiBase !== undefined) {
     if (typeof body.tgApiBase !== "string") {
       return Response.json({ ok: false, error: "Telegram API 基址必须是字符串" }, { status: 400 });
@@ -993,7 +1008,7 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     if (!baseRes.ok) {
       return Response.json({ ok: false, error: baseRes.error }, { status: 400 });
     }
-    nextTgApiBase = baseRes.value;
+    nextTgApiBase = baseRes.value === OFFICIAL_TELEGRAM_API_BASE ? "" : baseRes.value;
   }
 
   // Write-only encrypted WeCom Webhook URL
@@ -1025,9 +1040,14 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
   // Write-only encrypted Telegram Bot Token
   let nextTgTokenEnc = cur.tgBotTokenEnc;
   let nextTgTokenHint = cur.tgBotTokenHint;
+  let providedNewTgToken = false;
   if (body.clearTgBotToken === true) {
     nextTgTokenEnc = undefined;
     nextTgTokenHint = undefined;
+    // Also clear stale panel custom proxy when clearing panel token unless explicitly reset
+    if (body.tgApiBase === undefined) {
+      nextTgApiBase = "";
+    }
   } else if (body.tgBotToken !== undefined) {
     if (typeof body.tgBotToken !== "string") {
       return Response.json({ ok: false, error: "Telegram Bot Token 必须是字符串" }, { status: 400 });
@@ -1045,7 +1065,34 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
       }
       nextTgTokenEnc = await encryptVaultSecret(env, tokenRes.value, allowDevKey);
       nextTgTokenHint = tokenRes.hint;
+      providedNewTgToken = true;
     }
+  }
+
+  // Prevent credential exfiltration via custom Telegram proxy redirection:
+  // 1. Changing or setting a custom `tgApiBase` requires supplying `tgBotToken` in the same request
+  //    so an existing write-only token can never be silently redirected to an arbitrary proxy.
+  // 2. A panel custom `tgApiBase` cannot be paired with a Worker Secret `TG_BOT_TOKEN` (no panel token).
+  const isCustomTgBase = Boolean(nextTgApiBase && nextTgApiBase !== OFFICIAL_TELEGRAM_API_BASE);
+  if (isCustomTgBase && nextTgApiBase !== prevTgApiBase && !providedNewTgToken) {
+    return Response.json(
+      {
+        ok: false,
+        error:
+          "设置或变更自定义 Telegram API 反代基址时，为防止已有 Bot Token 被重定向外带，请同次重新填写 Bot Token",
+      },
+      { status: 400 }
+    );
+  }
+  if (isCustomTgBase && !nextTgTokenEnc) {
+    return Response.json(
+      {
+        ok: false,
+        error:
+          "自定义 Telegram API 反代基址仅可与面板保存的 Bot Token 搭配使用（环境变量 TG_BOT_TOKEN 仅允许配合环境变量 TG_API_BASE）",
+      },
+      { status: 400 }
+    );
   }
 
   const nextStored: StoredNotifySettings = {

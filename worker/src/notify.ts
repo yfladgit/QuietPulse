@@ -192,18 +192,46 @@ export function validateTelegramChatId(
   return { ok: true, value: trimmed };
 }
 
+export const OFFICIAL_TELEGRAM_API_BASE = "https://api.telegram.org";
+
+export function redactSecrets(text: string, secrets: Array<string | undefined>): string {
+  let out = text || "";
+  const uniq = Array.from(
+    new Set(
+      secrets
+        .map((s) => (s || "").trim())
+        .filter((s) => s.length >= 4)
+    )
+  ).sort((a, b) => b.length - a.length);
+  for (const secret of uniq) {
+    out = out.replaceAll(secret, "<redacted>");
+    try {
+      const encoded = encodeURIComponent(secret);
+      if (encoded !== secret) {
+        out = out.replaceAll(encoded, "<redacted>");
+      }
+    } catch {
+      // ignore
+    }
+  }
+  // Defensively scrub any echoed Telegram bot token path segment (even if partially formatted by a proxy)
+  out = out.replace(/\/bot\d{5,20}:[A-Za-z0-9_-]{8,120}(?=\/|\s|$|["'&?])/g, "/bot<redacted>");
+  return out;
+}
+
 function isAllowedPublicProxyHost(hostname: string): boolean {
   const h = (hostname || "").trim().toLowerCase().replace(/\.$/, "");
-  if (!h || !h.includes(".")) return false;
+  if (!h || !h.includes(".") || h.includes("..") || h.startsWith(".")) return false;
   if (h.includes(":") || h.startsWith("[") || h.endsWith("]")) return false; // Disallow raw IPv6 literals
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return false; // Disallow raw IPv4 literals (anti-SSRF)
   if (
     h === "localhost" ||
     h.endsWith(".localhost") ||
     h.endsWith(".local") ||
+    h.endsWith(".localdomain") ||
     h.endsWith(".internal") ||
     h.endsWith(".lan") ||
-    h.endsWith(".home.arpa") ||
+    h.endsWith(".arpa") ||
     h === "metadata.google.internal"
   ) {
     return false;
@@ -420,9 +448,11 @@ export async function resolveNotifyStateFromRaw(
     tgChatIdSource = "env";
   }
 
-  let tgApiBase = "https://api.telegram.org";
+  let tgApiBase = OFFICIAL_TELEGRAM_API_BASE;
   let tgApiBaseSource: "panel" | "env" | "default" = "default";
-  if (stored.tgApiBase) {
+  // Isolate Worker Secret TG_BOT_TOKEN from panel-configured proxy overrides:
+  // panel `tgApiBase` only applies when the active Bot Token also comes from the panel vault.
+  if (tgTokenSource === "panel" && stored.tgApiBase) {
     tgApiBase = stored.tgApiBase.replace(/\/+$/, "");
     tgApiBaseSource = "panel";
   } else if (envTgApiBase) {
@@ -717,6 +747,7 @@ async function sendPrimaryEmailAlert(
       }
       const resp = await fetch("https://api.resend.com/emails", {
         method: "POST",
+        redirect: "manual",
         headers: {
           Authorization: `Bearer ${apiKey}`,
           "Content-Type": "application/json",
@@ -729,7 +760,7 @@ async function sendPrimaryEmailAlert(
         }),
       });
       if (!resp.ok) {
-        const errTxt = await resp.text();
+        const errTxt = redactSecrets(await resp.text(), [apiKey]);
         return {
           sent: false,
           channel: "resend",
@@ -746,6 +777,7 @@ async function sendPrimaryEmailAlert(
       }
       const resp = await fetch("https://api.brevo.com/v3/smtp/email", {
         method: "POST",
+        redirect: "manual",
         headers: {
           "api-key": apiKey,
           "Content-Type": "application/json",
@@ -758,7 +790,7 @@ async function sendPrimaryEmailAlert(
         }),
       });
       if (!resp.ok) {
-        const errTxt = await resp.text();
+        const errTxt = redactSecrets(await resp.text(), [apiKey]);
         return {
           sent: false,
           channel: "brevo",
@@ -779,10 +811,14 @@ async function sendPrimaryEmailAlert(
       error: `Unsupported alert email provider: ${provider || "(empty)"}`,
     };
   } catch (err) {
+    const safeErr = redactSecrets(err instanceof Error ? err.message : String(err), [
+      env.RESEND_API_KEY,
+      env.BREVO_API_KEY,
+    ]);
     return {
       sent: false,
       channel: provider || "email",
-      error: err instanceof Error ? err.message : String(err),
+      error: safeErr,
     };
   }
 }
@@ -815,6 +851,7 @@ async function sendWeComAlert(
   try {
     const resp = await fetch(webhookUrl, {
       method: "POST",
+      redirect: "manual",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         msgtype: "markdown",
@@ -825,15 +862,24 @@ async function sendWeComAlert(
     });
     const raw = await resp.text();
     if (!resp.ok) {
-      return { sent: false, channel: "wecom", error: `HTTP ${resp.status}: ${raw.slice(0, 140)}` };
+      const safeRaw = redactSecrets(raw, [webhookUrl, webhookKey]);
+      return {
+        sent: false,
+        channel: "wecom",
+        error: `HTTP ${resp.status}: ${safeRaw.slice(0, 140)}`,
+      };
     }
     try {
       const parsed = JSON.parse(raw) as { errcode?: number; errmsg?: string };
       if (parsed.errcode !== undefined && parsed.errcode !== 0) {
+        const safeErrMsg = redactSecrets(parsed.errmsg || "WeCom rejected payload", [
+          webhookUrl,
+          webhookKey,
+        ]);
         return {
           sent: false,
           channel: "wecom",
-          error: `errcode ${parsed.errcode}: ${(parsed.errmsg || "WeCom rejected payload").slice(0, 120)}`,
+          error: `errcode ${parsed.errcode}: ${safeErrMsg.slice(0, 120)}`,
         };
       }
     } catch {
@@ -841,11 +887,10 @@ async function sendWeComAlert(
     }
     return { sent: true, channel: "wecom" };
   } catch (err) {
-    let safeErr = (err instanceof Error ? err.message : String(err)).replaceAll(
+    const safeErr = redactSecrets(err instanceof Error ? err.message : String(err), [
       webhookUrl,
-      "<redacted>"
-    );
-    if (webhookKey) safeErr = safeErr.replaceAll(webhookKey, "<redacted>");
+      webhookKey,
+    ]);
     return { sent: false, channel: "wecom", error: safeErr };
   }
 }
@@ -866,14 +911,16 @@ async function sendTelegramAlert(
           : "未配置 Telegram Bot Token 或 Chat ID（可在面板或 Cloudflare Secret 配置）",
     };
   }
-  const apiBase = (creds.tgApiBase || "https://api.telegram.org").replace(/\/+$/, "");
+  const apiBase = (creds.tgApiBase || OFFICIAL_TELEGRAM_API_BASE).replace(/\/+$/, "");
   if (!apiBase.startsWith("https://")) {
     return { sent: false, channel: "telegram", error: "TG_API_BASE must use https://" };
   }
 
+  const endpointUrl = `${apiBase}/bot${token}/sendMessage`;
   try {
-    const resp = await fetch(`${apiBase}/bot${token}/sendMessage`, {
+    const resp = await fetch(endpointUrl, {
       method: "POST",
+      redirect: "manual",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         chat_id: chatId,
@@ -884,22 +931,28 @@ async function sendTelegramAlert(
     });
     const raw = await resp.text();
     if (!resp.ok) {
-      let desc = raw.slice(0, 140);
+      let desc = redactSecrets(raw, [endpointUrl, token]).slice(0, 140);
       try {
         const parsed = JSON.parse(raw) as { description?: string };
-        if (parsed.description) desc = parsed.description.slice(0, 140);
+        if (parsed.description) {
+          desc = redactSecrets(parsed.description, [endpointUrl, token]).slice(0, 140);
+        }
       } catch {
-        // use raw snippet
+        // use redacted raw snippet
       }
       return { sent: false, channel: "telegram", error: `HTTP ${resp.status}: ${desc}` };
     }
     try {
       const parsed = JSON.parse(raw) as { ok?: boolean; description?: string };
       if (parsed.ok === false) {
+        const safeDesc = redactSecrets(parsed.description || "Telegram API returned ok=false", [
+          endpointUrl,
+          token,
+        ]);
         return {
           sent: false,
           channel: "telegram",
-          error: (parsed.description || "Telegram API returned ok=false").slice(0, 140),
+          error: safeDesc.slice(0, 140),
         };
       }
     } catch {
@@ -907,10 +960,10 @@ async function sendTelegramAlert(
     }
     return { sent: true, channel: "telegram" };
   } catch (err) {
-    const safeErr = (err instanceof Error ? err.message : String(err)).replaceAll(
+    const safeErr = redactSecrets(err instanceof Error ? err.message : String(err), [
+      endpointUrl,
       token,
-      "<redacted>"
-    );
+    ]);
     return { sent: false, channel: "telegram", error: safeErr };
   }
 }

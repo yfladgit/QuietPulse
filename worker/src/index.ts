@@ -65,7 +65,8 @@ export default {
           new Response(script, {
             status: 200,
             headers: { "Content-Type": "text/x-shellscript; charset=utf-8" },
-          })
+          }),
+          true
         );
       }
 

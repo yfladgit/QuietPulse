@@ -57,6 +57,11 @@ let freshEnrollToken: {
 } | null = null;
 let pendingEnrollTokens: EnrollTokenItem[] = [];
 let cachedBindings: NotifyBindings | null = null;
+let notifyFormDirty = false;
+let notifySettingsLoaded = false;
+let savedTgApiBase = "";
+let settingsLoadPromise: Promise<void> | null = null;
+let enrollLoadPromise: Promise<void> | null = null;
 
 let detailServerId = "";
 let detailRange: "24h" | "7d" | "30d" | "90d" = "24h";
@@ -153,6 +158,7 @@ function captureServersFocusSelector(): string | null {
   if (active.dataset.dragId) return `${prefix}[data-drag-id="${cssEscapeAttr(active.dataset.dragId)}"]`;
   if (active.dataset.editId) return `${prefix}[data-edit-id="${cssEscapeAttr(active.dataset.editId)}"]`;
   if (active.dataset.scriptId) return `${prefix}[data-script-id="${cssEscapeAttr(active.dataset.scriptId)}"]`;
+  if (active.dataset.trendId) return `${prefix}[data-trend-id="${cssEscapeAttr(active.dataset.trendId)}"]`;
   if (active.dataset.serverId) return `${prefix}article[data-server-id="${cssEscapeAttr(active.dataset.serverId)}"]`;
   if (active.dataset.detailId) return `${prefix}[data-detail-id="${cssEscapeAttr(active.dataset.detailId)}"]`;
   return null;
@@ -429,7 +435,9 @@ function renderServersView(): void {
         const dTxt =
           s.days_until_expiry < 0
             ? `已过期 ${Math.abs(s.days_until_expiry)} 天`
-            : `${s.days_until_expiry} 天后到期`;
+            : s.days_until_expiry === 0
+              ? "今日到期"
+              : `${s.days_until_expiry} 天后到期`;
         expiryText = `${expiryWarn ? "⚠ " : "⏳ "}${dTxt}${s.price_label ? ` · ${esc(s.price_label)}` : ""}`;
       }
 
@@ -443,7 +451,7 @@ function renderServersView(): void {
           : s.cpu_pct.toFixed(1);
 
       return `
-        <article class="qp-node-card" data-state="${cardState}" data-server-id="${esc(s.id)}" data-detail-id="${esc(s.id)}" tabindex="0" role="button" aria-label="查看 ${esc(s.name)} 历史趋势图表">
+        <article class="qp-node-card" data-state="${cardState}" data-server-id="${esc(s.id)}" data-detail-id="${esc(s.id)}">
           <div class="qp-node-top">
             <div class="qp-region-emblem ${regionEmblemClass(s.region_code)}">
               <span>${esc(s.region_code || "VPS")}</span>
@@ -529,9 +537,9 @@ function renderServersView(): void {
           <div class="qp-node-foot">
             <span class="qp-expiry-chip ${expiryWarn ? "warn" : ""}">${expiryText}</span>
             <div class="qp-card-actions">
-              <button type="button" class="qp-mini-action" data-edit-id="${esc(s.id)}">配置</button>
-              <button type="button" class="qp-mini-action" data-script-id="${esc(s.id)}">脚本</button>
-              <span class="qp-mini-action" style="color: var(--c-cyan); border-color: rgba(6,182,212,0.3);">趋势 →</span>
+              <button type="button" class="qp-mini-action" data-edit-id="${esc(s.id)}" aria-label="配置 ${esc(s.name)}">配置</button>
+              <button type="button" class="qp-mini-action" data-script-id="${esc(s.id)}" aria-label="脚本 — ${esc(s.name)}">脚本</button>
+              <button type="button" class="qp-mini-action qp-mini-trend" data-trend-id="${esc(s.id)}" aria-label="趋势 — 查看 ${esc(s.name)} 历史图表">趋势 →</button>
             </div>
           </div>
         </article>
@@ -547,7 +555,14 @@ function renderServersView(): void {
         s.mem_total_bytes > 0 ? Math.round((s.mem_used_bytes / s.mem_total_bytes) * 100) : 0;
       const diskPct =
         s.disk_total_bytes > 0 ? Math.round((s.disk_used_bytes / s.disk_total_bytes) * 100) : 0;
-      const expStr = s.days_until_expiry === null ? "长期" : `${s.days_until_expiry} 天`;
+      const expStr =
+        s.days_until_expiry === null
+          ? "长期"
+          : s.days_until_expiry < 0
+            ? `已过期 ${Math.abs(s.days_until_expiry)} 天`
+            : s.days_until_expiry === 0
+              ? "今日到期"
+              : `${s.days_until_expiry} 天`;
 
       return `
         <tr class="clickable" data-detail-id="${esc(s.id)}">
@@ -573,8 +588,9 @@ function renderServersView(): void {
           </td>
           <td data-label="续费到期" class="num qp-mono" style="${s.days_until_expiry !== null && s.days_until_expiry <= 7 ? "color: var(--c-amber); font-weight: 700;" : ""}">${expStr}</td>
           <td data-label="操作" class="num">
-            <button type="button" class="qp-mini-action" data-edit-id="${esc(s.id)}">编辑</button>
-            <button type="button" class="qp-mini-action" data-script-id="${esc(s.id)}">脚本</button>
+            <button type="button" class="qp-mini-action" data-edit-id="${esc(s.id)}" aria-label="编辑 ${esc(s.name)}">编辑</button>
+            <button type="button" class="qp-mini-action" data-script-id="${esc(s.id)}" aria-label="脚本 — ${esc(s.name)}">脚本</button>
+            <button type="button" class="qp-mini-action qp-mini-trend" data-trend-id="${esc(s.id)}" aria-label="趋势 — 查看 ${esc(s.name)} 历史图表">趋势</button>
           </td>
         </tr>
       `;
@@ -988,6 +1004,9 @@ function switchManageSubtab(sub: "nodes" | "notify" | "system"): void {
   if (sub === "nodes") {
     renderManagePanel();
     void loadEnrollTokens();
+    if (!notifySettingsLoaded) {
+      void loadNotifySettingsForm();
+    }
   } else if (sub === "notify" || sub === "system") {
     renderSystemCheatsheet();
     void loadNotifySettingsForm();
@@ -1061,24 +1080,34 @@ function renderManagePanel(): void {
 }
 
 async function loadEnrollTokens(): Promise<void> {
-  try {
-    const resp = await fetch("/api/v1/enroll-tokens");
-    if (!resp.ok) return;
-    const data = (await resp.json()) as {
-      ok: boolean;
-      server_time?: number;
-      tokens: EnrollTokenItem[];
-    };
-    pendingEnrollTokens = data.tokens || [];
-    if (data.server_time) serverTimeSec = data.server_time;
+  if (enrollLoadPromise) return enrollLoadPromise;
+  enrollLoadPromise = (async () => {
+    try {
+      const resp = await fetch("/api/v1/enroll-tokens");
+      if (resp.status === 401) {
+        showAuthScreen();
+        return;
+      }
+      if (!resp.ok) return;
+      const data = (await resp.json()) as {
+        ok: boolean;
+        server_time?: number;
+        tokens: EnrollTokenItem[];
+      };
+      pendingEnrollTokens = data.tokens || [];
+      if (data.server_time) serverTimeSec = data.server_time;
 
-    if (freshEnrollToken && !pendingEnrollTokens.some((t) => t.id === freshEnrollToken!.id)) {
-      freshEnrollToken = null;
+      if (freshEnrollToken && !pendingEnrollTokens.some((t) => t.id === freshEnrollToken!.id)) {
+        freshEnrollToken = null;
+      }
+      renderEnrollSection();
+    } catch {
+      // ignore transient poll error
+    } finally {
+      enrollLoadPromise = null;
     }
-    renderEnrollSection();
-  } catch {
-    // ignore transient poll error
-  }
+  })();
+  return enrollLoadPromise;
 }
 
 function renderEnrollSection(): void {
@@ -1128,6 +1157,17 @@ function renderEnrollSection(): void {
     .join("");
 }
 
+function setNotifyMsg(
+  text: string,
+  tone: "ok" | "warn" | "error" | "info" = "ok"
+): void {
+  const note = $("notify-msg");
+  note.classList.remove("is-info", "is-warn", "is-error");
+  if (tone !== "ok") note.classList.add(`is-${tone}`);
+  note.textContent = text;
+  note.hidden = !text;
+}
+
 function resetSecretVisibility(inputId: string): void {
   const input = document.getElementById(inputId) as HTMLInputElement | null;
   if (input) input.type = "password";
@@ -1149,6 +1189,7 @@ function renderNotifyBindingWarning(): void {
   const draftWecomUrl = ($("cfg-wecom-url") as HTMLInputElement).value.trim();
   const draftTgToken = ($("cfg-tg-token") as HTMLInputElement).value.trim();
   const draftTgChatId = ($("cfg-tg-chat-id") as HTMLInputElement).value.trim();
+  const draftTgApiBase = ($("cfg-tg-api-base") as HTMLInputElement).value.trim().replace(/\/+$/, "");
 
   const wecomTag = $("tag-wecom-status");
   const tgTag = $("tag-tg-status");
@@ -1232,11 +1273,15 @@ function renderNotifyBindingWarning(): void {
     }
   }
 
-  // Hide From/To email fields when email channel is disabled (`none`) for a cleaner workspace
+  // Hide AND disable From/To email fields when email channel is disabled (`none`) so native HTML5
+  // constraint validation never blocks pure-IM submission on hidden email inputs.
+  const isNoEmail = provider === "none";
   const emailAddrRow = document.getElementById("email-addr-row");
   if (emailAddrRow) {
-    emailAddrRow.hidden = provider === "none";
+    emailAddrRow.hidden = isNoEmail;
   }
+  ($("cfg-notify-from") as HTMLInputElement).disabled = isNoEmail;
+  ($("cfg-notify-to") as HTMLInputElement).disabled = isNoEmail;
 
   const notifySubBadge = document.getElementById("subtab-notify-badge");
 
@@ -1297,6 +1342,12 @@ function renderNotifyBindingWarning(): void {
     }
   }
 
+  // Mirror server-side P0-2 anti-exfiltration guardrail for custom TG proxy changes
+  const isCustomDraftBase = Boolean(draftTgApiBase && draftTgApiBase !== "https://api.telegram.org");
+  if (isCustomDraftBase && draftTgApiBase !== savedTgApiBase && !draftTgToken) {
+    issues.push("变更自定义 Telegram API 反代基址时，保存需同次重新填写 Bot Token");
+  }
+
   if (issues.length === 0) {
     warnEl.hidden = true;
     if (notifySubBadge) notifySubBadge.hidden = true;
@@ -1341,46 +1392,66 @@ function renderCronHealth(health?: CronHealthInfo): void {
   }
 }
 
-async function loadNotifySettingsForm(): Promise<void> {
-  try {
-    const resp = await fetch("/api/v1/settings");
-    if (!resp.ok) return;
-    const data = (await resp.json()) as SettingsResponse;
-    cachedBindings = data.bindings || null;
+async function loadNotifySettingsForm(force = false): Promise<void> {
+  if (settingsLoadPromise && !force) return settingsLoadPromise;
+  const run = async () => {
+    try {
+      const resp = await fetch("/api/v1/settings");
+      if (resp.status === 401) {
+        showAuthScreen();
+        return;
+      }
+      if (!resp.ok) return;
+      const data = (await resp.json()) as SettingsResponse;
+      cachedBindings = data.bindings || null;
+      savedTgApiBase = (data.notify.tgApiBase || "").trim().replace(/\/+$/, "");
 
-    ($("cfg-notify-enabled") as HTMLInputElement).checked = data.notify.enabled;
-    ($("cfg-notify-provider") as HTMLSelectElement).value = data.notify.provider || "console";
-    ($("cfg-notify-from") as HTMLInputElement).value = data.notify.emailFrom || "";
-    ($("cfg-notify-to") as HTMLInputElement).value = data.notify.emailTo || "";
-    ($("cfg-notify-wecom") as HTMLInputElement).checked = Boolean(data.notify.wecomEnabled);
-    ($("cfg-notify-telegram") as HTMLInputElement).checked = Boolean(data.notify.telegramEnabled);
-    ($("cfg-wecom-url") as HTMLInputElement).value = "";
-    ($("cfg-tg-token") as HTMLInputElement).value = "";
-    ($("cfg-tg-chat-id") as HTMLInputElement).value = data.notify.tgChatId || "";
-    ($("cfg-tg-api-base") as HTMLInputElement).value = data.notify.tgApiBase || "";
-    resetSecretVisibility("cfg-wecom-url");
-    resetSecretVisibility("cfg-tg-token");
+      // Preserve unsaved user drafts across manage sub-tab switches unless explicitly forced
+      if (force || !notifyFormDirty || !notifySettingsLoaded) {
+        ($("cfg-notify-enabled") as HTMLInputElement).checked = data.notify.enabled;
+        ($("cfg-notify-provider") as HTMLSelectElement).value = data.notify.provider || "console";
+        ($("cfg-notify-from") as HTMLInputElement).value = data.notify.emailFrom || "";
+        ($("cfg-notify-to") as HTMLInputElement).value = data.notify.emailTo || "";
+        ($("cfg-notify-wecom") as HTMLInputElement).checked = Boolean(data.notify.wecomEnabled);
+        ($("cfg-notify-telegram") as HTMLInputElement).checked = Boolean(data.notify.telegramEnabled);
+        ($("cfg-wecom-url") as HTMLInputElement).value = "";
+        ($("cfg-tg-token") as HTMLInputElement).value = "";
+        ($("cfg-tg-chat-id") as HTMLInputElement).value = data.notify.tgChatId || "";
+        ($("cfg-tg-api-base") as HTMLInputElement).value = data.notify.tgApiBase || "";
+        resetSecretVisibility("cfg-wecom-url");
+        resetSecretVisibility("cfg-tg-token");
+        notifyFormDirty = false;
+        notifySettingsLoaded = true;
 
-    // Auto-expand details drawer if user enabled channel without credentials or decrypt error occurred
-    if (
-      cachedBindings &&
-      ((data.notify.wecomEnabled && !cachedBindings.has_wecom) || cachedBindings.wecom_decrypt_error)
-    ) {
-      ($("wecom-cred-details") as HTMLDetailsElement).open = true;
+        // Auto-expand details drawer if user enabled channel without credentials or decrypt error occurred
+        if (
+          cachedBindings &&
+          ((data.notify.wecomEnabled && !cachedBindings.has_wecom) || cachedBindings.wecom_decrypt_error)
+        ) {
+          ($("wecom-cred-details") as HTMLDetailsElement).open = true;
+        }
+        if (
+          cachedBindings &&
+          ((data.notify.telegramEnabled && !cachedBindings.has_telegram) ||
+            cachedBindings.tg_token_decrypt_error)
+        ) {
+          ($("tg-cred-details") as HTMLDetailsElement).open = true;
+        }
+      }
+
+      renderNotifyBindingWarning();
+      renderCronHealth(data.cron_health);
+    } catch {
+      // ignore transient error
     }
-    if (
-      cachedBindings &&
-      ((data.notify.telegramEnabled && !cachedBindings.has_telegram) ||
-        cachedBindings.tg_token_decrypt_error)
-    ) {
-      ($("tg-cred-details") as HTMLDetailsElement).open = true;
+  };
+  const task = run().finally(() => {
+    if (settingsLoadPromise === task) {
+      settingsLoadPromise = null;
     }
-
-    renderNotifyBindingWarning();
-    renderCronHealth(data.cron_health);
-  } catch {
-    // ignore transient error
-  }
+  });
+  settingsLoadPromise = task;
+  return task;
 }
 
 // ---------------- Add / Edit Server Dialog ----------------
@@ -1422,7 +1493,10 @@ function openEditorDialog(serverId = ""): void {
 
 // ---------------- Data Fetching & Navigation ----------------
 
-function switchTab(tab: "overview" | "events" | "manage"): void {
+function switchTab(
+  tab: "overview" | "events" | "manage",
+  manageSubtab?: "nodes" | "notify" | "system"
+): void {
   activeTab = tab;
   document.querySelectorAll<HTMLButtonElement>('[role="tab"][data-tab]').forEach((btn) => {
     const sel = btn.dataset.tab === tab;
@@ -1434,9 +1508,7 @@ function switchTab(tab: "overview" | "events" | "manage"): void {
 
   if (tab === "events") void loadAndRenderEvents();
   if (tab === "manage") {
-    renderManagePanel();
-    void loadEnrollTokens();
-    void loadNotifySettingsForm();
+    switchManageSubtab(manageSubtab ?? activeManageSubtab);
   }
 }
 
@@ -1499,6 +1571,47 @@ async function refreshOverview(): Promise<boolean> {
 }
 
 function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
+  // Close any open top-layer <dialog> modals immediately so they never overlay the lock screen
+  // or keep #auth-password inert after session expiry or logout.
+  if (historyAbortCtrl) {
+    historyAbortCtrl.abort();
+    historyAbortCtrl = null;
+  }
+  (["detail-dialog", "editor-dialog", "script-dialog"] as const).forEach((dlgId) => {
+    const dlg = $(dlgId) as HTMLDialogElement;
+    dlg.removeAttribute("data-closing");
+    if (dlg.open) dlg.close();
+  });
+
+  // Scrub in-memory & DOM plaintext tokens, server telemetry, and unsaved secret drafts
+  freshPlainTokens.clear();
+  freshEnrollToken = null;
+  pendingEnrollTokens = [];
+  serversCache = [];
+  cachedBindings = null;
+  scriptServerId = "";
+  detailServerId = "";
+  notifyFormDirty = false;
+  notifySettingsLoaded = false;
+  savedTgApiBase = "";
+
+  $("installer-pre").textContent = "";
+  $("enroll-cmd-pre").textContent = "";
+  $("enroll-cmd-box").hidden = true;
+  $("enroll-pending-wrap").hidden = true;
+  $("enroll-pending-list").innerHTML = "";
+  $("cards-grid").innerHTML = "";
+  $("servers-tbody").innerHTML = "";
+  $("manage-nodes-list").innerHTML = "";
+  $("events-tbody").innerHTML = "";
+  ($("cfg-wecom-url") as HTMLInputElement).value = "";
+  ($("cfg-tg-token") as HTMLInputElement).value = "";
+  ($("cfg-tg-chat-id") as HTMLInputElement).value = "";
+  ($("cfg-tg-api-base") as HTMLInputElement).value = "";
+  resetSecretVisibility("cfg-wecom-url");
+  resetSecretVisibility("cfg-tg-token");
+  setNotifyMsg("", "ok");
+
   $("app-shell").hidden = true;
   $("auth-view").hidden = false;
   const banner = $("auth-dev-banner");
@@ -1535,12 +1648,11 @@ function wireDelegatedContainers(): void {
   kpiEl.addEventListener("click", (e) => {
     const btn = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-jump-notify]");
     if (!btn) return;
-    switchTab("manage");
-    switchManageSubtab("notify");
+    switchTab("manage", "notify");
     setTimeout(() => ($("cfg-notify-provider") as HTMLSelectElement).focus(), 60);
   });
 
-  // Cards Grid: edit / script / detail open (click + Enter keydown + Space keyup)
+  // Cards Grid: edit / script / trend button / card surface click
   cardsEl.addEventListener("click", (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
@@ -1556,28 +1668,15 @@ function wireDelegatedContainers(): void {
       openScriptDialog(scriptBtn.dataset.scriptId || "");
       return;
     }
+    const trendBtn = target.closest<HTMLElement>("[data-trend-id]");
+    if (trendBtn) {
+      e.stopPropagation();
+      void openDetailDialog(trendBtn.dataset.trendId || "");
+      return;
+    }
     if (target.closest(".qp-drag-handle")) return;
     const card = target.closest<HTMLElement>("[data-detail-id]");
     if (card && !isDraggingCard) {
-      void openDetailDialog(card.dataset.detailId || "");
-    }
-  });
-
-  cardsEl.addEventListener("keydown", (e) => {
-    const card = e.target as HTMLElement | null;
-    if (!card || !card.matches(".qp-node-card[data-detail-id]")) return;
-    if (e.key === "Enter") {
-      e.preventDefault();
-      void openDetailDialog(card.dataset.detailId || "");
-    } else if (e.key === " ") {
-      e.preventDefault(); // Prevent page scroll; activate on keyup matching native <button>
-    }
-  });
-
-  cardsEl.addEventListener("keyup", (e) => {
-    const card = e.target as HTMLElement | null;
-    if (!card || !card.matches(".qp-node-card[data-detail-id]")) return;
-    if (e.key === " ") {
       void openDetailDialog(card.dataset.detailId || "");
     }
   });
@@ -1604,6 +1703,12 @@ function wireDelegatedContainers(): void {
     if (scriptBtn) {
       e.stopPropagation();
       openScriptDialog(scriptBtn.dataset.scriptId || "");
+      return;
+    }
+    const trendBtn = target.closest<HTMLElement>("[data-trend-id]");
+    if (trendBtn) {
+      e.stopPropagation();
+      void openDetailDialog(trendBtn.dataset.trendId || "");
       return;
     }
     const row = target.closest<HTMLElement>("tr[data-detail-id]");
@@ -1823,8 +1928,7 @@ async function bootstrap(): Promise<void> {
 
   // Quick single-use auto-enroll shortcut
   $("btn-quick-enroll").addEventListener("click", () => {
-    switchTab("manage");
-    switchManageSubtab("nodes");
+    switchTab("manage", "nodes");
     setTimeout(() => ($("enroll-preset-name") as HTMLInputElement).focus(), 50);
   });
 
@@ -1876,11 +1980,18 @@ async function bootstrap(): Promise<void> {
 
   $("btn-revoke-fresh-enroll").addEventListener("click", async () => {
     if (!freshEnrollToken) return;
-    await fetch(`/api/v1/enroll-tokens/${encodeURIComponent(freshEnrollToken.id)}`, {
-      method: "DELETE",
-    });
-    freshEnrollToken = null;
-    await loadEnrollTokens();
+    const btn = $("btn-revoke-fresh-enroll") as HTMLButtonElement;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      await fetch(`/api/v1/enroll-tokens/${encodeURIComponent(freshEnrollToken.id)}`, {
+        method: "DELETE",
+      });
+      freshEnrollToken = null;
+      await loadEnrollTokens();
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   // Auto-adjust default offline threshold when toggling Overseas vs Domestic in editor
@@ -1899,6 +2010,12 @@ async function bootstrap(): Promise<void> {
   // Save server (Create / Update)
   $("editor-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const submitBtn = $("btn-editor-submit") as HTMLButtonElement;
+    const errEl = $("editor-error");
+    if (submitBtn.disabled) return;
+    submitBtn.disabled = true;
+    errEl.hidden = true;
+
     const mode = ($("ed-mode") as HTMLInputElement).value;
     const idVal = ($("ed-id") as HTMLInputElement).value.trim();
     const manualRaw = ($("ed-manual-gb") as HTMLInputElement).value.trim();
@@ -1926,39 +2043,68 @@ async function bootstrap(): Promise<void> {
     const url = mode === "edit" ? `/api/v1/servers/${encodeURIComponent(idVal)}` : "/api/v1/servers";
     const method = mode === "edit" ? "PUT" : "POST";
 
-    const resp = await fetch(url, {
-      method,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const res = (await resp.json()) as { ok: boolean; id?: string; token?: string; error?: string };
-    if (!resp.ok || !res.ok) {
-      const errEl = $("editor-error");
-      errEl.textContent = res.error || "保存失败";
+    try {
+      const resp = await fetch(url, {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const res = (await resp.json().catch(() => ({ ok: false }))) as {
+        ok: boolean;
+        id?: string;
+        token?: string;
+        error?: string;
+      };
+      if (!resp.ok || !res.ok) {
+        errEl.textContent = res.error || "保存失败";
+        errEl.hidden = false;
+        return;
+      }
+
+      if (res.id && res.token) {
+        freshPlainTokens.set(res.id, res.token);
+        scriptServerId = res.id;
+      }
+
+      await closeDialogSmooth($("editor-dialog") as HTMLDialogElement);
+      await refreshOverview();
+      if (mode === "create" && res.id) {
+        openScriptDialog(res.id);
+      }
+    } catch {
+      errEl.textContent = "保存请求失败，请检查网络连接";
       errEl.hidden = false;
-      return;
-    }
-
-    if (res.id && res.token) {
-      freshPlainTokens.set(res.id, res.token);
-      scriptServerId = res.id;
-    }
-
-    await closeDialogSmooth($("editor-dialog") as HTMLDialogElement);
-    await refreshOverview();
-    if (mode === "create" && res.id) {
-      openScriptDialog(res.id);
+    } finally {
+      submitBtn.disabled = false;
     }
   });
 
   // Delete server
   $("btn-delete-node").addEventListener("click", async () => {
+    const btn = $("btn-delete-node") as HTMLButtonElement;
+    if (btn.disabled) return;
     const idVal = ($("ed-id") as HTMLInputElement).value.trim();
     if (!idVal) return;
     if (!window.confirm(`确定要永久删除节点 "${idVal}" 及其所有历史监控数据吗？`)) return;
-    await fetch(`/api/v1/servers/${encodeURIComponent(idVal)}`, { method: "DELETE" });
-    await closeDialogSmooth($("editor-dialog") as HTMLDialogElement);
-    await refreshOverview();
+    btn.disabled = true;
+    try {
+      const resp = await fetch(`/api/v1/servers/${encodeURIComponent(idVal)}`, { method: "DELETE" });
+      if (!resp.ok) {
+        const errEl = $("editor-error");
+        errEl.textContent = "删除节点失败，请重试";
+        errEl.hidden = false;
+        return;
+      }
+      freshPlainTokens.delete(idVal);
+      await closeDialogSmooth($("editor-dialog") as HTMLDialogElement);
+      await refreshOverview();
+    } catch {
+      const errEl = $("editor-error");
+      errEl.textContent = "删除请求失败，请检查网络连接";
+      errEl.hidden = false;
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   // Script dialog: edit shortcut, rotate token & copy install/upgrade command
@@ -1970,16 +2116,26 @@ async function bootstrap(): Promise<void> {
   });
 
   $("btn-rotate-token").addEventListener("click", async () => {
-    if (!scriptServerId) return;
+    const btn = $("btn-rotate-token") as HTMLButtonElement;
+    if (btn.disabled || !scriptServerId) return;
     if (!window.confirm("轮换后旧 Token 将立即失效，需在对应 VPS 重新执行安装脚本更新 Token。确定继续？")) return;
-    const resp = await fetch(`/api/v1/servers/${encodeURIComponent(scriptServerId)}/rotate-token`, {
-      method: "POST",
-    });
-    const res = (await resp.json()) as { ok: boolean; id: string; token?: string };
-    if (res.ok && res.token) {
-      freshPlainTokens.set(res.id, res.token);
-      await refreshOverview();
-      renderScriptDialogContent(res.id);
+    btn.disabled = true;
+    try {
+      const resp = await fetch(`/api/v1/servers/${encodeURIComponent(scriptServerId)}/rotate-token`, {
+        method: "POST",
+      });
+      const res = (await resp.json().catch(() => ({ ok: false, id: "" }))) as {
+        ok: boolean;
+        id: string;
+        token?: string;
+      };
+      if (resp.ok && res.ok && res.token) {
+        freshPlainTokens.set(res.id, res.token);
+        await refreshOverview();
+        renderScriptDialogContent(res.id);
+      }
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -2032,7 +2188,7 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  // Live binding/recipient validation in notification settings form
+  // Live binding/recipient validation & dirty-draft tracking in notification settings form
   [
     "cfg-notify-enabled",
     "cfg-notify-provider",
@@ -2046,8 +2202,12 @@ async function bootstrap(): Promise<void> {
     "cfg-tg-api-base",
   ].forEach((id) => {
     const el = $(id);
-    el.addEventListener("change", renderNotifyBindingWarning);
-    el.addEventListener("input", renderNotifyBindingWarning);
+    const onDirty = () => {
+      notifyFormDirty = true;
+      renderNotifyBindingWarning();
+    };
+    el.addEventListener("change", onDirty);
+    el.addEventListener("input", onDirty);
   });
 
   // Auto-open credential panel when toggling on an unconfigured IM channel
@@ -2080,35 +2240,44 @@ async function bootstrap(): Promise<void> {
 
   // Clear panel-encrypted WeCom credential (falls back to Cloudflare Secret if present)
   $("btn-clear-wecom").addEventListener("click", async () => {
+    const btn = $("btn-clear-wecom") as HTMLButtonElement;
+    if (btn.disabled) return;
     const fallbackMsg = cachedBindings?.wecom_has_env
       ? "清除后将自动回退使用 Cloudflare 环境变量中的 WECOM_WEBHOOK_URL。"
       : "清除后需重新填写或配置 Cloudflare Secret 才能继续推送企业微信告警。";
     if (!window.confirm(`确定要清除面板中加密保存的企业微信 Webhook 吗？\n${fallbackMsg}`)) return;
 
-    const note = $("notify-msg");
-    const resp = await fetch("/api/v1/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clearWecomWebhook: true }),
-    });
-    const res = (await resp.json().catch(() => ({ ok: false }))) as SettingsResponse & {
-      error?: string;
-    };
-    note.hidden = false;
-    if (resp.ok && res.ok) {
-      if (res.bindings) cachedBindings = res.bindings;
-      ($("cfg-wecom-url") as HTMLInputElement).value = "";
-      resetSecretVisibility("cfg-wecom-url");
-      note.textContent = "✓ 已清除面板中保存的企业微信 Webhook 凭证";
-      renderNotifyBindingWarning();
-      void refreshOverview();
-    } else {
-      note.textContent = `⚠ ${res.error || "清除失败"}`;
+    btn.disabled = true;
+    try {
+      const resp = await fetch("/api/v1/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clearWecomWebhook: true }),
+      });
+      const res = (await resp.json().catch(() => ({ ok: false }))) as SettingsResponse & {
+        error?: string;
+      };
+      if (resp.ok && res.ok) {
+        if (res.bindings) cachedBindings = res.bindings;
+        ($("cfg-wecom-url") as HTMLInputElement).value = "";
+        resetSecretVisibility("cfg-wecom-url");
+        setNotifyMsg("✓ 已清除面板中保存的企业微信 Webhook 凭证", "ok");
+        renderNotifyBindingWarning();
+        void refreshOverview();
+      } else {
+        setNotifyMsg(`⚠ ${res.error || "清除失败"}`, "error");
+      }
+    } catch {
+      setNotifyMsg("⚠ 清除请求失败，请检查网络连接", "error");
+    } finally {
+      btn.disabled = false;
     }
   });
 
   // Clear panel-stored Telegram credentials (falls back to Cloudflare Secret if present)
   $("btn-clear-tg").addEventListener("click", async () => {
+    const btn = $("btn-clear-tg") as HTMLButtonElement;
+    if (btn.disabled) return;
     const fallbackMsg =
       cachedBindings?.tg_token_has_env || cachedBindings?.tg_chat_id_has_env
         ? "清除后将自动回退使用 Cloudflare 环境变量中的 Telegram Secret。"
@@ -2117,27 +2286,33 @@ async function bootstrap(): Promise<void> {
       return;
     }
 
-    const note = $("notify-msg");
-    const resp = await fetch("/api/v1/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clearTgBotToken: true, clearTgChatId: true, tgApiBase: "" }),
-    });
-    const res = (await resp.json().catch(() => ({ ok: false }))) as SettingsResponse & {
-      error?: string;
-    };
-    note.hidden = false;
-    if (resp.ok && res.ok) {
-      if (res.bindings) cachedBindings = res.bindings;
-      ($("cfg-tg-token") as HTMLInputElement).value = "";
-      ($("cfg-tg-chat-id") as HTMLInputElement).value = "";
-      ($("cfg-tg-api-base") as HTMLInputElement).value = "";
-      resetSecretVisibility("cfg-tg-token");
-      note.textContent = "✓ 已清除面板中保存的 Telegram 凭证";
-      renderNotifyBindingWarning();
-      void refreshOverview();
-    } else {
-      note.textContent = `⚠ ${res.error || "清除失败"}`;
+    btn.disabled = true;
+    try {
+      const resp = await fetch("/api/v1/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clearTgBotToken: true, clearTgChatId: true, tgApiBase: "" }),
+      });
+      const res = (await resp.json().catch(() => ({ ok: false }))) as SettingsResponse & {
+        error?: string;
+      };
+      if (resp.ok && res.ok) {
+        if (res.bindings) cachedBindings = res.bindings;
+        savedTgApiBase = "";
+        ($("cfg-tg-token") as HTMLInputElement).value = "";
+        ($("cfg-tg-chat-id") as HTMLInputElement).value = "";
+        ($("cfg-tg-api-base") as HTMLInputElement).value = "";
+        resetSecretVisibility("cfg-tg-token");
+        setNotifyMsg("✓ 已清除面板中保存的 Telegram 凭证", "ok");
+        renderNotifyBindingWarning();
+        void refreshOverview();
+      } else {
+        setNotifyMsg(`⚠ ${res.error || "清除失败"}`, "error");
+      }
+    } catch {
+      setNotifyMsg("⚠ 清除请求失败，请检查网络连接", "error");
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -2145,9 +2320,10 @@ async function bootstrap(): Promise<void> {
   $("notify-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const saveBtn = $("btn-save-notify") as HTMLButtonElement;
-    const note = $("notify-msg");
+    if (saveBtn.disabled) return;
     saveBtn.disabled = true;
 
+    const provider = ($("cfg-notify-provider") as HTMLSelectElement).value;
     const wecomWebhookUrl = ($("cfg-wecom-url") as HTMLInputElement).value.trim();
     const tgBotToken = ($("cfg-tg-token") as HTMLInputElement).value.trim();
     const tgChatId = ($("cfg-tg-chat-id") as HTMLInputElement).value.trim();
@@ -2155,14 +2331,16 @@ async function bootstrap(): Promise<void> {
 
     const payload: Record<string, unknown> = {
       enabled: ($("cfg-notify-enabled") as HTMLInputElement).checked,
-      provider: ($("cfg-notify-provider") as HTMLSelectElement).value,
-      emailFrom: ($("cfg-notify-from") as HTMLInputElement).value.trim(),
-      emailTo: ($("cfg-notify-to") as HTMLInputElement).value.trim(),
+      provider,
       wecomEnabled: ($("cfg-notify-wecom") as HTMLInputElement).checked,
       telegramEnabled: ($("cfg-notify-telegram") as HTMLInputElement).checked,
       tgChatId,
       tgApiBase,
     };
+    if (provider !== "none") {
+      payload.emailFrom = ($("cfg-notify-from") as HTMLInputElement).value.trim();
+      payload.emailTo = ($("cfg-notify-to") as HTMLInputElement).value.trim();
+    }
     if (wecomWebhookUrl) payload.wecomWebhookUrl = wecomWebhookUrl;
     if (tgBotToken) payload.tgBotToken = tgBotToken;
 
@@ -2175,9 +2353,9 @@ async function bootstrap(): Promise<void> {
       const res = (await resp.json().catch(() => ({ ok: false }))) as SettingsResponse & {
         error?: string;
       };
-      note.hidden = false;
       if (resp.ok && res.ok) {
         if (res.bindings) cachedBindings = res.bindings;
+        savedTgApiBase = (res.notify?.tgApiBase || "").trim().replace(/\/+$/, "");
         // Clear write-only plaintext secret drafts from DOM immediately after encrypted save
         ($("cfg-wecom-url") as HTMLInputElement).value = "";
         ($("cfg-tg-token") as HTMLInputElement).value = "";
@@ -2185,47 +2363,71 @@ async function bootstrap(): Promise<void> {
         ($("cfg-tg-api-base") as HTMLInputElement).value = res.notify?.tgApiBase || "";
         resetSecretVisibility("cfg-wecom-url");
         resetSecretVisibility("cfg-tg-token");
-        note.textContent =
+        notifyFormDirty = false;
+        notifySettingsLoaded = true;
+        setNotifyMsg(
           wecomWebhookUrl || tgBotToken
             ? "✓ 告警通知配置已保存（新凭证已 AES-256-GCM 加密落库，输入框已清空）"
-            : "✓ 告警通知配置已保存";
+            : "✓ 告警通知配置已保存",
+          "ok"
+        );
         renderNotifyBindingWarning();
         void refreshOverview();
       } else {
-        note.textContent = `⚠ ${res.error || "保存失败"}`;
+        setNotifyMsg(`⚠ ${res.error || "保存失败"}`, "error");
       }
     } catch {
-      note.hidden = false;
-      note.textContent = "⚠ 保存请求失败，请检查网络连接";
+      setNotifyMsg("⚠ 保存请求失败，请检查网络连接", "error");
     } finally {
       saveBtn.disabled = false;
     }
   });
 
   $("btn-test-notify").addEventListener("click", async () => {
-    const note = $("notify-msg");
-    note.hidden = false;
-    note.textContent = "正在发送测试通知...";
+    const testBtn = $("btn-test-notify") as HTMLButtonElement;
+    if (testBtn.disabled) return;
+    if (notifyFormDirty) {
+      setNotifyMsg("⚠ 表单存在未保存的修改，请先点击「保存通知设置」落库后再发送测试通知", "warn");
+      ($("btn-save-notify") as HTMLButtonElement).focus();
+      return;
+    }
+    testBtn.disabled = true;
+    setNotifyMsg("正在发送测试通知...", "info");
     try {
       const resp = await fetch("/api/v1/notify/test", { method: "POST" });
-      const data = (await resp.json()) as {
+      const data = (await resp.json().catch(() => null)) as {
         ok: boolean;
-        result: {
+        result?: {
           sent: boolean;
           channel: string;
           error?: string;
           channels?: Array<{ channel: string; sent: boolean; error?: string }>;
         };
-      };
+      } | null;
+      if (!data || !data.result) {
+        setNotifyMsg("⚠ 测试通知响应异常，请重试", "error");
+        return;
+      }
       if (data.result.sent && !data.result.error) {
-        note.textContent = `✓ 测试通知已通过 [${data.result.channel}] 全部成功发出（已记录至事件日志）`;
+        setNotifyMsg(
+          `✓ 测试通知已通过 [${data.result.channel}] 全部成功发出（已记录至事件日志）`,
+          "ok"
+        );
       } else if (data.result.sent && data.result.error) {
-        note.textContent = `⚠ 部分通道已发出 [${data.result.channel}]，${data.result.error}`;
+        setNotifyMsg(
+          `⚠ 部分通道已发出 [${data.result.channel}]，${data.result.error}`,
+          "warn"
+        );
       } else {
-        note.textContent = `⚠ 发送未成功 (${data.result.channel}): ${data.result.error || "请检查密钥或收件箱"}`;
+        setNotifyMsg(
+          `⚠ 发送未成功 (${data.result.channel}): ${data.result.error || "请检查密钥或收件箱"}`,
+          "error"
+        );
       }
     } catch {
-      note.textContent = "⚠ 测试请求发送失败，请检查网络连接";
+      setNotifyMsg("⚠ 测试请求发送失败，请检查网络连接", "error");
+    } finally {
+      testBtn.disabled = false;
     }
   });
 
@@ -2257,31 +2459,53 @@ async function bootstrap(): Promise<void> {
     }
   });
   $("btn-logout").addEventListener("click", async () => {
-    await fetch("/api/v1/auth/logout", { method: "POST" });
-    showAuthScreen(false);
+    const btn = $("btn-logout") as HTMLButtonElement;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      await fetch("/api/v1/auth/logout", { method: "POST" });
+    } catch {
+      // Lock UI immediately even if network call fails
+    } finally {
+      btn.disabled = false;
+      showAuthScreen(false);
+    }
   });
 
   // Auth login form
   $("auth-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const submitBtn = $("auth-submit") as HTMLButtonElement;
+    if (submitBtn.disabled) return;
+    submitBtn.disabled = true;
     const pwd = ($("auth-password") as HTMLInputElement).value;
     const errEl = $("auth-error");
     errEl.hidden = true;
 
-    const resp = await fetch("/api/v1/auth/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ password: pwd }),
-    });
-    const res = (await resp.json()) as { ok: boolean; error?: string };
-    if (!resp.ok || !res.ok) {
-      errEl.textContent = res.error || "登录失败";
+    try {
+      const resp = await fetch("/api/v1/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: pwd }),
+      });
+      const res = (await resp.json().catch(() => ({ ok: false }))) as {
+        ok: boolean;
+        error?: string;
+      };
+      if (!resp.ok || !res.ok) {
+        errEl.textContent = res.error || "登录失败";
+        errEl.hidden = false;
+        return;
+      }
+      ($("auth-password") as HTMLInputElement).value = "";
+      showAppShell();
+      await refreshOverview();
+    } catch {
+      errEl.textContent = "登录请求失败，请检查网络连接";
       errEl.hidden = false;
-      return;
+    } finally {
+      submitBtn.disabled = false;
     }
-    ($("auth-password") as HTMLInputElement).value = "";
-    showAppShell();
-    await refreshOverview();
   });
 
   // Initial auth check

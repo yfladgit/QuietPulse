@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -77,19 +78,54 @@ func appendToRingBuffer(ring []collector.SamplePoint, pt collector.SamplePoint, 
 	return ring
 }
 
+const maxPreferredDialProbes = 4
+
+func computeShortConnTimeouts(candidateCount int) (perDial time.Duration, clientTimeout time.Duration, maxProbes int) {
+	if candidateCount <= 0 {
+		return 6 * time.Second, 14 * time.Second, 0
+	}
+	if candidateCount == 1 {
+		return 5 * time.Second, 16 * time.Second, 1
+	}
+	probes := candidateCount
+	if probes > maxPreferredDialProbes {
+		probes = maxPreferredDialProbes
+	}
+	perDial = 3 * time.Second
+	// Guarantee at least 12s remaining budget for default DNS fallback + TLS handshake + POST
+	// while keeping worst-case request latency strictly below the 30s minimum report interval.
+	clientTimeout = time.Duration(probes)*perDial + 12*time.Second
+	return perDial, clientTimeout, probes
+}
+
+func selectProbeCandidates(candidates []string, maxProbes int, round uint64) []string {
+	if maxProbes <= 0 || len(candidates) == 0 {
+		return nil
+	}
+	if len(candidates) <= maxProbes {
+		return candidates
+	}
+	start := int((round * uint64(maxProbes)) % uint64(len(candidates)))
+	out := make([]string, 0, maxProbes)
+	for i := 0; i < maxProbes; i++ {
+		out = append(out, candidates[(start+i)%len(candidates)])
+	}
+	return out
+}
+
 func buildShortConnClient(resolveIPRaw string) *http.Client {
 	candidates := parseResolveIPs(resolveIPRaw)
-	perDialTimeout := 6 * time.Second
-	clientTimeout := 14 * time.Second
-	if len(candidates) > 1 {
-		perDialTimeout = 4 * time.Second
-		clientTimeout = 18 * time.Second
-	}
+	perDialTimeout, clientTimeout, maxProbes := computeShortConnTimeouts(len(candidates))
 
 	dialer := &net.Dialer{
 		Timeout:   perDialTimeout,
 		KeepAlive: -1, // Disable TCP keep-alive probes
 	}
+	fallbackDialer := &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: -1,
+	}
+	var dialRound atomic.Uint64
 
 	transport := &http.Transport{
 		// CRITICAL: Disable HTTP keep-alive connection pooling so each 60s report
@@ -108,9 +144,13 @@ func buildShortConnClient(resolveIPRaw string) *http.Client {
 			}
 			_, port, err := net.SplitHostPort(addr)
 			if err != nil {
-				return dialer.DialContext(ctx, network, addr)
+				return fallbackDialer.DialContext(ctx, network, addr)
 			}
-			for _, ip := range candidates {
+			round := dialRound.Add(1) - 1
+			for _, ip := range selectProbeCandidates(candidates, maxProbes, round) {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				target := net.JoinHostPort(ip, port)
 				attemptCtx, cancel := context.WithTimeout(ctx, perDialTimeout)
 				conn, dialErr := dialer.DialContext(attemptCtx, network, target)
@@ -120,7 +160,7 @@ func buildShortConnClient(resolveIPRaw string) *http.Client {
 				}
 			}
 			// All preferred edge IPs failed -> fall back gracefully to default DNS resolution
-			return dialer.DialContext(ctx, network, addr)
+			return fallbackDialer.DialContext(ctx, network, addr)
 		},
 	}
 

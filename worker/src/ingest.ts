@@ -82,11 +82,21 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   const nowSec = Math.floor(Date.now() / 1000);
   const maxAllowedTs = nowSec + 120;
 
-  // Sort chronologically by raw agent timestamp and cap batch size
+  // Sort chronologically: within the same boot_id prefer monotonic uptime_sec so an NTP wall-clock
+  // rollback inside an offline ring buffer never reverses cumulative byte counters.
   const sorted = incoming
     .filter((s) => s && Number.isFinite(s.ts) && s.ts > 0)
     .map((s) => ({ ...s, ts: Math.floor(s.ts) }))
-    .sort((a, b) => a.ts - b.ts)
+    .sort((a, b) => {
+      const aBoot = (a.boot_id || "").trim();
+      const bBoot = (b.boot_id || "").trim();
+      const aUp = Number.isFinite(a.uptime_sec) ? Math.floor(a.uptime_sec) : 0;
+      const bUp = Number.isFinite(b.uptime_sec) ? Math.floor(b.uptime_sec) : 0;
+      if (aBoot && aBoot === bBoot && aUp > 0 && bUp > 0 && aUp !== bUp) {
+        return aUp - bUp;
+      }
+      return a.ts - b.ts;
+    })
     .slice(-MAX_BATCH_SAMPLES);
 
   if (sorted.length === 0) {
@@ -97,13 +107,19 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   const dedupCursor =
     server.last_sample_ts && server.last_sample_ts > 0 ? server.last_sample_ts : server.last_seen_at;
   const latestIncoming = sorted[sorted.length - 1];
+  const serverBootId = (server.boot_id || "").trim();
   const incomingBootId = (latestIncoming.boot_id || "").trim();
+  const sameBootAsServer = Boolean(serverBootId) && Boolean(incomingBootId) && serverBootId === incomingBootId;
   const bootChangedRollback =
-    Boolean(server.boot_id) && Boolean(incomingBootId) && incomingBootId !== server.boot_id;
+    Boolean(serverBootId) && Boolean(incomingBootId) && incomingBootId !== serverBootId;
+  const latestIncomingUptime = Number.isFinite(latestIncoming.uptime_sec)
+    ? Math.max(0, Math.floor(latestIncoming.uptime_sec))
+    : 0;
+  const serverUptime = Math.max(0, Math.floor(server.uptime_sec || 0));
+  const monotonicUptimeAdvanced =
+    sameBootAsServer && serverUptime > 0 && latestIncomingUptime > serverUptime;
   const monotonicUptimeOk =
-    !server.uptime_sec ||
-    !latestIncoming.uptime_sec ||
-    latestIncoming.uptime_sec >= server.uptime_sec;
+    !serverUptime || !latestIncomingUptime || latestIncomingUptime >= serverUptime;
   const storedFutureCursor = dedupCursor > nowSec + 120 && latestIncoming.ts <= nowSec + 120;
 
   // Detect VPS NTP/RTC clock rollback or reboot-induced clock jump so the node never gets stuck in zombie-offline state
@@ -112,9 +128,24 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     latestIncoming.ts <= dedupCursor &&
     (bootChangedRollback ||
       storedFutureCursor ||
+      monotonicUptimeAdvanced ||
       (latestIncoming.ts < dedupCursor - 90 && monotonicUptimeOk));
 
-  const fresh = isClockRollback ? sorted : sorted.filter((s) => s.ts > dedupCursor);
+  const fresh = isClockRollback
+    ? sorted.filter((s) => {
+        const sBoot = (s.boot_id || "").trim();
+        const sUp = Number.isFinite(s.uptime_sec) ? Math.max(0, Math.floor(s.uptime_sec)) : 0;
+        if (serverBootId && sBoot === serverBootId && serverUptime > 0 && sUp > 0) {
+          return sUp > serverUptime;
+        }
+        return true;
+      })
+    : sorted.filter((s) => {
+        if (s.ts > dedupCursor) return true;
+        const sBoot = (s.boot_id || "").trim();
+        const sUp = Number.isFinite(s.uptime_sec) ? Math.max(0, Math.floor(s.uptime_sec)) : 0;
+        return Boolean(serverBootId && sBoot === serverBootId && serverUptime > 0 && sUp > serverUptime);
+      });
   if (fresh.length === 0) {
     // Authentic duplicate retransmission still proves agent liveness; keep last_seen_at fresh
     if (server.status === "offline") {
@@ -151,6 +182,9 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         notifyChannel = alertRes.channel;
         if (alertRes.sent) {
           notifiedFlag = 1;
+          if (alertRes.error) {
+            detailMsg += `（${alertRes.error}）`;
+          }
         } else if (alertRes.channel === "disabled") {
           notifiedFlag = 0;
           detailMsg += "（全局告警推送已关闭，恢复事件静默归档）";
@@ -201,6 +235,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   let curRawRx = server.last_raw_rx_bytes;
   let curRawTx = server.last_raw_tx_bytes;
   let curLastSampleTs = dedupCursor;
+  let curUptimeSec = serverUptime;
   let curDetectedNic = (server.detected_nic || "").trim();
 
   let cycleKey = server.current_cycle_key;
@@ -230,12 +265,16 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   }
 
   const rawRows: RawRowValues[] = [];
+  const rawRowByTs = new Map<number, RawRowValues>();
   let rebootDetected = false;
   let newBootIdForLog = "";
   let nicChangeLog: { from: string; to: string } | null = null;
 
   for (const pt of fresh) {
     const sampleRawTs = pt.ts;
+    const sampleUptimeSec = Number.isFinite(pt.uptime_sec)
+      ? Math.max(0, Math.floor(pt.uptime_sec))
+      : 0;
     const alignedTs = Math.min(maxAllowedTs, Math.max(1, sampleRawTs + clockShiftSec));
 
     // Check billing cycle rollover at aligned UTC sample timestamp
@@ -257,7 +296,9 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       pt.rx_total_bytes,
       pt.tx_total_bytes,
       curDetectedNic,
-      sampleNic
+      sampleNic,
+      curUptimeSec,
+      sampleUptimeSec
     );
 
     if (delta.nicChanged) {
@@ -273,24 +314,27 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     const rxRate =
       pt.rx_rate_bps !== undefined && Number.isFinite(pt.rx_rate_bps)
         ? Math.max(0, Math.floor(pt.rx_rate_bps))
-        : delta.firstBaseline
+        : delta.firstBaseline || delta.outOfOrder
           ? 0
           : Math.floor(delta.rxDelta / dt);
     const txRate =
       pt.tx_rate_bps !== undefined && Number.isFinite(pt.tx_rate_bps)
         ? Math.max(0, Math.floor(pt.tx_rate_bps))
-        : delta.firstBaseline
+        : delta.firstBaseline || delta.outOfOrder
           ? 0
           : Math.floor(delta.txDelta / dt);
 
     cycleRx += delta.rxDelta;
     cycleTx += delta.txDelta;
 
-    if (pt.boot_id) curBootId = pt.boot_id.trim();
-    if (sampleNic) curDetectedNic = sampleNic;
-    curRawRx = Math.max(0, Math.floor(pt.rx_total_bytes || 0));
-    curRawTx = Math.max(0, Math.floor(pt.tx_total_bytes || 0));
-    curLastSampleTs = sampleRawTs;
+    if (!delta.outOfOrder) {
+      if (pt.boot_id) curBootId = pt.boot_id.trim();
+      if (sampleNic) curDetectedNic = sampleNic;
+      curRawRx = Math.max(0, Math.floor(pt.rx_total_bytes || 0));
+      curRawTx = Math.max(0, Math.floor(pt.tx_total_bytes || 0));
+      curLastSampleTs = sampleRawTs;
+      if (sampleUptimeSec > 0) curUptimeSec = sampleUptimeSec;
+    }
 
     const cpuPct = clampPct(pt.cpu_pct);
     const memTotal = Math.max(1, Math.floor(pt.mem_total_bytes || 1));
@@ -306,20 +350,20 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     const diskPct = clampPct((diskUsed / diskTotal) * 100);
 
     const load1Val = Math.max(0, Math.round((pt.load_1 || 0) * 100) / 100);
-    const prevRaw = rawRows.length > 0 ? rawRows[rawRows.length - 1] : null;
-    if (prevRaw && prevRaw.ts === alignedTs) {
-      // Merge colliding aligned timestamps (e.g. clamped fast-clock batch) so byte deltas are never overwritten
-      prevRaw.cpuPct = cpuPct;
-      prevRaw.load1 = load1Val;
-      prevRaw.memPct = memPct;
-      prevRaw.swapPct = swapPct;
-      prevRaw.diskPct = diskPct;
-      prevRaw.rxRate = Math.max(prevRaw.rxRate, rxRate);
-      prevRaw.txRate = Math.max(prevRaw.txRate, txRate);
-      prevRaw.rxDelta += delta.rxDelta;
-      prevRaw.txDelta += delta.txDelta;
+    const existingRaw = rawRowByTs.get(alignedTs);
+    if (existingRaw) {
+      // Merge colliding aligned timestamps (adjacent or non-adjacent after NTP rollback) so byte deltas are never overwritten
+      existingRaw.cpuPct = cpuPct;
+      existingRaw.load1 = load1Val;
+      existingRaw.memPct = memPct;
+      existingRaw.swapPct = swapPct;
+      existingRaw.diskPct = diskPct;
+      existingRaw.rxRate = Math.max(existingRaw.rxRate, rxRate);
+      existingRaw.txRate = Math.max(existingRaw.txRate, txRate);
+      existingRaw.rxDelta += delta.rxDelta;
+      existingRaw.txDelta += delta.txDelta;
     } else {
-      rawRows.push({
+      const row: RawRowValues = {
         ts: alignedTs,
         cpuPct,
         load1: load1Val,
@@ -330,7 +374,9 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         txRate,
         rxDelta: delta.rxDelta,
         txDelta: delta.txDelta,
-      });
+      };
+      rawRows.push(row);
+      rawRowByTs.set(alignedTs, row);
     }
 
     sparkline.push({
@@ -393,7 +439,11 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   const quotaBytes = Math.max(1, server.monthly_quota_gb * GB_BYTES);
   const billableBytes = computeBillableBytes(cycleRx, cycleTx, server.billing_mode);
   const quotaPct = (billableBytes / quotaBytes) * 100;
-  const cooldownSec = Math.max(60, Number(env.ALERT_COOLDOWN_MINUTES || "30") * 60);
+  const parsedCooldownMin = Number((env.ALERT_COOLDOWN_MINUTES || "").trim() || "30");
+  const cooldownSec = Math.max(
+    60,
+    (Number.isFinite(parsedCooldownMin) && parsedCooldownMin > 0 ? parsedCooldownMin : 30) * 60
+  );
   const inRetryCooldown =
     (server.last_alert_at || 0) > 0 && nowSec - server.last_alert_at < cooldownSec;
   let triggeredTrafficThreshold: 80 | 95 | null = null;
@@ -466,7 +516,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       reportedAgentVersion,
       reportedAgentVersion,
       curBootId,
-      Math.max(0, Math.floor(latest.uptime_sec || 0)),
+      curUptimeSec,
       latestRaw.cpuPct,
       latestRaw.load1,
       Math.max(0, Math.round((latest.load_5 || 0) * 100) / 100),
@@ -571,6 +621,9 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       notifyChannel = alertRes.channel;
       if (alertRes.sent) {
         notifiedFlag = 1;
+        if (alertRes.error) {
+          detailMsg += `（${alertRes.error}）`;
+        }
       } else if (alertRes.channel === "disabled") {
         notifiedFlag = 0;
         detailMsg += "（全局告警推送已关闭，恢复事件静默归档）";
@@ -624,7 +677,11 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     let detailMsg = `本账单周期已消耗 ${usedGB} / ${server.monthly_quota_gb} GB (${pctStr}%)，距每月 ${server.billing_reset_day} 日重置还有 ${leftDays} 天。`;
     if (isDisabled) {
       detailMsg += "（全局告警推送已关闭，静默归档）";
-    } else if (!alertRes.sent) {
+    } else if (alertRes.sent) {
+      if (alertRes.error) {
+        detailMsg += `（${alertRes.error}）`;
+      }
+    } else {
       console.error(`[QuietPulse Alert Error][traffic][${server.id}]`, alertRes.error);
       detailMsg += `（投递失败原因: ${alertRes.error || "未知错误"}；将在冷却后自动重试）`;
     }

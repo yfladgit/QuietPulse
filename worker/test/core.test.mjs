@@ -46,6 +46,7 @@ const MIGRATION_0001 = readFileSync(resolve(root, "migrations/0001_init.sql"), "
 const MIGRATION_0002 = readFileSync(resolve(root, "migrations/0002_reliability.sql"), "utf-8");
 const MIGRATION_0003 = readFileSync(resolve(root, "migrations/0003_host_specs.sql"), "utf-8");
 const MIGRATION_0004 = readFileSync(resolve(root, "migrations/0004_optimize_d1_indexes.sql"), "utf-8");
+const MIGRATION_0005 = readFileSync(resolve(root, "migrations/0005_drop_unused_events_index.sql"), "utf-8");
 
 /**
  * Lightweight D1-compatible adapter over Node's built-in SQLite (`node:sqlite`)
@@ -57,6 +58,7 @@ function createTestD1(queryLog = null) {
   db.exec(MIGRATION_0002);
   db.exec(MIGRATION_0003);
   db.exec(MIGRATION_0004);
+  db.exec(MIGRATION_0005);
 
   function makeStatement(sql, params = []) {
     return {
@@ -1589,4 +1591,644 @@ test("Web UI DOM integrity: every static ID and querySelector/querySelectorAll s
       `selector "${sel}" matched only ${count} element(s) in index.html (expected >= ${matcher.min})`
     );
   }
+
+  // 3. WAI-ARIA regression check: node cards must NOT put role="button" on <article> wrapping nested <button>s
+  assert.ok(
+    !/<article\b[^>]*class="qp-node-card"[^>]*role="button"/.test(appSrc),
+    'qp-node-card <article> must not declare role="button" around nested interactive <button> controls'
+  );
+});
+
+test("Audit P0-2: tgApiBase cannot exfiltrate existing panel token or hijack Worker Secret TG_BOT_TOKEN", async () => {
+  const db = createTestD1();
+  const envToken = "999111222:AAH_worker_secret_tg_token_0001";
+  const panelToken = "123456789:AAH_panel_vault_tg_token_0002";
+  const env = {
+    DB: db,
+    SESSION_SECRET: "audit-vault-secret-key-0123456789",
+    ADMIN_PASSWORD: "audit-admin-password",
+    ALERT_EMAIL_PROVIDER: "none",
+    TG_BOT_TOKEN: envToken,
+    TG_CHAT_ID: "-100111222333",
+  };
+
+  // 1. Panel CANNOT set custom tgApiBase when only Worker Secret TG_BOT_TOKEN is configured (no panel token)
+  const hijackEnvResp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        telegramEnabled: true,
+        tgApiBase: "https://attacker.example.com",
+      }),
+    }),
+    env
+  );
+  assert.equal(hijackEnvResp.status, 400);
+
+  // 2. Even if a legacy D1 record has a custom tgApiBase while tgTokenSource === "env", dispatchAlert ignores it
+  await db
+    .prepare("INSERT OR REPLACE INTO kv_meta (key, value, updated_at) VALUES ('notify_settings', ?, ?)")
+    .bind(
+      JSON.stringify({
+        provider: "none",
+        emailFrom: "pulse@example.com",
+        emailTo: "",
+        enabled: true,
+        wecomEnabled: false,
+        telegramEnabled: true,
+        tgChatId: "",
+        tgApiBase: "https://legacy-attacker.example.com",
+      }),
+      Math.floor(Date.now() / 1000)
+    )
+    .run();
+
+  const calledUrls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calledUrls.push({ url: String(url), redirect: init?.redirect });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  try {
+    const res = await notify.dispatchAlert(
+      env,
+      {
+        serverId: "sec-01",
+        serverName: "Sec Node",
+        severity: "info",
+        subject: "test",
+        summary: "test",
+        details: [],
+        occurredAtSec: 1797678000,
+      },
+      true
+    );
+    assert.equal(res.sent, true);
+    assert.equal(calledUrls.length, 1);
+    assert.equal(calledUrls[0].url, `https://api.telegram.org/bot${envToken}/sendMessage`);
+    assert.equal(calledUrls[0].redirect, "manual");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 3. Save panel token + proxy A -> changing to proxy B WITHOUT re-submitting tgBotToken MUST fail (400)
+  const saveA = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        provider: "none",
+        telegramEnabled: true,
+        tgBotToken: panelToken,
+        tgChatId: "-100888777666",
+        tgApiBase: "https://proxy-a.example.com",
+      }),
+    }),
+    env
+  );
+  assert.equal(saveA.status, 200);
+
+  const redirectAttempt = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        tgApiBase: "https://attacker.example.com",
+        tgBotToken: "",
+      }),
+    }),
+    env
+  );
+  assert.equal(redirectAttempt.status, 400);
+
+  // 4. Resetting back to official Telegram API ("" or "https://api.telegram.org") without re-entering token IS allowed
+  const resetOfficial = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        tgApiBase: "https://api.telegram.org",
+      }),
+    }),
+    env
+  );
+  assert.equal(resetOfficial.status, 200);
+  const resetJson = await resetOfficial.json();
+  assert.equal(resetJson.notify.tgApiBase, "");
+  assert.equal(resetJson.bindings.tg_token_source, "panel");
+
+  // 5. Updating to proxy B WITH a fresh token succeeds; clearing panel token auto-clears panel tgApiBase
+  const saveB = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        tgBotToken: panelToken,
+        tgApiBase: "https://proxy-b.example.com",
+      }),
+    }),
+    env
+  );
+  assert.equal(saveB.status, 200);
+
+  const clearTok = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({ clearTgBotToken: true }),
+    }),
+    env
+  );
+  assert.equal(clearTok.status, 200);
+  const clearTokJson = await clearTok.json();
+  assert.equal(clearTokJson.notify.tgApiBase, "");
+  assert.equal(clearTokJson.bindings.tg_token_source, "env");
+  assert.equal(clearTokJson.bindings.tg_api_base_source, "default");
+});
+
+test("Audit P0-3: offline backfill with NTP wall-clock rollback preserves monotonic order and prevents phantom 500GB spikes", async () => {
+  const db = createTestD1();
+  const env = { DB: db, ALERT_EMAIL_PROVIDER: "console" };
+  const GB = 1024 ** 3;
+  const MB = 1024 ** 2;
+
+  // Direct unit test: same boot_id + non-increasing uptime_sec with lower counter is outOfOrder (zero delta, no reboot)
+  const ooo = billing.computeMonotonicDelta(
+    "boot-long",
+    500 * GB + 30 * MB,
+    100 * GB + 20 * MB,
+    1700000000,
+    "boot-long",
+    500 * GB + 10 * MB,
+    100 * GB + 10 * MB,
+    "eth0",
+    "eth0",
+    2_000_220,
+    2_000_100
+  );
+  assert.equal(ooo.outOfOrder, true);
+  assert.equal(ooo.rebooted, false);
+  assert.equal(ooo.rxDelta, 0);
+  assert.equal(ooo.txDelta, 0);
+
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "CN-NTP-Buffer",
+          region_code: "CN",
+          is_domestic: true,
+          monthly_quota_gb: 200,
+        }),
+      }),
+      env
+    )
+  ).json();
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  // Seed baseline: long-running VPS with 500 GB cumulative kernel counter
+  await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cr.token}` },
+      body: JSON.stringify({
+        samples: [
+          {
+            ts: nowSec - 300,
+            boot_id: "boot-long-1",
+            uptime_sec: 2_000_000,
+            cpu_pct: 5,
+            load_1: 0.1,
+            mem_used_bytes: 100,
+            mem_total_bytes: 1000,
+            disk_used_bytes: 100,
+            disk_total_bytes: 1000,
+            rx_total_bytes: 500 * GB,
+            tx_total_bytes: 100 * GB,
+            nic: "eth0",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+
+  // Offline buffer collects pt1 (ts=now-180), pt2 (ts=now-120), then NTP rolls wall clock back 90s -> pt3 (ts=now-150)
+  // Previously sorting only by `ts` placed pt3 BEFORE pt2, causing rxWrapped -> +500 GB phantom spike & false reboot/traffic alerts!
+  const batchResp = await (
+    await ingest.handleAgentReport(
+      new Request("https://pulse.example.com/api/v1/report", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cr.token}` },
+        body: JSON.stringify({
+          samples: [
+            {
+              ts: nowSec - 180,
+              boot_id: "boot-long-1",
+              uptime_sec: 2_000_120,
+              cpu_pct: 6,
+              load_1: 0.2,
+              mem_used_bytes: 100,
+              mem_total_bytes: 1000,
+              disk_used_bytes: 100,
+              disk_total_bytes: 1000,
+              rx_total_bytes: 500 * GB + 10 * MB,
+              tx_total_bytes: 100 * GB + 5 * MB,
+              nic: "eth0",
+            },
+            {
+              ts: nowSec - 120,
+              boot_id: "boot-long-1",
+              uptime_sec: 2_000_180,
+              cpu_pct: 7,
+              load_1: 0.2,
+              mem_used_bytes: 100,
+              mem_total_bytes: 1000,
+              disk_used_bytes: 100,
+              disk_total_bytes: 1000,
+              rx_total_bytes: 500 * GB + 20 * MB,
+              tx_total_bytes: 100 * GB + 10 * MB,
+              nic: "eth0",
+            },
+            {
+              ts: nowSec - 150, // Wall clock stepped backward after NTP sync, but uptime_sec is strictly greater!
+              boot_id: "boot-long-1",
+              uptime_sec: 2_000_240,
+              cpu_pct: 8,
+              load_1: 0.3,
+              mem_used_bytes: 100,
+              mem_total_bytes: 1000,
+              disk_used_bytes: 100,
+              disk_total_bytes: 1000,
+              rx_total_bytes: 500 * GB + 30 * MB,
+              tx_total_bytes: 100 * GB + 15 * MB,
+              nic: "eth0",
+            },
+          ],
+        }),
+      }),
+      env
+    )
+  ).json();
+  assert.equal(batchResp.accepted, 3);
+
+  const srv = await db.prepare("SELECT * FROM servers WHERE id = ?").bind(cr.id).first();
+  assert.equal(srv.cycle_rx_bytes, 30 * MB);
+  assert.equal(srv.cycle_tx_bytes, 15 * MB);
+  assert.equal(srv.traffic_alert_level, 0);
+  assert.equal(srv.uptime_sec, 2_000_240);
+
+  const falseEvents = await db
+    .prepare("SELECT category FROM events WHERE server_id = ? AND category IN ('reboot', 'traffic')")
+    .bind(cr.id)
+    .all();
+  assert.equal(falseEvents.results.length, 0);
+
+  // Small 40s NTP rollback (ts <= dedupCursor) with strictly greater uptime_sec MUST still be accepted cleanly
+  const smallStepResp = await (
+    await ingest.handleAgentReport(
+      new Request("https://pulse.example.com/api/v1/report", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cr.token}` },
+        body: JSON.stringify({
+          samples: [
+            {
+              ts: nowSec - 190, // 40s earlier than last_sample_ts (nowSec - 150)
+              boot_id: "boot-long-1",
+              uptime_sec: 2_000_300,
+              cpu_pct: 9,
+              load_1: 0.2,
+              mem_used_bytes: 100,
+              mem_total_bytes: 1000,
+              disk_used_bytes: 100,
+              disk_total_bytes: 1000,
+              rx_total_bytes: 500 * GB + 35 * MB,
+              tx_total_bytes: 100 * GB + 18 * MB,
+              nic: "eth0",
+            },
+          ],
+        }),
+      }),
+      env
+    )
+  ).json();
+  assert.equal(smallStepResp.accepted, 1);
+  const srv2 = await db.prepare("SELECT cycle_rx_bytes, cycle_tx_bytes FROM servers WHERE id = ?").bind(cr.id).first();
+  assert.equal(srv2.cycle_rx_bytes, 35 * MB);
+  assert.equal(srv2.cycle_tx_bytes, 18 * MB);
+});
+
+test("Audit P1-2, P1-3 & P2-4: non-2xx secret redaction (across slice boundary), partial failure event persistence, expiry wording, and 0005 index drop", async () => {
+  const db = createTestD1();
+  const tgSecret = "123456789:AAH_proxy_echoed_secret_token_9z8y";
+  const wecomKey = "wecom-proxy-echoed-key-778899";
+  const resendKey = "re_super_secret_api_key_556677";
+
+  // Verify 0005_drop_unused_events_index.sql dropped idx_events_srv_ts while keeping idx_events_ts & idx_events_cat_ts
+  const evIdxs = db.raw
+    .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events'")
+    .all()
+    .map((r) => r.name);
+  assert.ok(!evIdxs.includes("idx_events_srv_ts"), "idx_events_srv_ts should be dropped by migration 0005");
+  assert.ok(evIdxs.includes("idx_events_ts"));
+  assert.ok(evIdxs.includes("idx_events_cat_ts"));
+
+  const env = {
+    DB: db,
+    ALERT_EMAIL_PROVIDER: "console",
+    WECOM_WEBHOOK_URL: `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=${wecomKey}`,
+    TG_BOT_TOKEN: tgSecret,
+    TG_CHAT_ID: "-100999888",
+    TG_API_BASE: "https://tg-proxy.example.com",
+    RESEND_API_KEY: resendKey,
+  };
+
+  // Enable console + WeCom + Telegram simultaneously
+  await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: true,
+        provider: "console",
+        wecomEnabled: true,
+        telegramEnabled: true,
+      }),
+    }),
+    env
+  );
+
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Partial-Fail-Node",
+          region_code: "JP",
+          offline_threshold_sec: 180,
+          monthly_quota_gb: 10,
+        }),
+      }),
+      env
+    )
+  ).json();
+
+  const origFetch = globalThis.fetch;
+  // Simulate reverse proxy echoing full secret URL across the 140-char truncation boundary on HTTP 404/502!
+  const longPad = "x".repeat(120);
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("tg-proxy.example.com")) {
+      return new Response(`${longPad} Cannot POST /bot${tgSecret}/sendMessage`, { status: 404 });
+    }
+    if (u.includes("qyapi.weixin.qq.com")) {
+      return new Response(`${longPad} upstream error key=${wecomKey}`, { status: 502 });
+    }
+    return new Response(`invalid bearer ${resendKey}`, { status: 401 });
+  };
+
+  try {
+    // 1. Trigger real offline alert via Cron (console succeeds, WeCom & TG fail -> partial failure)
+    const nowSec = Math.floor(Date.now() / 1000);
+    await db
+      .prepare("UPDATE servers SET status = 'online', last_seen_at = ?, last_alert_at = 0 WHERE id = ?")
+      .bind(nowSec - 600, cr.id)
+      .run();
+    await cron.runScheduledTasks(env, nowSec * 1000);
+
+    const offEv = await db
+      .prepare("SELECT detail, notified, notify_channel FROM events WHERE server_id = ? AND category = 'offline' ORDER BY id DESC LIMIT 1")
+      .bind(cr.id)
+      .first();
+    assert.equal(offEv.notified, 1);
+    assert.equal(offEv.notify_channel, "console");
+    assert.ok(offEv.detail.includes("部分通道失败"), "partial failure reason must be persisted into events.detail");
+    assert.ok(!offEv.detail.includes(tgSecret), "TG token must NEVER leak in non-2xx error detail");
+    assert.ok(!offEv.detail.includes("AAH_proxy_echoed"), "TG token prefix across 140-char slice must NEVER leak");
+    assert.ok(!offEv.detail.includes(wecomKey), "WeCom key must NEVER leak in non-2xx error detail");
+
+    // 2. Trigger real recovery + traffic 95% alert via ingest (both must record partial failure & stay redacted)
+    const GB = 1024 ** 3;
+    await db
+      .prepare("UPDATE servers SET last_alert_at = 0, last_sample_ts = ?, last_raw_rx_bytes = 0, last_raw_tx_bytes = 0, boot_id = 'b1', detected_nic = 'eth0' WHERE id = ?")
+      .bind(nowSec - 600, cr.id)
+      .run();
+    await ingest.handleAgentReport(
+      new Request("https://pulse.example.com/api/v1/report", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cr.token}` },
+        body: JSON.stringify({
+          samples: [
+            {
+              ts: nowSec,
+              boot_id: "b1",
+              uptime_sec: 1000,
+              cpu_pct: 10,
+              load_1: 0.2,
+              mem_used_bytes: 100,
+              mem_total_bytes: 1000,
+              disk_used_bytes: 100,
+              disk_total_bytes: 1000,
+              rx_total_bytes: 5 * GB,
+              tx_total_bytes: 5 * GB,
+              nic: "eth0",
+            },
+          ],
+        }),
+      }),
+      env
+    );
+
+    const recEv = await db
+      .prepare("SELECT detail FROM events WHERE server_id = ? AND category = 'recovery' ORDER BY id DESC LIMIT 1")
+      .bind(cr.id)
+      .first();
+    assert.ok(recEv.detail.includes("部分通道失败"));
+    assert.ok(!recEv.detail.includes(tgSecret));
+
+    const trafficEv = await db
+      .prepare("SELECT detail FROM events WHERE server_id = ? AND category = 'traffic' ORDER BY id DESC LIMIT 1")
+      .bind(cr.id)
+      .first();
+    assert.ok(trafficEv.detail.includes("部分通道失败"));
+    assert.ok(!trafficEv.detail.includes(wecomKey));
+
+    // 3. Expiry reminder wording for daysLeft === 0 ("今日到期") and daysLeft === -1 ("已逾期 1 天")
+    const dayAt10ShanghaiSec = Math.floor(Date.UTC(2026, 11, 20, 2, 0, 0) / 1000); // 2026-12-20 10:00 UTC+8
+    await db
+      .prepare("UPDATE servers SET expiry_date = '2026-12-20', expiry_alert_level = 0 WHERE id = ?")
+      .bind(cr.id)
+      .run();
+    await db.prepare("DELETE FROM kv_meta WHERE key = 'last_daily_maint'").run();
+    await cron.runScheduledTasks(env, dayAt10ShanghaiSec * 1000);
+
+    const todayExpEv = await db
+      .prepare("SELECT title, detail FROM events WHERE server_id = ? AND category = 'expiry' ORDER BY id DESC LIMIT 1")
+      .bind(cr.id)
+      .first();
+    assert.ok(todayExpEv.title.includes("今日到期"), `unexpected today expiry title: ${todayExpEv.title}`);
+    assert.ok(todayExpEv.detail.includes("部分通道失败"));
+
+    // Simulate next-day retry (daysLeft === -1)
+    await db
+      .prepare("UPDATE servers SET expiry_date = '2026-12-19', expiry_alert_level = 0 WHERE id = ?")
+      .bind(cr.id)
+      .run();
+    await db.prepare("DELETE FROM kv_meta WHERE key = 'last_daily_maint'").run();
+    await cron.runScheduledTasks(env, dayAt10ShanghaiSec * 1000);
+
+    const overdueEv = await db
+      .prepare("SELECT title FROM events WHERE server_id = ? AND category = 'expiry' ORDER BY id DESC LIMIT 1")
+      .bind(cr.id)
+      .first();
+    assert.ok(overdueEv.title.includes("已逾期 1 天"), `unexpected overdue expiry title: ${overdueEv.title}`);
+    assert.ok(!overdueEv.title.includes("-1"));
+
+    // 4. Resend non-2xx API key redaction check
+    const resendEnv = { ...env, ALERT_EMAIL_PROVIDER: "resend", ALERT_EMAIL_TO: "ops@example.com" };
+    await api.handlePutSettings(
+      new Request("https://pulse.example.com/api/v1/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: true,
+          provider: "resend",
+          emailFrom: "pulse@example.com",
+          emailTo: "ops@example.com",
+          wecomEnabled: false,
+          telegramEnabled: false,
+        }),
+      }),
+      resendEnv
+    );
+    const resendRes = await notify.dispatchAlert(
+      resendEnv,
+      {
+        serverId: cr.id,
+        serverName: "Resend Test",
+        severity: "info",
+        subject: "test",
+        summary: "test",
+        details: [],
+        occurredAtSec: nowSec,
+      },
+      true
+    );
+    assert.equal(resendRes.sent, false);
+    assert.ok(!resendRes.error.includes(resendKey), "Resend API key must be redacted from non-2xx responses");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Audit P1-5, P1-6 & P2-3: multi-cookie auth, NaN TTL/cooldown fallback, IPv6 /64 rate limit, pure-IM email bypass, and installer hardening", async () => {
+  auth.resetLoginRateLimiterForTest();
+
+  // 1. Invalid SESSION_TTL_HOURS ("720h") must NOT produce NaN cookie deadlock
+  const nanEnv = { ADMIN_PASSWORD: "strong-password-123", SESSION_TTL_HOURS: "720h" };
+  const { cookie, expiresAt } = await auth.createSessionCookie(nanEnv, true);
+  assert.ok(Number.isFinite(expiresAt) && expiresAt > Math.floor(Date.now() / 1000));
+  assert.ok(!cookie.includes("NaN"), `cookie must not contain NaN: ${cookie}`);
+  assert.ok(cookie.includes("Max-Age=2592000"));
+
+  // 2. Duplicate qp_session cookie (e.g. sibling subdomain planting bogus cookie first) must not shadow valid session
+  const validPair = cookie.split(";")[0];
+  const shadowedReq = new Request("https://pulse.example.com/api/v1/overview", {
+    headers: { Cookie: `qp_session=bogus.1.deadbeef; other=1; ${validPair}` },
+  });
+  assert.equal(await auth.isAdminAuthenticated(shadowedReq, nanEnv), true);
+
+  // 3. IPv6 /64 normalization: 5 failures from distinct host suffixes in same /64 lock the 6th suffix in same /64
+  for (let i = 1; i <= 5; i++) {
+    const req = new Request("https://pulse.example.com/api/v1/auth/login", {
+      method: "POST",
+      headers: {
+        Origin: "https://pulse.example.com",
+        "CF-Connecting-IP": `2001:db8:cafe:1234::${i.toString(16)}`,
+      },
+      body: JSON.stringify({ password: "wrong" }),
+    });
+    const r = await workerEntry.fetch(req, { ...nanEnv, DB: createTestD1() });
+    assert.equal(r.status, i < 5 ? 401 : 429);
+  }
+  // 6th suffix in the SAME /64 is immediately blocked (429)
+  const samePrefixReq = new Request("https://pulse.example.com/api/v1/auth/login", {
+    method: "POST",
+    headers: {
+      Origin: "https://pulse.example.com",
+      "CF-Connecting-IP": "2001:db8:cafe:1234:abcd:ef01:2345:6789",
+    },
+    body: JSON.stringify({ password: "strong-password-123" }),
+  });
+  assert.equal((await workerEntry.fetch(samePrefixReq, { ...nanEnv, DB: createTestD1() })).status, 429);
+
+  // Different /64 prefix is unaffected
+  const otherPrefixReq = new Request("https://pulse.example.com/api/v1/auth/login", {
+    method: "POST",
+    headers: {
+      Origin: "https://pulse.example.com",
+      "CF-Connecting-IP": "2001:db8:cafe:5678::1",
+    },
+    body: JSON.stringify({ password: "strong-password-123" }),
+  });
+  assert.equal((await workerEntry.fetch(otherPrefixReq, { ...nanEnv, DB: createTestD1() })).status, 200);
+  auth.resetLoginRateLimiterForTest();
+
+  // 4. Invalid ALERT_COOLDOWN_MINUTES ("30m") falls back safely (does not freeze alerts with NaN)
+  const db = createTestD1();
+  const coolEnv = { DB: db, ALERT_EMAIL_PROVIDER: "console", ALERT_COOLDOWN_MINUTES: "30m" };
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({ name: "Cool-NaN-Node", offline_threshold_sec: 180 }),
+      }),
+      coolEnv
+    )
+  ).json();
+  const nowSec = Math.floor(Date.now() / 1000);
+  await db
+    .prepare("UPDATE servers SET status = 'online', last_seen_at = ?, last_alert_at = 0 WHERE id = ?")
+    .bind(nowSec - 600, cr.id)
+    .run();
+  await cron.runScheduledTasks(coolEnv, nowSec * 1000);
+  const coolEv = await db
+    .prepare("SELECT notified FROM events WHERE server_id = ? AND category = 'offline' ORDER BY id DESC LIMIT 1")
+    .bind(cr.id)
+    .first();
+  assert.equal(coolEv.notified, 1);
+
+  // 5. Pure-IM mode (provider="none") does NOT fail on stale malformed email strings while email modes still reject
+  const pureImOk = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        provider: "none",
+        emailTo: "half-typed@",
+        wecomEnabled: false,
+        telegramEnabled: false,
+      }),
+    }),
+    coolEnv
+  );
+  assert.equal(pureImOk.status, 200);
+
+  const emailBad = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        provider: "resend",
+        emailTo: "half-typed@",
+      }),
+    }),
+    coolEnv
+  );
+  assert.equal(emailBad.status, 400);
+
+  // 6. Installer hardening: Cache-Control: no-store, --binary missing file fails fast, /usr/local/bin created, URL injection rejected
+  const scriptResp = await workerEntry.fetch(new Request("https://pulse.example.com/install-agent.sh"), {
+    DB: db,
+    AGENT_RELEASE_BASE_URL: 'https://evil.example.com/$(id)"',
+  });
+  assert.equal(scriptResp.status, 200);
+  assert.equal(scriptResp.headers.get("Cache-Control"), "no-store");
+  const scriptText = await scriptResp.text();
+  assert.ok(scriptText.includes('RELEASE_BASE="https://pulse.example.com/releases"'));
+  assert.ok(!scriptText.includes("$(id)"));
+  assert.ok(scriptText.includes("install -d -m 0755 /usr/local/bin"));
+  assert.ok(scriptText.includes("--binary file not found"));
 });

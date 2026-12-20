@@ -1,6 +1,6 @@
 # QuietPulse 部署与运维排障手册（小白 & AI 实施版）
 
-> **适用版本**：QuietPulse Worker `v1.2.1`（D1 Migrations `0001`–`0004`） / Go Agent `v1.2.1`  
+> **适用版本**：QuietPulse Worker `v1.2.1`（D1 Migrations `0001`–`0005`） / Go Agent `v1.2.1`  
 > **适用对象**：零基础运维小白（按步骤复制执行即可） & 接手本项目的 AI Coding Agent（附机器可执行规范、约束红线与验收断言）  
 > **文档范围**：覆盖从 0 到 1 部署、节点接入/升级/轮换/卸载、日常发版与备份回滚、12 类高频故障排查与速查命令。  
 > **安全声明**：本文档不含任何密码、Token、私钥、真实域名或个人邮箱；首次部署前请先执行 `cp worker/wrangler.example.jsonc worker/wrangler.jsonc` 并按实际环境替换其中的 `<YOUR_DOMAIN>` / `<YOUR_D1_DATABASE_ID>`（`worker/wrangler.jsonc` 已被 `.gitignore` 忽略，切勿提交个人生产配置）。
@@ -53,6 +53,7 @@
 | `worker/migrations/0002_reliability.sql` | 抗时钟偏移游标 `last_sample_ts` 与离线发信标记 `offline_notified` |
 | `worker/migrations/0003_host_specs.sql` | 主机硬件与运行信息列（`cpu_model`、`virt_type`、`agent_version`、`load_15`） |
 | `worker/migrations/0004_optimize_d1_indexes.sql` | 移除 `metrics_raw`/`metrics_hourly` 冗余时间戳二级索引，D1 稳态日写入直降 ~40% |
+| `worker/migrations/0005_drop_unused_events_index.sql` | 移除 `events` 表闲置的 `idx_events_srv_ts` 二级索引，消除事件写入额外写放大 |
 | `worker/src/index.ts` | Worker 路由入口、同源 CSRF 防护、`Cache-Control: no-store` 安全响应头与 `scheduled` Cron 入口 |
 | `worker/src/auth.ts` | HMAC-SHA256 签名 Cookie 鉴权、内存态 IP 登录防爆破限流、生产 fail-closed 保护 |
 | `worker/src/api.ts` | 管理端 REST API（总览、历史曲线、节点增删改排序、Token 轮换、多通道通知配置、Cron 健康度） |
@@ -65,7 +66,7 @@
 | `worker/web/*` | 模块化前端源码（`index.html`、`styles.css`、`types.ts`、`format.ts`、`charts.ts`、`reorder.ts`、`app.ts`、`tsconfig.json`、`_headers`） |
 | `worker/scripts/build-web.mjs` | 使用 esbuild 将 `worker/web/*` 构建并复制到 `worker/public/` |
 | `worker/public/releases/` | 同源托管的静态 Agent 二进制（`qp-agent-linux-amd64`/`arm64`、`SHA256SUMS.txt`，已被 `.gitignore` 忽略） |
-| `worker/test/core.test.mjs` | 17 项核心单测与 `node:sqlite` 集成测试（加载全部 4 份迁移 SQL） |
+| `worker/test/core.test.mjs` | 23 项核心单测与 `node:sqlite` 集成测试（加载全部 5 份迁移 SQL，含 DOM 选择器完整性校验） |
 | `agent/cmd/qp-agent/main.go` | Go Agent 主程序（无 Keep-Alive 短连接、多优选 IP 故障切换与 DNS 回退、120–180 点内存缓冲） |
 | `agent/internal/collector/collector.go` | Linux 只读采集器（sysfs 网桥/TUN/`uevent` WireGuard/VXLAN 过滤、对齐 `df` 的磁盘口径、硬件规格） |
 | `agent/deploy/qp-agent.service` | 参考 systemd 最小权限沙箱服务单元文件 |
@@ -156,7 +157,7 @@ npx wrangler d1 create quietpulse-db --location apac
 
 > 将终端输出的 `database_id` 填入 `worker/wrangler.jsonc` 的 `d1_databases[0].database_id`。
 
-3. **对远程与本地 D1 执行全部表结构迁移**（当前包含 `0001_init.sql`、`0002_reliability.sql`、`0003_host_specs.sql`、`0004_optimize_d1_indexes.sql`）：
+3. **对远程与本地 D1 执行全部表结构迁移**（当前包含 `0001_init.sql`、`0002_reliability.sql`、`0003_host_specs.sql`、`0004_optimize_d1_indexes.sql`、`0005_drop_unused_events_index.sql`）：
 
 ```powershell
 Set-Location "<PROJECT_DIR>\worker"
@@ -165,7 +166,7 @@ pnpm run db:migrate:remote
 pnpm run db:migrate:local
 ```
 
-> **预期结果**：4 份迁移文件状态全部显示 `✅`。
+> **预期结果**：5 份迁移文件状态全部显示 `✅`。
 
 ### 2.4 配置域名、变量与生产 Secret
 
@@ -234,12 +235,12 @@ npx wrangler secret put RESEND_API_KEY
 支持 **面板加密直配** 与 **Cloudflare Secret** 双轨兼容（面板填入后优先使用；点「清除面板凭证」可一键回退到 Cloudflare Secret），以下三种方式任选其一：
 
 1. **方式 1：直接在 QuietPulse 面板配置（免命令、即改即测，推荐）**
-   1. 登录监控面板 → 进入 **「节点接入与告警配置」** → 右侧「告警通知通道（Notifier）」。
+   1. 登录监控面板 → 进入 **「节点接入与告警配置」** → 切换顶部 **「告警通知通道」** 子标签。
    2. 勾选「企业微信群机器人 Webhook」和/或「Telegram Bot 即时推送」，展开下方凭证配置区填入：
       - 企业微信：官方 Webhook 地址（`https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...`）。
-      - Telegram：向 `@BotFather` 申请的 Bot Token、目标 Chat ID（数字 ID / `-100...` 群组 ID / `@频道名`），以及可选的公网 HTTPS 反代基址。
+      - Telegram：向 `@BotFather` 申请的 Bot Token、目标 Chat ID（数字 ID / `-100...` 群组 ID / `@频道名`），以及可选的公网 HTTPS 反代基址（变更自定义反代基址时需同次填写 Bot Token，防止旧 Token 被重定向外带）。
    3. 点击 **保存通知设置** → **发送测试通知** 即可实时验证。
-   > **安全说明**：Webhook URL 与 Bot Token 由 Worker 基于 `SESSION_SECRET`（未配时回退 `ADMIN_PASSWORD`）派生的 **AES-256-GCM** 密钥加密后存入 D1，接口**只写不回显**（仅展示尾号掩码与来源标记），且后端强制校验企微官方域名并拦截私网/环回 SSRF 地址。建议务必按 2.4 节配置固定的 `SESSION_SECRET`，日后修改 `ADMIN_PASSWORD` 也不会导致面板密文失效。
+   > **安全说明**：Webhook URL 与 Bot Token 由 Worker 基于 `SESSION_SECRET`（未配时回退 `ADMIN_PASSWORD`）派生的 **AES-256-GCM** 密钥加密后存入 D1，接口**只写不回显**（仅展示尾号掩码与来源标记）；后端强制校验企微官方域名、拦截私网/环回 SSRF 地址、禁止重定向跟随，并将环境变量 `TG_BOT_TOKEN` 与面板自定义反代基址严格隔离。建议务必按 2.4 节配置固定的 `SESSION_SECRET`，日后修改 `ADMIN_PASSWORD` 也不会导致面板密文失效。
 
 2. **方式 2：Cloudflare 网页控制台配置 Secret（免命令 / 免 `npx`）**
    1. 登录 `https://dash.cloudflare.com/` → 左侧进入 **Workers & Pages** → 点击 `quietpulse`。
@@ -370,7 +371,7 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- \
 ### 3.2 方式二：手动新建节点接入
 
 1. 面板点击 **「+ 新增服务器」**，填好节点名、地区、计费口径、重置日与到期日并保存。
-2. 面板会自动切到「节点接入与告警配置」并展示带明文独立 Token 的一键命令（明文仅展示一次），复制到目标 VPS 执行即可。
+2. 面板会自动弹出居中的 **「节点部署 / 升级脚本」** 弹窗并展示带明文独立 Token 的一键命令（明文仅展示一次），复制到目标 VPS 执行即可。
 
 #### `install-agent.sh` 支持的全部参数
 
@@ -404,7 +405,7 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- --upgrad
 
 若某台机器的永久 Token 曾在聊天框或日志中明文露出，按以下 3 步收口：
 
-1. 面板 → **「节点接入与告警配置」** → 选中目标节点 → 点击 **「轮换独立 Token」**（旧 Token 立即失效）。
+1. 面板 → 点击对应节点卡片的 **「脚本」**（或进入 **「节点接入与告警配置」→「节点接入与脚本」** 点击 **「部署 / 升级脚本」**）打开居中脚本弹窗 → 点击 **「轮换独立 Token」**（旧 Token 立即失效）。
 2. 点击 **「复制部署命令」**。
 3. 在对应 VPS 上粘贴执行该命令——新版 `install-agent.sh` 会自动更新 `/etc/quietpulse/agent.env` 并执行 `systemctl restart qp-agent.service`。
 4. 1 分钟后在 VPS 执行 `sudo journalctl -u qp-agent -n 10 --no-pager` 确认无 `HTTP 403`，且面板心跳秒数正常刷新。
@@ -544,7 +545,7 @@ Cloudflare D1 免费套餐硬限制：**每日 500 万行读（5M rows read） /
   2. `/api/v1/enroll`
   3. `/install-agent.sh`
   4. `/releases/*`（若二进制同源托管在 Worker 上）
-- [ ] **建议初始化本地 Git 仓库**：在 `<PROJECT_DIR>` 执行 `git init` 做版本控制（`.gitignore` 已屏蔽 `.wrangler/`、`node_modules/`、`worker/public/releases/`、`worker/.dev.vars`）。
+- [ ] **建议初始化本地 Git 仓库**：在 `<PROJECT_DIR>` 执行 `git init` 做版本控制（`.gitignore` 已屏蔽 `.wrangler/`、`node_modules/`、`worker/public/`、`worker/wrangler.jsonc`、`worker/.dev.vars`）。
 
 ---
 
@@ -592,7 +593,7 @@ sudo ls -la /etc/quietpulse/agent.env
 - **排查**：点击节点卡片打开详情弹窗，查看右栏 **「采集网卡」**，或在 D1 查 `detected_nic`：
   - 若看到类似 `eth0,safeline-ce`、`eth0,xxx-br` 等多个网卡名，说明宿主机装了自定义命名的容器/WAF 网桥或 TUN 接口，且 Agent 仍是旧版本 `v1.0`。
 - **修复**：
-  1. 先按 **3.3 节**将主机 Agent 升级到 `v1.2.0`（已内置 Linux sysfs `/bridge` 与 `/tun_flags` 自动排除，覆盖一切自定义网桥与 TUN 接口）。
+  1. 先按 **3.3 节**将主机 Agent 升级到 `v1.2.1`（已内置 Linux sysfs `/bridge`、`/tun_flags` 与 `uevent` 虚拟接口自动排除，覆盖自定义网桥、TUN 与 WireGuard/VXLAN 接口）。
   2. 若仍有双物理网卡（如公网 `eth0` + 内网 `eth1`）只想采公网口，在 `/etc/quietpulse/agent.env` 设置 `QP_IFACE=eth0` 并执行 `sudo systemctl restart qp-agent.service`。
   3. 后端检测到 `detected_nic` 变化会自动静默重设基线（不叠加历史流量），最后在面板「校准当前已用流量」按云商后台对齐一次即可。
 
@@ -622,7 +623,7 @@ sudo ls -la /etc/quietpulse/agent.env
 ### 5.10 详情弹窗里处理器显示「待升级 Agent 获取」或版本为 `v1.0`
 
 - **原因**：该主机运行的是早期 `v1.0` 二进制（只读请求头识别出 `v1.0`，尚未上报 `cpu_model`、`virt_type`、`load_15`）。
-- **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.2.0`，1 分钟内字段全部补齐。
+- **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.2.1`，1 分钟内字段全部补齐。
 
 ### 5.11 30 天 / 90 天历史图表为空，或怀疑 Cron 未执行
 
@@ -663,8 +664,8 @@ sudo ls -la /etc/quietpulse/agent.env
 | `/api/v1/enroll-tokens` | `GET` / `POST` | 会话 Cookie | 查看未核销单次码 / 生成新单次码 |
 | `/api/v1/enroll-tokens/:id` | `DELETE` | 会话 Cookie | 立即作废未使用的单次接入码 |
 | `/api/v1/events?category=all\|offline\|traffic\|expiry` | `GET` | 会话 Cookie | 查询历史事件与告警投递记录 |
-| `/api/v1/settings` | `GET` / `PUT` | 会话 Cookie | 读取/保存告警邮件通道配置 |
-| `/api/v1/notify/test` | `POST` | 会话 Cookie | 手动发送一条测试通知邮件 |
+| `/api/v1/settings` | `GET` / `PUT` | 会话 Cookie | 读取/保存告警通知通道配置（邮件 + 企微/TG 加密凭证）与 Cron 健康度 |
+| `/api/v1/notify/test` | `POST` | 会话 Cookie | 手动触发全通道并行测试通知（邮件 / 企业微信 / Telegram） |
 | `/api/v1/cron/run` | `POST` | 会话 Cookie | 手动触发一次离线巡检、小时归档与每日维护 |
 
 ### 6.2 生产 D1 只读诊断 SQL（在 `<PROJECT_DIR>\worker` 执行）

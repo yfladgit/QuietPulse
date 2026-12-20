@@ -34,7 +34,13 @@ async function dispatchPairedRecoveryAfterRace(
   const isDisabled = recRes.channel === "disabled";
   const notifiedVal = recRes.sent ? 1 : isDisabled ? 0 : -1;
   let detailMsg = "离线告警发出期间节点已抢先恢复在线，Cron 自动补发成对恢复通知以闭合告警闭环。";
-  if (!recRes.sent && !isDisabled) {
+  if (isDisabled) {
+    detailMsg += "（全局告警推送已关闭，恢复事件静默归档）";
+  } else if (recRes.sent) {
+    if (recRes.error) {
+      detailMsg += `（${recRes.error}）`;
+    }
+  } else {
     console.error(`[QuietPulse Alert Error][recovery-race][${s.id}]`, recRes.error);
     detailMsg += `（投递失败原因: ${recRes.error || "未知错误"}）`;
   }
@@ -74,7 +80,11 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
     "SELECT * FROM servers ORDER BY sort_order ASC, created_at ASC"
   ).all<ServerRow>();
 
-  const cooldownSec = Math.max(60, Number(env.ALERT_COOLDOWN_MINUTES || "30") * 60);
+  const parsedCooldownMin = Number((env.ALERT_COOLDOWN_MINUTES || "").trim() || "30");
+  const cooldownSec = Math.max(
+    60,
+    (Number.isFinite(parsedCooldownMin) && parsedCooldownMin > 0 ? parsedCooldownMin : 30) * 60
+  );
   let cachedNotifyCfg: RuntimeNotifySettings | null = null;
   const getNotifyCfg = async () => {
     if (!cachedNotifyCfg) {
@@ -138,6 +148,9 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
           channel = res.channel;
           if (res.sent) {
             sent = 1;
+            if (res.error) {
+              eventDetail += `（${res.error}）`;
+            }
           } else if (res.channel === "disabled") {
             sent = 0;
             eventDetail += "（全局告警推送已关闭，静默归档）";
@@ -215,7 +228,11 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
         const isDisabled = res.channel === "disabled";
         const sent = res.sent ? 1 : isDisabled ? 0 : -1;
         let detailMsg = `节点持续失联 ${mins} 分钟，自动补发离线告警。`;
-        if (!res.sent && !isDisabled) {
+        if (res.sent) {
+          if (res.error) {
+            detailMsg += `（${res.error}）`;
+          }
+        } else if (!isDisabled) {
           console.error(`[QuietPulse Alert Error][offline-retry][${s.id}]`, res.error);
           detailMsg += `（投递失败原因: ${res.error || "未知错误"}；将在下次冷却后重试）`;
         }
@@ -331,12 +348,32 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
       }
 
       if (targetLevel > 0) {
+        const overdueDays = Math.abs(daysLeft);
+        const expirySubject =
+          daysLeft > 0
+            ? `[续费提醒] ${s.name} 将于 ${daysLeft} 天后到期 (${s.expiry_date})`
+            : daysLeft === 0
+              ? `[续费提醒] ${s.name} 将于今日到期 (${s.expiry_date})`
+              : `[续费提醒] ${s.name} 已逾期 ${overdueDays} 天 (${s.expiry_date})`;
+        const expirySummary =
+          daysLeft > 0
+            ? `服务器距离到期日 ${s.expiry_date} 仅剩 ${daysLeft} 天`
+            : daysLeft === 0
+              ? `服务器到期日为今日 (${s.expiry_date})，请及时续费或确认停机`
+              : `服务器已超过到期日 ${s.expiry_date}（逾期 ${overdueDays} 天）`;
+        const expiryTitle =
+          daysLeft > 0
+            ? `续费到期提醒 (剩余 ${daysLeft} 天)`
+            : daysLeft === 0
+              ? "续费到期提醒 (今日到期)"
+              : `续费到期提醒 (已逾期 ${overdueDays} 天)`;
+
         const res = await dispatchAlert(env, {
           serverId: s.id,
           serverName: s.name,
           severity: targetLevel === 1 ? "critical" : "warn",
-          subject: `[续费提醒] ${s.name} 将于 ${daysLeft} 天后到期 (${s.expiry_date})`,
-          summary: `服务器距离到期日 ${s.expiry_date} 仅剩 ${daysLeft} 天`,
+          subject: expirySubject,
+          summary: expirySummary,
           details: [
             `到期日期: ${s.expiry_date}`,
             `价格备注: ${s.price_label || "未填写"}`,
@@ -350,7 +387,11 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
         let detailMsg = `到期日 ${s.expiry_date}${s.price_label ? `，续费参考 ${s.price_label}` : ""}。`;
         if (isDisabled) {
           detailMsg += "（全局告警推送已关闭，静默归档）";
-        } else if (!res.sent) {
+        } else if (res.sent) {
+          if (res.error) {
+            detailMsg += `（${res.error}）`;
+          }
+        } else {
           console.error(`[QuietPulse Alert Error][expiry][${s.id}]`, res.error);
           detailMsg += `（投递失败原因: ${res.error || "未知错误"}；明日巡检将自动重试）`;
         }
@@ -364,7 +405,7 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
             s.id,
             s.name,
             targetLevel === 1 ? "critical" : "warn",
-            `续费到期提醒 (剩余 ${daysLeft} 天)`,
+            expiryTitle,
             detailMsg,
             notifiedVal,
             res.channel

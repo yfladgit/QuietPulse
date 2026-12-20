@@ -12,10 +12,25 @@ import type { Env } from "./types";
  *  - Dedicated unprivileged user `qpagent` + strict systemd sandbox (MemoryMax=32M, ProtectSystem=strict)
  *  - Fail-closed ELF + SHA-256 verification before replacing the agent binary
  */
+function sanitizeShellUrl(raw: string, fallback: string): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed || /[\s"'`$\\]/.test(trimmed)) return fallback;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return fallback;
+    if (u.username || u.password || u.search || u.hash) return fallback;
+    return `${u.origin}${u.pathname}`.replace(/\/+$/, "");
+  } catch {
+    return fallback;
+  }
+}
+
 export function buildAgentInstallScript(originUrl: string, env: Env): string {
-  const baseOrigin = originUrl.replace(/\/+$/, "");
-  const defaultReleaseBase =
-    (env.AGENT_RELEASE_BASE_URL || "").trim() || `${baseOrigin}/releases`;
+  const baseOrigin = sanitizeShellUrl(originUrl, "https://pulse.example.com");
+  const defaultReleaseBase = sanitizeShellUrl(
+    env.AGENT_RELEASE_BASE_URL || "",
+    `${baseOrigin}/releases`
+  );
 
   return `#!/usr/bin/env bash
 # QuietPulse Read-Only Agent Installer (Zero-RCE / Zero-Inbound / Systemd Sandboxed)
@@ -118,7 +133,12 @@ compute_sha256() {
 }
 
 # Download and verify binary BEFORE burning a single-use enroll key so transient errors never waste it
-if [[ -n "$BINARY_PATH" && -f "$BINARY_PATH" ]]; then
+install -d -m 0755 /usr/local/bin
+if [[ -n "$BINARY_PATH" ]]; then
+  if [[ ! -f "$BINARY_PATH" ]]; then
+    echo "[QuietPulse] Error: --binary file not found: \${BINARY_PATH}" >&2
+    exit 1
+  fi
   install -m 0755 "$BINARY_PATH" /usr/local/bin/qp-agent
 else
   BIN_NAME="qp-agent-linux-\${ARCH}"
