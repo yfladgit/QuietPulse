@@ -7,7 +7,7 @@
 
 基于 **Cloudflare Workers + D1 + Cron Triggers** 的私有极简服务器监控探针，专为 **国内外混合 Linux VPS（含对网络指纹敏感节点）** 设计，零第三方运行时依赖，可在 Cloudflare 免费套餐内长期稳定运行。
 
-> 🌐 **官网与分章文档**：[https://yfladgit.github.io/QuietPulse/](https://yfladgit.github.io/QuietPulse/) ｜ ⚡ **零后端交互式在线 Demo（免登录体验）**：[打开在线演示](https://yfladgit.github.io/QuietPulse/demo/index.html) ｜ 源码：[`website/`](website/README.md)
+> 🌐 **官网与分章文档**：[https://yfladgit.github.io/QuietPulse/](https://yfladgit.github.io/QuietPulse/) ｜ ⚡ **零后端交互式在线 Demo**：[免登录体验](https://yfladgit.github.io/QuietPulse/demo/index.html) ｜ 🤖 **AI 一键部署**：[DEPLOY_WITH_AI.md](DEPLOY_WITH_AI.md)
 
 ![QuietPulse 零远控边缘静默探针封面预览](docs/assets/social-preview.png)
 
@@ -19,17 +19,26 @@
 - **多通道边沿告警与持续资源异常监测**：支持 **Cloudflare 原生 `send_email`**、**Resend**、**Brevo**，以及 **企业微信群机器人 Webhook** 与 **Telegram Bot** 多通道并行推送（也可纯 IM 推送不配邮箱）；除离线/恢复、流量 80%&95% 与续费到期提醒外，内置 **防挖矿 CPU 持续高负载（连续 N 分钟）**、**根盘空间爆盘** 与 **内存+Swap 双高压力** 边沿告警（正常心跳零额外 D1 读）；严格状态跃迁触发 + 并发窗口闭环 + 失败冷却自愈重试。
 - **现代原生 Web 面板与脱敏备份迁移**：零框架、零运行时第三方依赖，严格 `script-src 'self'` CSP、请求体上限防护、防爆破登录限流、同源 CSRF 防护、原生 `<dialog>`、`light-dark()` 主题切换、手写交互式 SVG 双曲线、指针/键盘双模 FLIP 卡片排序、后台标签页切回自动刷新与 **一键脱敏 JSON 配置导入/导出**（绝不导出 Token 或密钥密文）。
 
-## 与主流开源探针的定位对比
+## 设计哲学与适用边界（坚持做什么 / 刻意不做什么）
 
-| 维度 | **QuietPulse** | Komari | CF-Server-Monitor | 极简探针 (monitor) |
-| :--- | :--- | :--- | :--- | :--- |
-| **运行底座** | Cloudflare Workers + D1（0 服务器运维） | 自建 Go 中心服务端 | Cloudflare Workers + KV/D1 | 自建中心端 |
-| **安全红线（零 RCE）** | **硬性零远控、零 WebSSH、零自动更新** | 含 WebSSH / 远程执行 / 终端能力 | 纯监控 | 纯监控 |
-| **网络形态** | **60s 无状态短连接 HTTPS POST** | WebSocket 长连接 | HTTP POST | WebSocket / HTTP |
-| **敏感节点纯净度** | **零主动 Ping 拨测、零第三方 IP/Geo 查询** | 含延迟拨测与 GeoIP | 轻量 | 含多点延迟拨测 |
-| **宿主机最小权限** | **专用 `qpagent` + systemd 32MB 沙箱 + LXC/OpenRC 自适应** | 通常 root 运行 | 脚本/容器 | 通常 root 运行 |
-| **账单与资源深度** | **1000/1024 双进制 + 独立时区 + 排除总池 + CPU Steal + 持续防挖矿告警** | 丰富监控与插件生态 | 轻量化展示 | 极简实时面板 |
-| **最适合场景** | **高隐私/敏感节点、追求零攻击面与 Cloudflare 永久免费稳跑的个人机群** | 公开展示站、需要 WebSSH 与多维拨测 | 快速尝鲜 CF 监控 | 极简公开状态页 |
+不同监控架构各有长处，QuietPulse 刻意保持克制，专注服务 **高隐私 / 敏感节点、追求零攻击面与 Cloudflare 免费套餐零运维的个人混合机群**：
+
+- **坚持做到极致**：纯只读单向推送（零 WebSSH / 零远控）、零入站监听端口、零主动 Ping 拨测与零第三方 GeoIP、60s 无状态短连接 + 断网 2–3 小时缓存补传、专用 `qpagent` 32MB 沙箱（自适应非特权 LXC/Podman 与 Alpine OpenRC）、单节点 `1000/1024` 进制与独立账单时区、防挖矿持续高载告警，以及 D1 免费额度承载 20+ 节点。
+- **刻意不做（Non-Goals）**：不做 WebSSH / 远程命令下发（避免监控面板变成高危远控入口）、不做三网多点 ICMP/TCP 主动延迟拨测（保持节点网络指纹纯净）、不做免登录公开状态页（防止公网刷量耗尽 D1 免费配额）、不做秒级 WebSocket 实时动画。
+
+> 详细架构取舍与选型自查见官网：[设计哲学与架构取舍](https://yfladgit.github.io/QuietPulse/guide/comparison.html)。
+
+---
+
+## 快速理解：为什么部署会用到 Node.js / pnpm？如何选最省心的部署方式？
+
+GitHub 仓库里存放的是 TypeScript 源码与 6 份 D1 SQL 建表图纸；**Node.js + pnpm + Wrangler 仅在「构建与部署那一分钟」作为一次性打包施工工具使用**，上线后彻底脱离你的电脑，Cloudflare 免费套餐 7×24 独立运行（全程无需安装 Go）。
+
+![QuietPulse 部署流水线示意图：从源码到 Cloudflare 上线的 3 种方式](docs/assets/deploy-workflow.png)
+
+- **🤖 方式 A（最省心推荐）：AI Agent 一键自动部署** — 复制 [DEPLOY_WITH_AI.md](DEPLOY_WITH_AI.md) 中的提示词（或在[官网提示词生成器](https://yfladgit.github.io/QuietPulse/guide/ai-deploy.html)按需勾选）发给 **Antigravity / Claude Code / Cursor / Codex / Gemini CLI**，AI 会自动查环境、一次性询问你的域名与偏好、自动建库迁移发版并完成 6 项线上验收。
+- **💻 方式 B：本机命令行部署** — 见下方第一、二节（5 分钟完成，无需建私有库）。
+- **☁️ 方式 C：Cloudflare Workers Git 云端构建（零本地 Node.js）** — 见官网图解指南：[图解 0→1 部署指南](https://yfladgit.github.io/QuietPulse/guide/getting-started.html)。
 
 ---
 
@@ -129,7 +138,9 @@ pnpm run seed:local
 
 ## 文档、安全与开源协议
 
-- 完整部署、排障与 D1 诊断手册：[OPS_MANUAL.md](OPS_MANUAL.md)
+- **AI Agent 一键自动部署提示词**：[DEPLOY_WITH_AI.md](DEPLOY_WITH_AI.md)
+- **官网与在线交互式文档站**：[website/README.md](website/README.md)（线上地址：[https://yfladgit.github.io/QuietPulse/](https://yfladgit.github.io/QuietPulse/)）
+- **完整部署、排障与 D1 诊断手册**：[OPS_MANUAL.md](OPS_MANUAL.md)
 - 安全架构说明与漏洞披露：[SECURITY.md](SECURITY.md)
 - 参与贡献与开发规范：[CONTRIBUTING.md](CONTRIBUTING.md)
 - 开源协议：[MIT License](LICENSE)

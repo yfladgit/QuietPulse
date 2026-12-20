@@ -7,7 +7,7 @@ on:
     paths:
       - "website/**"
       - "worker/web/**"
-      - "docs/assets/social-preview.png"
+      - "docs/assets/**"
       - ".github/workflows/deploy-pages.yml"
   workflow_dispatch:
 

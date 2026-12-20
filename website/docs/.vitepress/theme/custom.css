@@ -422,6 +422,174 @@
   color: var(--vp-c-text-2);
 }
 
+/* ---------- Diagram Frame & Trade-off Cards ---------- */
+
+.qp-diagram-frame {
+  margin: 0;
+  border-radius: 18px;
+  overflow: hidden;
+  border: 1px solid var(--qp-border-strong);
+  box-shadow: var(--qp-shadow);
+  background: #070b12;
+}
+
+.qp-diagram-frame img {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+}
+
+.qp-tradeoff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.15rem;
+}
+
+.qp-tradeoff-card {
+  padding: 1.45rem 1.55rem;
+  border-radius: 16px;
+  background: var(--qp-surface);
+  border: 1px solid var(--qp-border);
+  box-shadow: var(--qp-shadow);
+}
+
+.qp-tradeoff-card.is-do {
+  border-top: 3px solid var(--qp-emerald);
+}
+
+.qp-tradeoff-card.is-nongoal {
+  border-top: 3px solid var(--qp-border-strong);
+}
+
+.qp-tradeoff-card h3 {
+  margin: 0 0 0.85rem;
+  font-size: 16.5px;
+  font-weight: 700;
+  color: var(--vp-c-text-1);
+}
+
+.qp-tradeoff-card.is-do h3 {
+  color: var(--qp-emerald);
+}
+
+.qp-tradeoff-card ul {
+  margin: 0;
+  padding-inline-start: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  font-size: 14px;
+  line-height: 1.62;
+  color: var(--vp-c-text-2);
+}
+
+.qp-tradeoff-card li strong {
+  color: var(--vp-c-text-1);
+}
+
+.qp-mt-lg {
+  margin-block-start: 1.5rem;
+}
+
+/* ---------- Interactive AI Deploy Prompt Builder ---------- */
+
+.qp-ai-builder {
+  margin-block: 1.25rem 1.75rem;
+  padding: 1.35rem 1.4rem;
+  border-radius: 16px;
+  background: var(--qp-surface);
+  border: 1px solid var(--qp-border-strong);
+  box-shadow: var(--qp-shadow);
+}
+
+.qp-ai-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.qp-ai-legend {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--vp-c-text-1);
+  margin-block-end: 0.85rem;
+  padding: 0;
+}
+
+.qp-ai-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.9rem 1.1rem;
+  margin-block-end: 1.1rem;
+}
+
+.qp-ai-field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.qp-ai-field label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--vp-c-text-1);
+}
+
+.qp-ai-hint {
+  font-size: 12px;
+  color: var(--vp-c-text-3);
+}
+
+.qp-ai-field input,
+.qp-ai-field select {
+  min-block-size: 38px;
+  padding: 0.45rem 0.75rem;
+  border-radius: 9px;
+  border: 1px solid var(--qp-border-strong);
+  background: var(--qp-surface-solid);
+  color: var(--vp-c-text-1);
+  font-size: 13.5px;
+  font-family: inherit;
+}
+
+.qp-ai-field input:focus-visible,
+.qp-ai-field select:focus-visible {
+  outline: 2px solid var(--qp-cyan);
+  outline-offset: 1px;
+  border-color: var(--qp-cyan);
+}
+
+.qp-ai-prompt-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  margin-block-end: 0.65rem;
+}
+
+.qp-ai-status {
+  font-size: 13px;
+  color: var(--qp-emerald);
+  font-weight: 600;
+}
+
+.qp-ai-pre {
+  margin: 0;
+  padding: 1rem 1.1rem;
+  border-radius: 12px;
+  background: var(--qp-surface-inset);
+  border: 1px solid var(--qp-border);
+  font-family: var(--vp-font-family-mono);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--vp-c-text-1);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-block-size: 420px;
+  overflow: auto;
+}
+
 /* ---------- Accessible Responsive Comparison Table ---------- */
 
 .qp-table-wrap {
@@ -586,7 +754,9 @@
 }
 
 @media (max-width: 900px) {
-  .qp-bento-grid {
+  .qp-bento-grid,
+  .qp-tradeoff-grid,
+  .qp-ai-form-grid {
     grid-template-columns: 1fr;
   }
   .qp-arch-grid {

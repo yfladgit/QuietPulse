@@ -14,6 +14,8 @@ const effectiveTheme = computed(() => {
 const demoFullUrl = computed(() => withBase(`/demo/index.html?theme=${effectiveTheme.value}`));
 const demoEmbedUrl = computed(() => withBase(`/demo/index.html?theme=${effectiveTheme.value}`));
 const socialPreviewUrl = computed(() => withBase("/social-preview.png"));
+const archDiagramUrl = computed(() => withBase("/diagrams/system-architecture.png"));
+const aiDeployUrl = computed(() => withBase("/guide/ai-deploy"));
 const guideUrl = computed(() => withBase("/guide/getting-started"));
 const securityUrl = computed(() => withBase("/guide/security"));
 
@@ -224,105 +226,86 @@ function setDemoTheme(mode: "dark" | "light") {
     <section aria-labelledby="sec-arch-title">
       <div class="qp-sec-head">
         <span class="qp-sec-eyebrow">MINIMAL EDGE ARCHITECTURE</span>
-        <h2 id="sec-arch-title">一条清晰、零第三方依赖的数据链路</h2>
+        <h2 id="sec-arch-title">一张图看懂零依赖边缘数据链路</h2>
         <p>整个系统仅由 1 个 Go 静态二进制 + 1 个 Cloudflare Worker + 1 个 D1 SQLite 构成，0 台中心监控服务器运维成本。</p>
       </div>
 
-      <div class="qp-arch-grid">
-        <div class="qp-arch-step">
-          <span class="qp-arch-num">01 / LINUX AGENT</span>
-          <h3>只读采集与最小沙箱</h3>
-          <p>以 <code>qpagent</code> 无登录用户运行于 systemd 32MB 沙箱或 Alpine OpenRC，自动排除虚拟网卡与网桥，支持 <code>--cgroup-cpu</code> 与 LXC/OpenVZ/Xen 识别。</p>
-        </div>
-        <div class="qp-arch-step">
-          <span class="qp-arch-num">02 / EDGE INGEST</span>
-          <h3>短连接上报与单次核销</h3>
-          <p>60s 一次 HTTPS POST，支持 Cloudflare Access Service Token 与独立上报域名解耦；未登录请求在触达 D1 前即返回 401，零免费读配额浪费。</p>
-        </div>
-        <div class="qp-arch-step">
-          <span class="qp-arch-num">03 / D1 STORAGE</span>
-          <h3>双层时序表与 Cron 聚合</h3>
-          <p><code>metrics_raw</code>（8 天明细）+ <code>metrics_hourly</code>（180 天归档）均无冗余二级索引；1 分钟 Cron 仅扫小热表，正常心跳 0 次额外 <code>kv_meta</code> 读。</p>
-        </div>
-        <div class="qp-arch-step">
-          <span class="qp-arch-num">04 / EDGE ALERTS</span>
-          <h3>多通道边沿跃迁推送</h3>
-          <p>离线/恢复、流量 80%&95%、续费到期、防挖矿 CPU 持续高载与爆盘/Swap 压力告警，支持 CF 原生邮件、Resend、Brevo、企微与 Telegram 并行推送。</p>
-        </div>
-      </div>
+      <figure class="qp-diagram-frame">
+        <img
+          :src="archDiagramUrl"
+          alt="QuietPulse 上线后全景架构图：左侧被监控 Linux 节点通过 60 秒无长连接 HTTPS 上报至 Cloudflare Workers + D1 + 1 分钟 Cron，右侧驱动原生私有管理看板与邮件、企业微信、Telegram 多通道边沿告警。"
+          width="1400"
+          height="660"
+          loading="lazy"
+          decoding="async"
+        />
+      </figure>
     </section>
 
-    <!-- 4. Accessible Responsive Competitor Comparison -->
-    <section aria-labelledby="sec-compare-title">
+    <!-- 4. Design Philosophy & Explicit Non-Goals (Zero Competitor Bashing) -->
+    <section aria-labelledby="sec-philosophy-title">
       <div class="qp-sec-head">
-        <span class="qp-sec-eyebrow">POSITIONING &amp; COMPARISON</span>
-        <h2 id="sec-compare-title">与主流开源服务器探针的定位对比</h2>
-        <p>工具没有绝对的强弱，只有是否契合场景——QuietPulse 专注把「高隐私、零攻击面、Cloudflare 永久免费稳跑」做到极致。</p>
+        <span class="qp-sec-eyebrow">DESIGN PHILOSOPHY &amp; TRADE-OFFS</span>
+        <h2 id="sec-philosophy-title">清晰的设计边界：坚持做什么，刻意不做什么</h2>
+        <p>
+          不同监控架构服务于不同诉求。QuietPulse 不追求大而全，而是把「高隐私、零攻击面、Cloudflare 免费稳跑」做成明确的工程取舍，帮你一眼判断它是否契合你的机群。
+        </p>
       </div>
 
-      <div tabindex="0" role="region" aria-labelledby="qp-cmp-caption" class="qp-table-wrap">
+      <div class="qp-tradeoff-grid">
+        <article class="qp-tradeoff-card is-do">
+          <h3>✓ QuietPulse 坚持把这些做到极致</h3>
+          <ul>
+            <li><strong>纯只读单向观测</strong>：Agent 只采集本机系统指标并主动推送，从代码根部杜绝远程命令执行面。</li>
+            <li><strong>极低网络存在感</strong>：每 60s 一次无 Keep-Alive 短连接，国内晚高峰断网缓存 2–3 小时无损补传。</li>
+            <li><strong>精细化账单与资源透视</strong>：单节点 1000/1024 进制、独立时区、排除总流量池、CPU Steal 与防挖矿持续高载告警。</li>
+            <li><strong>零中心机维护</strong>：直接跑在 Cloudflare 免费套餐（20+ 节点），搭配一键脱敏 JSON 配置迁移。</li>
+          </ul>
+        </article>
+
+        <article class="qp-tradeoff-card is-nongoal">
+          <h3>✕ QuietPulse 刻意不做的事（Explicit Non-Goals）</h3>
+          <ul>
+            <li><strong>不做 WebSSH / 远程脚本下发</strong>：如果你需要从浏览器直接操控终端或批量执行运维命令，全功能中心化面板更合适。</li>
+            <li><strong>不做三网 ICMP/TCP 主动延迟拨测</strong>：为保护敏感节点网络指纹纯净，Agent 绝不向外部目标发 Ping 探测。</li>
+            <li><strong>不做免登录公开状态页</strong>：默认全站私有鉴权且未登录零 D1 读，避免免费配额被公网爬虫或刷量耗尽。</li>
+            <li><strong>不做 1 秒级 WebSocket 实时动画</strong>：以 60s 低频脉搏换取极低宿主机功耗（&lt;15MB RAM）与零常驻连接开销。</li>
+          </ul>
+        </article>
+      </div>
+
+      <div tabindex="0" role="region" aria-labelledby="qp-paradigm-caption" class="qp-table-wrap qp-mt-lg">
         <table class="qp-cmp-table">
-          <caption id="qp-cmp-caption">
-            QuietPulse 与 Komari、CF-Server-Monitor、极简探针的核心架构与安全维度对比
+          <caption id="qp-paradigm-caption">
+            两种常见监控架构范式的客观权衡（按技术路线与适用场景划分）
           </caption>
           <thead>
             <tr>
-              <th scope="col">维度</th>
-              <th scope="col" class="qp-col-hl">QuietPulse (静默脉搏)</th>
-              <th scope="col">Komari</th>
-              <th scope="col">CF-Server-Monitor</th>
-              <th scope="col">极简探针 (monitor)</th>
+              <th scope="col">架构维度</th>
+              <th scope="col" class="qp-col-hl">静默边缘短连接范式（QuietPulse）</th>
+              <th scope="col">自建中心端 + 长连接 / 全功能运维范式</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <th scope="row">运行底座</th>
-              <td data-col="QuietPulse" class="qp-col-hl"><strong>Cloudflare Workers + D1</strong>（0 中心服务器运维）</td>
-              <td data-col="Komari">自建 Go 中心服务端</td>
-              <td data-col="CF-Server-Monitor">Cloudflare Workers + KV/D1</td>
-              <td data-col="极简探针">自建中心端</td>
+              <th scope="row">部署与运维成本</th>
+              <td data-col="QuietPulse 边缘短连接" class="qp-col-hl"><strong>托管在 Cloudflare Workers + D1</strong>，无需单独买监控中心机，免费套餐稳跑 20+ 节点</td>
+              <td data-col="自建中心端全功能范式">需独立维护 1 台中心服务器（及反向代理 / 备份），但完全自主可控、不受边缘配额限制</td>
             </tr>
             <tr>
-              <th scope="row">安全红线（零 RCE）</th>
-              <td data-col="QuietPulse" class="qp-col-hl"><strong>硬性零远控、零 WebSSH、零自动更新</strong></td>
-              <td data-col="Komari">含 WebSSH / 远程执行 / 终端能力</td>
-              <td data-col="CF-Server-Monitor">纯监控</td>
-              <td data-col="极简探针">纯监控</td>
+              <th scope="row">权限边界与攻击面</th>
+              <td data-col="QuietPulse 边缘短连接" class="qp-col-hl"><strong>只读单向推送 + 非特权 <code>qpagent</code> 沙箱</strong>，无远控指令通道，攻击面收敛到最小</td>
+              <td data-col="自建中心端全功能范式">常整合 WebSSH、批量命令、插件市场等运维利器，功能丰富但需更严格保护中心端权限</td>
             </tr>
             <tr>
-              <th scope="row">网络通信形态</th>
-              <td data-col="QuietPulse" class="qp-col-hl"><strong>60s 无状态短连接 HTTPS POST</strong>（断网 2h 缓存补传）</td>
-              <td data-col="Komari">WebSocket 长连接</td>
-              <td data-col="CF-Server-Monitor">HTTP POST</td>
-              <td data-col="极简探针">WebSocket / HTTP</td>
+              <th scope="row">网络特征与抗抖动</th>
+              <td data-col="QuietPulse 边缘短连接" class="qp-col-hl"><strong>60s 无状态短连接 + 断网内存缓存补传</strong>，零主动拨测，适合对网络特征敏感的节点</td>
+              <td data-col="自建中心端全功能范式">WebSocket 长连接秒级刷新、支持三网多点延迟拨测与公开状态页展示，实时观感极佳</td>
             </tr>
             <tr>
-              <th scope="row">敏感节点纯净度</th>
-              <td data-col="QuietPulse" class="qp-col-hl"><strong>零主动 Ping 拨测、零第三方 IP/GeoIP 查询</strong></td>
-              <td data-col="Komari">含延迟拨测与 GeoIP</td>
-              <td data-col="CF-Server-Monitor">轻量</td>
-              <td data-col="极简探针">含多点延迟拨测</td>
-            </tr>
-            <tr>
-              <th scope="row">宿主机最小权限</th>
-              <td data-col="QuietPulse" class="qp-col-hl"><strong>专用 <code>qpagent</code> + 32MB 沙箱 + LXC/OpenRC 自适应</strong></td>
-              <td data-col="Komari">通常 root 运行</td>
-              <td data-col="CF-Server-Monitor">脚本 / 容器</td>
-              <td data-col="极简探针">通常 root 运行</td>
-            </tr>
-            <tr>
-              <th scope="row">计费与资源深度</th>
-              <td data-col="QuietPulse" class="qp-col-hl"><strong>1000/1024 双进制 + 独立时区 + 排除总池 + CPU Steal + 防挖矿告警</strong></td>
-              <td data-col="Komari">丰富监控与插件生态</td>
-              <td data-col="CF-Server-Monitor">轻量化展示</td>
-              <td data-col="极简探针">极简实时面板</td>
-            </tr>
-            <tr>
-              <th scope="row">最适合场景</th>
-              <td data-col="QuietPulse" class="qp-col-hl"><strong>高隐私/敏感节点、追求零攻击面与 CF 免费稳跑的个人机群</strong></td>
-              <td data-col="Komari">公开展示站、需要 WebSSH 与多维拨测</td>
-              <td data-col="CF-Server-Monitor">快速尝鲜 CF 监控</td>
-              <td data-col="极简探针">极简公开状态页</td>
+              <th scope="row">最契合的使用场景</th>
+              <td data-col="QuietPulse 边缘短连接" class="qp-col-hl"><strong>个人私有混合机群、高隐私敏感节点、关注月流量精算与 0 运维成本</strong></td>
+              <td data-col="自建中心端全功能范式"><strong>对外公开探针展示站、需要在线终端/批量运维、追求秒级实时波动与线路测速</strong></td>
             </tr>
           </tbody>
         </table>
@@ -331,12 +314,13 @@ function setDemoTheme(mode: "dark" | "light") {
 
     <!-- 5. Ready-to-Deploy Bottom CTA -->
     <section class="qp-cta-banner" aria-labelledby="sec-cta-title">
-      <h2 id="sec-cta-title">5 分钟完成 Cloudflare 免费套餐部署</h2>
+      <h2 id="sec-cta-title">不懂命令行？让你的 AI Agent 一键代劳部署</h2>
       <p>
-        只需一个 Cloudflare 免费账号与托管在 CF DNS 的域名，即可部署完全私有、零第三方依赖、20+ 节点稳跑的边缘静默探针。
+        复制一份专属提示词发给 Antigravity / Claude Code / Cursor / Codex，AI 会依次询问你的域名与偏好并自动完成建库、迁移、发版与 6 项线上验收；当然也可以 5 分钟手动部署。
       </p>
       <div class="qp-cta-actions">
-        <a class="qp-btn qp-btn-primary" :href="guideUrl">开始 0 → 1 部署指南</a>
+        <a class="qp-btn qp-btn-primary" :href="aiDeployUrl">🤖 AI Agent 一键部署指南</a>
+        <a class="qp-btn" :href="guideUrl">图解 0 → 1 部署教程</a>
         <a class="qp-btn" :href="securityUrl">阅读安全架构与红线</a>
         <a class="qp-btn" :href="demoFullUrl" target="_blank" rel="noopener">打开在线交互 Demo ↗</a>
       </div>

@@ -42,16 +42,18 @@ export default defineConfig({
 
     nav: [
       { text: "首页", link: "/" },
-      { text: "快速部署", link: "/guide/getting-started" },
+      { text: "🤖 AI 一键部署", link: "/guide/ai-deploy" },
+      { text: "图解部署", link: "/guide/getting-started" },
       {
         text: "运维文档",
         items: [
-          { text: "从 0 到 1 部署", link: "/guide/getting-started" },
+          { text: "AI Agent 一键自动部署", link: "/guide/ai-deploy" },
+          { text: "图解 0→1 部署指南", link: "/guide/getting-started" },
           { text: "Agent 接入与管理", link: "/guide/agent-setup" },
           { text: "计费口径与防挖矿告警", link: "/guide/billing-and-alerts" },
           { text: "安全架构与红线", link: "/guide/security" },
           { text: "故障排查与速查表", link: "/guide/troubleshooting" },
-          { text: "主流探针定位对比", link: "/guide/comparison" },
+          { text: "设计哲学与架构取舍", link: "/guide/comparison" },
         ],
       },
       {
@@ -67,7 +69,8 @@ export default defineConfig({
         {
           text: "入门与部署",
           items: [
-            { text: "从 0 到 1 免费部署", link: "/guide/getting-started" },
+            { text: "🤖 AI Agent 一键部署（推荐）", link: "/guide/ai-deploy" },
+            { text: "图解 0→1 免费部署指南", link: "/guide/getting-started" },
             { text: "Linux Agent 接入与管理", link: "/guide/agent-setup" },
           ],
         },
@@ -76,7 +79,7 @@ export default defineConfig({
           items: [
             { text: "计费口径、告警与 D1 配额", link: "/guide/billing-and-alerts" },
             { text: "安全架构与红线设计", link: "/guide/security" },
-            { text: "与主流开源探针定位对比", link: "/guide/comparison" },
+            { text: "设计哲学与架构取舍", link: "/guide/comparison" },
           ],
         },
         {

@@ -1,0 +1,191 @@
+<script setup lang="ts">
+import { computed, ref } from "vue";
+
+const domain = ref("");
+const d1Region = ref<"apac" | "wnam" | "enam" | "weur" | "eeur">("apac");
+const alertPref = ref<"panel-later" | "cf_email" | "im-only" | "resend">("panel-later");
+const binaryMode = ref<"same-origin" | "github-release">("same-origin");
+const copied = ref(false);
+
+const regionLabels: Record<string, string> = {
+  apac: "apac（亚太，国内/日韩/新港推荐）",
+  wnam: "wnam（北美西部）",
+  enam: "enam（北美东部）",
+  weur: "weur（西欧）",
+  eeur: "eeur（东欧）",
+};
+
+const alertLabels: Record<string, string> = {
+  "panel-later": "先完成部署上线，稍后我自己在面板图形界面配置企微 / Telegram / 邮件",
+  cf_email: "启用 Cloudflare 免费原生邮件 (cf_email)，发件域名与面板主域名一致",
+  "im-only": "不启用邮件 (provider=none)，上线后我在面板里直接加密配置企业微信 / Telegram",
+  resend: "使用 Resend 邮件 API（部署后我再按指引配置 RESEND_API_KEY Secret）",
+};
+
+const binaryLabels: Record<string, string> = {
+  "same-origin":
+    "自动从官方 GitHub Release (latest/download) 拉取 amd64/arm64 二进制与 SHA256SUMS.txt，校验哈希后放入 worker/public/releases/ 同源托管（国内 VPS 安装更快，无需装 Go）",
+  "github-release":
+    "在 worker/wrangler.jsonc 的 vars 中配置 AGENT_RELEASE_BASE_URL=\"https://github.com/yfladgit/QuietPulse/releases/latest/download\" 直连官方 Release（免下载二进制）",
+};
+
+const generatedPrompt = computed(() => {
+  const cleanDomain = domain.value.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  const domainLine = cleanDomain
+    ? `- 监控面板自定义域名：${cleanDomain}（已托管在我的 Cloudflare DNS 下）`
+    : "- 监控面板自定义域名：尚未填写（请在阶段 2 向我询问）";
+
+  const missingNote = cleanDomain
+    ? "以上预设信息已提供，仅在遇到 Cloudflare 登录授权、ADMIN_PASSWORD 盲输或网络代理需求时暂停请我配合。"
+    : "请先一次性向我询问缺失的「监控面板自定义域名」（以及是否需要指定发件邮箱前缀），收到我回复后再开始自动执行部署。";
+
+  return `请作为我的全自动运维助手，帮我把开源项目 QuietPulse (https://github.com/yfladgit/QuietPulse) 从 0 到 1 部署到我的 Cloudflare 免费套餐账号并完成线上验收。
+
+【我的部署偏好】
+${domainLine}
+- Cloudflare D1 数据库区域：${regionLabels[d1Region.value]}
+- 告警通道偏好：${alertLabels[alertPref.value]}
+- Linux Agent 二进制托管方式：${binaryLabels[binaryMode.value]}
+
+【硬性安全与执行规范（必须严格遵守）】
+1. 绝不要求我在聊天中发送明文密码、Cloudflare API Token 或微信/TG 密钥；绝不把任何真实 database_id、密码或个人邮箱提交到 Git。
+2. 若当前是 Windows PowerShell 5.1，禁止使用 && 或 ||，请用分号 ; 并检查 $LASTEXITCODE；写入文件使用无 BOM UTF-8。
+3. 严禁跳过本地测试（typecheck + pnpm test），严禁颠倒迁移与发版顺序（必须先 db:migrate:remote 再 deploy）。
+
+【请按以下 4 个阶段自动推进并交付】
+
+### 阶段 1：环境自检与准备源码
+- 检查当前目录是否已有 QuietPulse 代码；若没有则 git clone https://github.com/yfladgit/QuietPulse.git 并进入 worker/ 目录。
+- 检测 git、node (>= 22.13)、pnpm (>= 9)。若缺 pnpm 请尝试自动安装（corepack enable 或 npm i -g pnpm）；若缺 Node 22+ 请给出我当前系统的最短安装命令并等我装好后继续。
+
+### 阶段 2：确认缺失信息与 Cloudflare 授权
+- ${missingNote}
+- 在 worker/ 目录执行 pnpm install，并运行 npx wrangler whoami 检查登录状态；若未登录则运行 npx wrangler login 并提醒我在弹出的浏览器窗口点击授权（若遇网络连不上 CF API，询问我是否需要设置本地 HTTPS_PROXY）。
+
+### 阶段 3：自动建库、迁移、配置与发版
+1. 从 wrangler.example.jsonc 复制生成 worker/wrangler.jsonc（保持 workers_dev: false），写入我的自定义域名与对应告警 provider（以及按托管偏好配置 AGENT_RELEASE_BASE_URL）。
+2. 检查是否已有同名 D1 数据库，若无则执行 npx wrangler d1 create quietpulse-db --location ${d1Region.value}，自动把输出的 database_id 填入 worker/wrangler.jsonc。
+3. 执行远程与本地全量表结构迁移：pnpm run db:migrate:remote 与 pnpm run db:migrate:local（确认 0001–0006 全部成功）。
+4. 安全写入 Secret：
+   - 自动用 Node crypto 生成 256-bit 随机 SESSION_SECRET 并直接管道传入 npx wrangler secret put SESSION_SECRET（不落盘、不打印明文）。
+   - 暂停并给我一条可在本机终端盲输执行的 \`npx wrangler secret put ADMIN_PASSWORD\` 命令（同时提供 Cloudflare 网页端 Settings → Variables and Secrets 替代入口），等我确认「已设置好密码」后继续。
+5. ${
+    binaryMode.value === "same-origin"
+      ? "从 https://github.com/yfladgit/QuietPulse/releases/latest/download/ 下载 qp-agent-linux-amd64、qp-agent-linux-arm64、SHA256SUMS.txt 放入 worker/public/releases/，并在本地校验两个二进制的 SHA-256 与 SHA256SUMS.txt 完全一致（全程无需安装 Go）。"
+      : "核对 worker/wrangler.jsonc 的 vars 中已正确写入 AGENT_RELEASE_BASE_URL=\"https://github.com/yfladgit/QuietPulse/releases/latest/download\"。"
+  }
+6. 依次运行 pnpm run build:web、pnpm run typecheck、pnpm test（确保全部通过），然后执行 pnpm run deploy 完成上线。
+
+### 阶段 4：线上 6 项实测验收与交付清单
+用 curl 对我的生产域名逐一验证并汇报结果：
+1. GET / 返回 HTTP 200 且响应头含 X-Frame-Options: DENY 与 script-src 'self' CSP
+2. GET /api/v1/auth/check 返回 password_configured: true 且 default_dev_password: false
+3. 未登录 GET /api/v1/overview 返回 HTTP 401（零 D1 读）
+4. HEAD /install-agent.sh 返回 HTTP 200 且含 Cache-Control: no-store
+5. ${
+    binaryMode.value === "same-origin"
+      ? "GET /releases/SHA256SUMS.txt 返回 HTTP 200 且包含 amd64/arm64 两个 64 位哈希"
+      : "GET /install-agent.sh 中 RELEASE_BASE 指向官方 GitHub Release"
+  }
+6. GET /theme-init.js 返回 HTTP 200
+
+全部通过后，请输出一份简洁的《QuietPulse 生产交付卡片》，包含：我的面板访问地址、下一步在面板里配置告警通道与点击「⚡ 单次自动接入」接入第一台 Linux VPS 的 3 步指引。`;
+});
+
+async function copyPrompt() {
+  const text = generatedPrompt.value;
+  let ok = false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch {
+    ok = false;
+  }
+  if (!ok) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;opacity:0;pointer-events:none;";
+      document.body.appendChild(ta);
+      ta.select();
+      ok = document.execCommand("copy");
+      ta.remove();
+    } catch {
+      ok = false;
+    }
+  }
+  copied.value = ok;
+  window.setTimeout(() => {
+    copied.value = false;
+  }, 2200);
+}
+</script>
+
+<template>
+  <div class="qp-ai-builder">
+    <fieldset class="qp-ai-fieldset">
+      <legend class="qp-ai-legend">自定义部署参数（全部可选，留空项 AI 会自动询问你）</legend>
+
+      <div class="qp-ai-form-grid">
+        <div class="qp-ai-field">
+          <label for="ai-domain">监控面板自定义域名（可选）</label>
+          <span id="ai-domain-hint" class="qp-ai-hint">需已托管在你的 Cloudflare DNS 下，留空则由 AI 询问</span>
+          <input
+            id="ai-domain"
+            v-model="domain"
+            type="text"
+            placeholder="例如：pulse.yourdomain.com"
+            aria-describedby="ai-domain-hint"
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="qp-ai-field">
+          <label for="ai-region">Cloudflare D1 数据库区域</label>
+          <span id="ai-region-hint" class="qp-ai-hint">建议选择离你常驻地区或主要机群最近的区域</span>
+          <select id="ai-region" v-model="d1Region" aria-describedby="ai-region-hint">
+            <option value="apac">apac — 亚太（推荐）</option>
+            <option value="wnam">wnam — 北美西部</option>
+            <option value="enam">enam — 北美东部</option>
+            <option value="weur">weur — 西欧</option>
+            <option value="eeur">eeur — 东欧</option>
+          </select>
+        </div>
+
+        <div class="qp-ai-field">
+          <label for="ai-alert">告警推送通道偏好</label>
+          <span id="ai-alert-hint" class="qp-ai-hint">企微与 Telegram 均可上线后直接在面板里 AES 加密填写</span>
+          <select id="ai-alert" v-model="alertPref" aria-describedby="ai-alert-hint">
+            <option value="panel-later">先部署上线，稍后在面板里配置（最省心）</option>
+            <option value="cf_email">Cloudflare 免费原生邮件 (cf_email)</option>
+            <option value="im-only">仅用企业微信 / Telegram（关闭邮件）</option>
+            <option value="resend">Resend 邮件 API</option>
+          </select>
+        </div>
+
+        <div class="qp-ai-field">
+          <label for="ai-bin">Linux Agent 二进制托管方式</label>
+          <span id="ai-bin-hint" class="qp-ai-hint">两种方式都无需在本机安装 Go 工具链</span>
+          <select id="ai-bin" v-model="binaryMode" aria-describedby="ai-bin-hint">
+            <option value="same-origin">同源托管：AI 自动拉官方 Release 校验并随 Worker 发布（推荐）</option>
+            <option value="github-release">直连 GitHub Release（海外 VPS 推荐，免下载）</option>
+          </select>
+        </div>
+      </div>
+    </fieldset>
+
+    <div class="qp-ai-prompt-bar">
+      <button type="button" class="qp-btn qp-btn-primary" @click="copyPrompt">
+        {{ copied ? "✓ 已复制专属 AI 部署提示词" : "📋 一键复制专属 AI 部署提示词" }}
+      </button>
+      <span class="qp-ai-status" role="status" aria-live="polite">
+        {{ copied ? "直接粘贴发送给 Antigravity / Claude Code / Cursor / Codex 即可自动开始" : "支持 Antigravity · Claude Code · Cursor · Codex · Gemini CLI" }}
+      </span>
+    </div>
+
+    <pre class="qp-ai-pre">{{ generatedPrompt }}</pre>
+  </div>
+</template>

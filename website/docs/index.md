@@ -15,11 +15,11 @@ hero:
       target: _blank
       rel: noopener
     - theme: alt
-      text: 5 分钟免费部署
-      link: /guide/getting-started
+      text: 🤖 AI Agent 一键部署
+      link: /guide/ai-deploy
     - theme: alt
-      text: GitHub 仓库
-      link: https://github.com/yfladgit/QuietPulse
+      text: 图解手动部署
+      link: /guide/getting-started
 
 features:
   - icon: 🛡️
