@@ -17,7 +17,6 @@ const socialPreviewUrl = computed(() => withBase("/social-preview.png"));
 const archDiagramUrl = computed(() => withBase("/diagrams/system-architecture.png"));
 const aiDeployUrl = computed(() => withBase("/guide/ai-deploy"));
 const guideUrl = computed(() => withBase("/guide/getting-started"));
-const securityUrl = computed(() => withBase("/guide/security"));
 
 function toggleEmbed() {
   liveEmbedded.value = !liveEmbedded.value;
@@ -48,40 +47,45 @@ function setDemoTheme(mode: "dark" | "light") {
         <div class="qp-demo-toolbar">
           <div class="qp-demo-toolbar-left">
             <span class="qp-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-            <span class="qp-demo-url">quietpulse / demo (6 nodes · 90d mock · 0 backend)</span>
+            <span class="qp-demo-url">quietpulse / demo · 6 nodes · 90d mock</span>
           </div>
+
           <div class="qp-demo-controls">
+            <div class="qp-seg" role="group" aria-label="演示主题切换">
+              <button
+                type="button"
+                class="qp-seg-btn"
+                :aria-pressed="effectiveTheme === 'dark'"
+                @click="setDemoTheme('dark')"
+              >
+                深色
+              </button>
+              <button
+                type="button"
+                class="qp-seg-btn"
+                :aria-pressed="effectiveTheme === 'light'"
+                @click="setDemoTheme('light')"
+              >
+                浅色
+              </button>
+            </div>
+
             <button
               type="button"
               class="qp-btn"
-              :aria-pressed="liveEmbedded && effectiveTheme === 'dark'"
-              @click="setDemoTheme('dark')"
-            >
-              深色实盘交互
-            </button>
-            <button
-              type="button"
-              class="qp-btn"
-              :aria-pressed="liveEmbedded && effectiveTheme === 'light'"
-              @click="setDemoTheme('light')"
-            >
-              浅色实盘交互
-            </button>
-            <button
-              v-if="liveEmbedded"
-              type="button"
-              class="qp-btn"
+              :aria-pressed="liveEmbedded"
               @click="toggleEmbed"
             >
-              收起内嵌预览
+              {{ liveEmbedded ? "收起内嵌预览" : "页内试玩" }}
             </button>
+
             <a
               class="qp-btn qp-btn-primary"
               :href="demoFullUrl"
               target="_blank"
               rel="noopener"
             >
-              全屏打开交互 Demo ↗
+              全屏打开 Demo ↗
             </a>
           </div>
         </div>
@@ -98,10 +102,10 @@ function setDemoTheme(mode: "dark" | "light") {
             />
             <div class="qp-demo-poster-bar">
               <p class="qp-demo-poster-note">
-                成本 $0 · 零后端 · 绝不暴露任何真实生产节点或凭据 — 点击右侧按钮即可就地加载完整看板或新窗口全屏体验。
+                成本 $0 · 零后端 · 绝不暴露任何真实生产节点或凭据；点击封面可放大，或直接开启交互看板。
               </p>
-              <button type="button" class="qp-btn qp-btn-primary" @click="toggleEmbed">
-                ⚡ 就地加载实时交互看板
+              <button type="button" class="qp-btn qp-btn-accent" @click="toggleEmbed">
+                就地加载实时交互看板
               </button>
             </div>
           </div>
@@ -234,15 +238,21 @@ function setDemoTheme(mode: "dark" | "light") {
         <img
           :src="archDiagramUrl"
           alt="QuietPulse 上线后全景架构图：左侧被监控 Linux 节点通过 60 秒无长连接 HTTPS 上报至 Cloudflare Workers + D1 + 1 分钟 Cron，右侧驱动原生私有管理看板与邮件、企业微信、Telegram 多通道边沿告警。"
-          width="1400"
-          height="660"
+          width="2240"
+          height="1480"
           loading="lazy"
           decoding="async"
         />
+        <figcaption class="qp-diagram-cap">
+          <span>2× 高清架构图 · 点击图片可打开大图预览并缩放细节</span>
+          <button type="button" class="qp-btn qp-btn-sm" data-qp-zoom-target>
+            放大查看原图
+          </button>
+        </figcaption>
       </figure>
     </section>
 
-    <!-- 4. Design Philosophy & Explicit Non-Goals (Zero Competitor Bashing) -->
+    <!-- 4. Design Philosophy & Explicit Non-Goals -->
     <section aria-labelledby="sec-philosophy-title">
       <div class="qp-sec-head">
         <span class="qp-sec-eyebrow">DESIGN PHILOSOPHY &amp; TRADE-OFFS</span>
@@ -316,13 +326,12 @@ function setDemoTheme(mode: "dark" | "light") {
     <section class="qp-cta-banner" aria-labelledby="sec-cta-title">
       <h2 id="sec-cta-title">不懂命令行？让你的 AI Agent 一键代劳部署</h2>
       <p>
-        复制一份专属提示词发给 Antigravity / Claude Code / Cursor / Codex，AI 会依次询问你的域名与偏好并自动完成建库、迁移、发版与 6 项线上验收；当然也可以 5 分钟手动部署。
+        复制一份专属提示词发给 Antigravity / Claude Code / Cursor / Codex，AI 会依次询问你的域名与偏好并自动完成建库、迁移、发版与 6 项线上验收；当然也可以按图解 5 分钟手动部署。
       </p>
       <div class="qp-cta-actions">
-        <a class="qp-btn qp-btn-primary" :href="aiDeployUrl">🤖 AI Agent 一键部署指南</a>
-        <a class="qp-btn" :href="guideUrl">图解 0 → 1 部署教程</a>
-        <a class="qp-btn" :href="securityUrl">阅读安全架构与红线</a>
-        <a class="qp-btn" :href="demoFullUrl" target="_blank" rel="noopener">打开在线交互 Demo ↗</a>
+        <a class="qp-btn qp-btn-primary qp-btn-lg" :href="aiDeployUrl">AI Agent 一键部署指南</a>
+        <a class="qp-btn qp-btn-lg" :href="guideUrl">图解 0 → 1 部署教程</a>
+        <a class="qp-btn qp-btn-lg" :href="demoFullUrl" target="_blank" rel="noopener">全屏打开交互 Demo ↗</a>
       </div>
     </section>
   </div>

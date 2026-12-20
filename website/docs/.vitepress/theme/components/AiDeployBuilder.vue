@@ -92,6 +92,13 @@ ${domainLine}
 全部通过后，请输出一份简洁的《QuietPulse 生产交付卡片》，包含：我的面板访问地址、下一步在面板里配置告警通道与点击「⚡ 单次自动接入」接入第一台 Linux VPS 的 3 步指引。`;
 });
 
+function resetDefaults() {
+  domain.value = "";
+  d1Region.value = "apac";
+  alertPref.value = "panel-later";
+  binaryMode.value = "same-origin";
+}
+
 async function copyPrompt() {
   const text = generatedPrompt.value;
   let ok = false;
@@ -120,7 +127,7 @@ async function copyPrompt() {
   copied.value = ok;
   window.setTimeout(() => {
     copied.value = false;
-  }, 2200);
+  }, 2400);
 }
 </script>
 
@@ -157,9 +164,9 @@ async function copyPrompt() {
 
         <div class="qp-ai-field">
           <label for="ai-alert">告警推送通道偏好</label>
-          <span id="ai-alert-hint" class="qp-ai-hint">企微与 Telegram 均可上线后直接在面板里 AES 加密填写</span>
+          <span id="ai-alert-hint" class="qp-ai-hint">企微与 Telegram 上线后均可在面板 AES 加密填写</span>
           <select id="ai-alert" v-model="alertPref" aria-describedby="ai-alert-hint">
-            <option value="panel-later">先部署上线，稍后在面板里配置（最省心）</option>
+            <option value="panel-later">先上线，稍后在面板里配置（推荐）</option>
             <option value="cf_email">Cloudflare 免费原生邮件 (cf_email)</option>
             <option value="im-only">仅用企业微信 / Telegram（关闭邮件）</option>
             <option value="resend">Resend 邮件 API</option>
@@ -168,24 +175,33 @@ async function copyPrompt() {
 
         <div class="qp-ai-field">
           <label for="ai-bin">Linux Agent 二进制托管方式</label>
-          <span id="ai-bin-hint" class="qp-ai-hint">两种方式都无需在本机安装 Go 工具链</span>
+          <span id="ai-bin-hint" class="qp-ai-hint">两种方式均无需在本机安装 Go 工具链</span>
           <select id="ai-bin" v-model="binaryMode" aria-describedby="ai-bin-hint">
-            <option value="same-origin">同源托管：AI 自动拉官方 Release 校验并随 Worker 发布（推荐）</option>
-            <option value="github-release">直连 GitHub Release（海外 VPS 推荐，免下载）</option>
+            <option value="same-origin">同源托管：AI 拉官方 Release 校验发布（推荐）</option>
+            <option value="github-release">直连 GitHub Release（海外 VPS 免下载）</option>
           </select>
         </div>
       </div>
     </fieldset>
 
-    <div class="qp-ai-prompt-bar">
-      <button type="button" class="qp-btn qp-btn-primary" @click="copyPrompt">
-        {{ copied ? "✓ 已复制专属 AI 部署提示词" : "📋 一键复制专属 AI 部署提示词" }}
-      </button>
-      <span class="qp-ai-status" role="status" aria-live="polite">
-        {{ copied ? "直接粘贴发送给 Antigravity / Claude Code / Cursor / Codex 即可自动开始" : "支持 Antigravity · Claude Code · Cursor · Codex · Gemini CLI" }}
-      </span>
+    <div class="qp-ai-code-card">
+      <div class="qp-ai-code-head">
+        <div class="qp-ai-code-meta">
+          <span class="qp-ai-code-title">专属部署提示词（实时同步）</span>
+          <span class="qp-ai-status" role="status" aria-live="polite">
+            {{ copied ? "✓ 已复制到剪贴板，直接发给 AI Agent 即可" : "支持 Antigravity · Claude Code · Cursor · Codex · Gemini CLI" }}
+          </span>
+        </div>
+        <div class="qp-ai-code-actions">
+          <button type="button" class="qp-btn qp-btn-sm" @click="resetDefaults">
+            重置默认
+          </button>
+          <button type="button" class="qp-btn qp-btn-primary qp-btn-sm" @click="copyPrompt">
+            {{ copied ? "✓ 已复制提示词" : "一键复制提示词" }}
+          </button>
+        </div>
+      </div>
+      <pre class="qp-ai-pre">{{ generatedPrompt }}</pre>
     </div>
-
-    <pre class="qp-ai-pre">{{ generatedPrompt }}</pre>
   </div>
 </template>

@@ -42,14 +42,14 @@ export default defineConfig({
 
     nav: [
       { text: "首页", link: "/" },
-      { text: "🤖 AI 一键部署", link: "/guide/ai-deploy" },
+      { text: "AI 一键部署", link: "/guide/ai-deploy" },
       { text: "图解部署", link: "/guide/getting-started" },
       {
         text: "运维文档",
         items: [
-          { text: "AI Agent 一键自动部署", link: "/guide/ai-deploy" },
+          { text: "AI Agent 一键部署", link: "/guide/ai-deploy" },
           { text: "图解 0→1 部署指南", link: "/guide/getting-started" },
-          { text: "Agent 接入与管理", link: "/guide/agent-setup" },
+          { text: "Linux Agent 接入与管理", link: "/guide/agent-setup" },
           { text: "计费口径与防挖矿告警", link: "/guide/billing-and-alerts" },
           { text: "安全架构与红线", link: "/guide/security" },
           { text: "故障排查与速查表", link: "/guide/troubleshooting" },
@@ -57,7 +57,7 @@ export default defineConfig({
         ],
       },
       {
-        text: "⚡ 在线交互演示",
+        text: "在线 Demo",
         link: "/demo/index.html",
         target: "_blank",
         rel: "noopener",
@@ -69,7 +69,7 @@ export default defineConfig({
         {
           text: "入门与部署",
           items: [
-            { text: "🤖 AI Agent 一键部署（推荐）", link: "/guide/ai-deploy" },
+            { text: "AI Agent 一键部署（推荐）", link: "/guide/ai-deploy" },
             { text: "图解 0→1 免费部署指南", link: "/guide/getting-started" },
             { text: "Linux Agent 接入与管理", link: "/guide/agent-setup" },
           ],
@@ -90,7 +90,7 @@ export default defineConfig({
           text: "免部署体验",
           items: [
             {
-              text: "打开零后端交互式 Demo ↗",
+              text: "打开零后端交互式 Demo",
               link: "/demo/index.html",
               target: "_blank",
               rel: "noopener",

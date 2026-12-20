@@ -10,15 +10,15 @@ hero:
     alt: QuietPulse 静默脉搏脉冲徽标
   actions:
     - theme: brand
-      text: ⚡ 在线体验交互 Demo
+      text: 在线体验交互 Demo
       link: /demo/index.html
       target: _blank
       rel: noopener
     - theme: alt
-      text: 🤖 AI Agent 一键部署
+      text: AI Agent 一键部署
       link: /guide/ai-deploy
     - theme: alt
-      text: 图解手动部署
+      text: 图解部署指南
       link: /guide/getting-started
 
 features:
