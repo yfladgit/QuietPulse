@@ -2,6 +2,7 @@ import { build } from "esbuild";
 import { copyFileSync, mkdirSync, existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { emitPwaIconsToDir } from "./pwa-icons.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, "..");
@@ -21,6 +22,10 @@ if (existsSync(resolve(webDir, "_headers"))) {
 if (existsSync(resolve(webDir, "favicon.svg"))) {
   copyFileSync(resolve(webDir, "favicon.svg"), resolve(pubDir, "favicon.svg"));
 }
+if (existsSync(resolve(webDir, "manifest.webmanifest"))) {
+  copyFileSync(resolve(webDir, "manifest.webmanifest"), resolve(pubDir, "manifest.webmanifest"));
+}
+emitPwaIconsToDir(pubDir);
 
 await build({
   entryPoints: [resolve(webDir, "app.ts")],
@@ -32,4 +37,4 @@ await build({
   sourcemap: false,
 });
 
-console.log("[QuietPulse] Frontend assets built into worker/public/");
+console.log("[QuietPulse] Frontend assets & PWA icons built into worker/public/");

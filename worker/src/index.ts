@@ -7,10 +7,18 @@ import {
   handleDeleteServer,
   handleEventsList,
   handleGetSettings,
+  handleMuteServer,
   handleOverview,
+  handlePasskeyDelete,
+  handlePasskeyLoginOptions,
+  handlePasskeyLoginVerify,
+  handlePasskeyRegisterOptions,
+  handlePasskeyRegisterVerify,
+  handlePasskeysList,
   handlePutSettings,
   handleReorderServers,
   handleRotateToken,
+  handleSendDigestNow,
   handleServerHistory,
   handleTestNotify,
   handleUpdateServer,
@@ -90,6 +98,24 @@ export default {
         }
         return withSecurityHeaders(await handleAuthLogin(req, env), true);
       }
+      if (pathname === "/api/v1/auth/passkey/login-options" && method === "POST") {
+        if (!isSameOriginRequest(req, url, false)) {
+          return withSecurityHeaders(
+            Response.json({ ok: false, error: "Forbidden cross-origin request" }, { status: 403 }),
+            true
+          );
+        }
+        return withSecurityHeaders(await handlePasskeyLoginOptions(req, env), true);
+      }
+      if (pathname === "/api/v1/auth/passkey/login-verify" && method === "POST") {
+        if (!isSameOriginRequest(req, url, false)) {
+          return withSecurityHeaders(
+            Response.json({ ok: false, error: "Forbidden cross-origin request" }, { status: 403 }),
+            true
+          );
+        }
+        return withSecurityHeaders(await handlePasskeyLoginVerify(req, env), true);
+      }
       if (pathname === "/api/v1/auth/logout" && method === "POST") {
         if (!isSameOriginRequest(req, url, true)) {
           return withSecurityHeaders(
@@ -153,6 +179,20 @@ export default {
         if (revokeEnrollMatch && method === "DELETE") {
           return withSecurityHeaders(await handleRevokeEnrollToken(revokeEnrollMatch[1], env), true);
         }
+        if (pathname === "/api/v1/auth/passkeys" && method === "GET") {
+          return withSecurityHeaders(await handlePasskeysList(env), true);
+        }
+        if (pathname === "/api/v1/auth/passkeys/register-options" && method === "POST") {
+          return withSecurityHeaders(await handlePasskeyRegisterOptions(req, env), true);
+        }
+        if (pathname === "/api/v1/auth/passkeys/register-verify" && method === "POST") {
+          return withSecurityHeaders(await handlePasskeyRegisterVerify(req, env), true);
+        }
+        const delPasskeyMatch = /^\/api\/v1\/auth\/passkeys\/([A-Za-z0-9_-]+)$/.exec(pathname);
+        if (delPasskeyMatch && method === "DELETE") {
+          return withSecurityHeaders(await handlePasskeyDelete(delPasskeyMatch[1], env), true);
+        }
+
         if (pathname === "/api/v1/settings" && method === "GET") {
           return withSecurityHeaders(await handleGetSettings(env, req), true);
         }
@@ -161,6 +201,9 @@ export default {
         }
         if (pathname === "/api/v1/notify/test" && method === "POST") {
           return withSecurityHeaders(await handleTestNotify(env), true);
+        }
+        if (pathname === "/api/v1/notify/digest" && method === "POST") {
+          return withSecurityHeaders(await handleSendDigestNow(env), true);
         }
         if (pathname === "/api/v1/backup/export" && method === "GET") {
           return withSecurityHeaders(await handleBackupExport(env, req), true);
@@ -182,6 +225,11 @@ export default {
         const rotateMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)\/rotate-token$/.exec(pathname);
         if (rotateMatch && method === "POST") {
           return withSecurityHeaders(await handleRotateToken(rotateMatch[1], env), true);
+        }
+
+        const muteMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)\/mute$/.exec(pathname);
+        if (muteMatch && method === "POST") {
+          return withSecurityHeaders(await handleMuteServer(muteMatch[1], req, env), true);
         }
 
         const srvMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)$/.exec(pathname);

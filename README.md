@@ -1,5 +1,7 @@
 # QuietPulse（静默脉搏）
 
+**简体中文** ｜ **[English (README.en.md)](README.en.md)**
+
 [![CI](https://github.com/yfladgit/QuietPulse/actions/workflows/ci.yml/badge.svg)](https://github.com/yfladgit/QuietPulse/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/yfladgit/QuietPulse?display_name=tag&color=10b981)](https://github.com/yfladgit/QuietPulse/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-06b6d4.svg)](LICENSE)
@@ -13,11 +15,11 @@
 
 ## 核心特性与安全红线
 
-- **真正低频静默、零常驻长连接**：不使用 Durable Objects / WebSocket；Go 只读静态 Agent（`CGO_ENABLED=0`）每 `60s` 发起一次无状态 `HTTPS POST`（显式关闭 HTTP/TCP Keep-Alive，发完即断）；支持显式 `--ip-family v4|v6`、Cloudflare Access Service Token（`--cf-access-id`/`--cf-access-secret`）以及独立上报域名与面板解耦；国内机晚高峰断连时在内存环形队列缓存最近 **120–180 个采样点（2–3 小时）**，恢复后单次批量补传并完整归档至 30/90 天历史表。
-- **天生零远控、零入站端口、零主动拨测**：无 WebSSH、无远程命令下发、无自动更新、无 Ping/TCP 延迟拨测、无第三方 IP 地理查询（由 Cloudflare 边缘 `request.cf` 原生判别国内外与推荐离线防抖阈值）；每台服务器独立上报 `Token`（D1 仅存 SHA-256 哈希）；安装脚本自动校验 ELF 魔数、架构 `e_machine` 与 SHA-256，支持 **systemd（自动识别无 `CAP_SYS_ADMIN` 的非特权 LXC/Podman 容器，零 `226/NAMESPACE` 报错）与 OpenRC（Alpine Linux）**。
-- **精准月流量续算、超售透视与 D1 免费配额极致优化**：自动排除 `lo / docker* / veth* / tun* / wg*` 及 Linux sysfs 任意自定义命名的网桥、TUN/TAP、WireGuard、VXLAN、MACVLAN、VLAN 虚拟接口；支持单节点 **1000 进制 (GB) / 1024 进制 (GiB)**、**自定义账单重置时区（UTC+8 / UTC+0 / 美西等）**、**中转/落地排除总流量池** 与 **快捷续费按钮（+1月/+3月/+1年）**；采集 `CPU Steal %`、容器 `--cgroup-cpu` 真实配额占用与 LXC/OpenVZ/Xen 虚拟化识别；`metrics_raw`（8 天明细）+ `metrics_hourly`（180 天小时聚合）采用纯复合主键 `WITHOUT ROWID` 无冗余二级索引设计，60s 采样下免费版 10 万行/天 D1 写额度可稳定承载 **20+ 台节点**。
-- **多通道边沿告警与持续资源异常监测**：支持 **Cloudflare 原生 `send_email`**、**Resend**、**Brevo**，以及 **企业微信群机器人 Webhook** 与 **Telegram Bot** 多通道并行推送（也可纯 IM 推送不配邮箱）；除离线/恢复、流量 80%&95% 与续费到期提醒外，内置 **防挖矿 CPU 持续高负载（连续 N 分钟）**、**根盘空间爆盘** 与 **内存+Swap 双高压力** 边沿告警（正常心跳零额外 D1 读）；严格状态跃迁触发 + 并发窗口闭环 + 失败冷却自愈重试。
-- **现代原生 Web 面板与脱敏备份迁移**：零框架、零运行时第三方依赖，严格 `script-src 'self'` CSP、请求体上限防护、防爆破登录限流、同源 CSRF 防护、原生 `<dialog>`、`light-dark()` 主题切换、手写交互式 SVG 双曲线、指针/键盘双模 FLIP 卡片排序、后台标签页切回自动刷新与 **一键脱敏 JSON 配置导入/导出**（绝不导出 Token 或密钥密文）。
+- **真正低频静默、零常驻长连接**：不使用 Durable Objects / WebSocket；Go 只读静态 Agent（`CGO_ENABLED=0`）每 `60s` 发起一次无状态 `HTTPS POST`（显式关闭 HTTP/TCP Keep-Alive，发完即断；收到 `SIGTERM/SIGINT` 停机或重启信号时自动补采最终流量增量并限时排空缓存，杜绝重启前丢数）；支持显式 `--ip-family v4|v6`、Cloudflare Access Service Token（`--cf-access-id`/`--cf-access-secret`）以及独立上报域名与面板解耦；国内机晚高峰断连时在内存环形队列缓存最近 **120–180 个采样点（2–3 小时）**，恢复后单次批量补传并完整归档至 30/90 天历史表（30/90 天视图实时联立未归档分钟尾段并按样本数精确加权）。
+- **天生零远控、零入站端口、零主动拨测**：无 WebSSH、无远程命令下发、无自动更新、无 Ping/TCP 延迟拨测、无第三方 IP 地理查询（由 Cloudflare 边缘 `request.cf` 原生判别国内外与推荐离线防抖阈值）；每台服务器独立上报 `Token`（D1 仅存 SHA-256 哈希）；纯 POSIX `/bin/sh` 安装脚本自动兼容 `curl / wget / fetch` 并强制校验 ELF 魔数、架构 `e_machine` 与 SHA-256，全覆盖 **systemd（自动识别无 `CAP_SYS_ADMIN` 的非特权 LXC/Podman 容器，零 `226/NAMESPACE` 报错）、OpenRC（Alpine Linux）、procd（OpenWrt / ImmortalWrt 软路由）与 FreeBSD `rc.d`**。
+- **精准月流量续算、深度 `/proc` 只读透视与 FinOps 成本汇总**：自动排除 `lo / docker* / veth* / tun* / wg*` 及 Linux sysfs 任意自定义命名的网桥、TUN/TAP、WireGuard、VXLAN、MACVLAN、VLAN 虚拟接口；支持单节点 **1000 进制 (GB) / 1024 进制 (GiB)**（总览与详情图表全链路统一）、**自定义账单重置时区（调整重置日/时区自动从历史增量精确回溯重算）**、**中转/落地排除总流量池** 与 **离线汇率 FinOps 多币种月均/年总成本折算**；只读采集 `CPU Steal %`、容器 `--cgroup-cpu` 真实 CPU/内存配额、**内核/cgroup `oom_kill` 杀进程边沿告警**、**双栈 IPv4+IPv6 TCP `inuse/tw` 连接数** 与 **多磁盘挂载点（`QP_DISK_PATH=/,/data` 按设备号去重）**；60s 采样下免费版 10 万行/天 D1 写额度稳定承载 **20+ 台节点**。
+- **全场景零依赖推送、维护静音窗口与每周健康周报**：支持 **Cloudflare 原生 `send_email` / Resend / Brevo**，以及 **企业微信、Telegram、Bark (iOS 强提醒)、飞书/Lark (支持加签)、钉钉 (支持加签)、Discord、Ntfy** 多通道并行推送（面板 AES-256-GCM 加密金库 + 只写不回显 + 防 SSRF 校验）；支持 **节点维护静音窗口（1h / 6h / 24h，期间数据与计费 100% 照常入库，静音到期若仍异常自动补发告警）**、**每周健康与续费摘要周报**，并将离线防抖冷却与通道重试退避完全解耦，确保流量/磁盘/OOM 等独立告警零延迟触发。
+- **现代原生 Web / PWA 双语面板、WebAuthn 免密解锁与脱敏备份迁移**：零框架、零运行时第三方依赖，内置 **原生 WebAuthn / Passkey 硬件免密解锁（基于 Cloudflare Web Crypto 校验 Touch ID / Face ID / Windows Hello / YubiKey）**、**中 / 英双语界面与中英双语告警模板切换**、**PWA 主屏独立窗口安装（无缓存型 Service Worker，确保监控数据实时鲜活）**、严格 `script-src 'self'` CSP、防爆破登录限流、同源 CSRF 防护、原生 `<dialog>`、`light-dark()` 主题切换、手写交互式 SVG 双曲线、指针/键盘双模 FLIP 卡片排序、**`pnpm run upgrade` 一键版本升级助手** 与 **一键脱敏 JSON 配置导入/导出**（绝不导出 Token 或密钥密文）。
 
 ## 设计哲学与适用边界（坚持做什么 / 刻意不做什么）
 
@@ -32,7 +34,7 @@
 
 ## 快速理解：为什么部署会用到 Node.js / pnpm？如何选最省心的部署方式？
 
-GitHub 仓库里存放的是 TypeScript 源码与 6 份 D1 SQL 建表图纸；**Node.js + pnpm + Wrangler 仅在「构建与部署那一分钟」作为一次性打包施工工具使用**，上线后彻底脱离你的电脑，Cloudflare 免费套餐 7×24 独立运行（全程无需安装 Go）。
+GitHub 仓库里存放的是 TypeScript 源码与 7 份 D1 SQL 建表图纸；**Node.js + pnpm + Wrangler 仅在「构建与部署那一分钟」作为一次性打包施工工具使用**，上线后彻底脱离你的电脑，Cloudflare 免费套餐 7×24 独立运行（全程无需安装 Go）。后续版本迭代只需在 `worker/` 目录执行一条 `pnpm run upgrade`，即可自动完成远程 D1 增量迁移、预编译双架构 Agent SHA-256 校验下载、全量自测与 Worker 部署。
 
 ![QuietPulse 部署流水线示意图：从源码到 Cloudflare 上线的 3 种方式](docs/assets/deploy-workflow.png)
 
@@ -123,15 +125,16 @@ pnpm run seed:local
    - **直接使用官方预编译产物（推荐，无需装 Go）**：按上方第二节第 4 步从 [GitHub Releases](https://github.com/yfladgit/QuietPulse/releases/latest) 拉取放入 `worker/public/releases/` 同源托管，或在 `wrangler.jsonc` 中配置 `AGENT_RELEASE_BASE_URL` 直连官方 Release。
    - **自行从源码审计编译（可选）**：在 `agent/` 目录以 `CGO_ENABLED=0` 交叉编译，或在 Fork 仓库通过 [`.github/workflows/build-agent.yml`](.github/workflows/build-agent.yml) 自动执行 `go vet`、`go test` 并产出二进制与 `SHA256SUMS.txt`。
 
-2. **一键接入 Linux VPS（支持单次自动接入或独立 Token 接入）**：
-   - **推荐（单次自动接入，用过即作废）**：在面板点击 `⚡ 单次自动接入` 生成命令并在目标 VPS 执行：
+2. **一键接入 Linux / OpenWrt / FreeBSD 节点（支持单次自动接入或独立 Token 接入）**：
+   - **推荐（单次自动接入，用过即作废）**：在面板点击 `⚡ 单次自动接入` 生成命令并在目标主机执行：
      ```bash
-     curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- \
+     curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- \
        --enroll-key "qpe_<单次接入码>"
      ```
+     *（OpenWrt 等无 `curl`/`sudo` 的极简固件可在 root 下直接运行：`wget -qO- https://pulse.example.com/install-agent.sh | sh -s -- --enroll-key "qpe_..."`）*
    - **手动独立 Token 接入**：在面板新建节点获取专属命令执行：
      ```bash
-     curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- \
+     curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- \
        --endpoint "https://pulse.example.com/api/v1/report" \
        --token "qp_tokyo_edge_01_xxxx" \
        --interval "60s" \
@@ -139,7 +142,7 @@ pnpm run seed:local
      ```
    - **已有节点无感原地升级（保留现有 Token 与 `agent.env`）**：
      ```bash
-     curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- --upgrade-only
+     curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --upgrade-only
      ```
    - **国内机优选 Cloudflare IP（多 IP 自动故障切换 + DNS 回退）**：在 `/etc/quietpulse/agent.env` 中追加 `QP_RESOLVE_IP=优选IP1,优选IP2`（支持方括号 IPv6）后执行 `sudo systemctl restart qp-agent.service` 即可，保留完整 HTTPS SNI 校验；重跑安装脚本会自动保留 `QP_RESOLVE_IP` 与 `QP_DISK_PATH`。
 

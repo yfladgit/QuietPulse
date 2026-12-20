@@ -1,4 +1,5 @@
-import { GB, MB, fmtGB, fmtRate, fmtTimeCN } from "./format";
+import { bytesPerTrafficGB, fmtGB, fmtRate, fmtTimeCN, trafficUnitLabel } from "./format";
+import { tr } from "./i18n";
 import type { HistoryPoint, SparkPoint } from "./types";
 
 export function buildRadialGaugeSvg(pctVal: number, strokeVar: string): string {
@@ -62,9 +63,10 @@ export function renderInteractiveCpuChart(
   includeDate: boolean
 ): void {
   if (!pts || pts.length === 0) {
-    box.innerHTML = `<div class="qp-muted-xs">当前时间跨度暂无历史采样点</div>`;
-    readout.textContent = "暂无数据";
-    readout.title = "暂无数据";
+    box.innerHTML = `<div class="qp-muted-xs">${tr("当前时间跨度暂无历史采样点", "No historical samples in this time window")}</div>`;
+    const emptyMsg = tr("暂无数据", "No data");
+    readout.textContent = emptyMsg;
+    readout.title = emptyMsg;
     return;
   }
 
@@ -91,7 +93,10 @@ export function renderInteractiveCpuChart(
 
   const peakCpu = Math.max(...pts.map((p) => p.cpu_max || p.cpu_avg)).toFixed(1);
   const latestPt = pts[pts.length - 1];
-  const defaultCpuSummary = `当前 CPU ${latestPt.cpu_avg}% (区间峰值 ${peakCpu}%) · 内存 ${latestPt.mem_avg}%`;
+  const defaultCpuSummary = tr(
+    `当前 CPU ${latestPt.cpu_avg}% (区间峰值 ${peakCpu}%) · 内存 ${latestPt.mem_avg}%`,
+    `Latest CPU ${latestPt.cpu_avg}% (Peak ${peakCpu}%) · RAM ${latestPt.mem_avg}%`
+  );
   readout.textContent = defaultCpuSummary;
   readout.title = defaultCpuSummary;
 
@@ -151,7 +156,10 @@ export function renderInteractiveCpuChart(
     mDot.setAttribute("cy", yAt(p.mem_avg).toFixed(1));
     mDot.setAttribute("visibility", "visible");
 
-    const txt = `[${fmtTimeCN(p.bucket_ts, true)}] CPU均值 ${p.cpu_avg}% (峰 ${p.cpu_max}%) · 内存 ${p.mem_avg}% · 磁盘 ${p.disk_pct}%`;
+    const txt = tr(
+      `[${fmtTimeCN(p.bucket_ts, true)}] CPU均值 ${p.cpu_avg}% (峰 ${p.cpu_max}%) · 内存 ${p.mem_avg}% · 磁盘 ${p.disk_pct}%`,
+      `[${fmtTimeCN(p.bucket_ts, true)}] CPU ${p.cpu_avg}% (Peak ${p.cpu_max}%) · RAM ${p.mem_avg}% · Disk ${p.disk_pct}%`
+    );
     readout.textContent = txt;
     readout.title = txt;
   });
@@ -169,12 +177,14 @@ export function renderInteractiveTrafficChart(
   box: HTMLElement,
   readout: HTMLElement,
   pts: HistoryPoint[],
-  includeDate: boolean
+  includeDate: boolean,
+  unitBase: 1000 | 1024 = 1024
 ): void {
   if (!pts || pts.length === 0) {
-    box.innerHTML = `<div class="qp-muted-xs">当前时间跨度暂无流量分桶数据</div>`;
-    readout.textContent = "暂无数据";
-    readout.title = "暂无数据";
+    box.innerHTML = `<div class="qp-muted-xs">${tr("当前时间跨度暂无流量分桶数据", "No traffic bucket data in this time window")}</div>`;
+    const emptyMsg = tr("暂无数据", "No data");
+    readout.textContent = emptyMsg;
+    readout.title = emptyMsg;
     return;
   }
 
@@ -187,15 +197,23 @@ export function renderInteractiveTrafficChart(
   const pw = w - padL - padR;
   const ph = h - padT - padB;
 
+  const gbUnit = bytesPerTrafficGB(unitBase);
+  const mbUnit = unitBase === 1000 ? 1_000_000 : 1024 ** 2;
+  const gbLabel = trafficUnitLabel(unitBase);
+  const mbLabel = unitBase === 1000 ? "MB" : "MiB";
+
   const totals = pts.map((p) => (p.rx_bytes || 0) + (p.tx_bytes || 0));
-  const maxBytes = Math.max(MB * 10, ...totals);
-  const useGB = maxBytes >= GB;
-  const unitDiv = useGB ? GB : MB;
-  const unitName = useGB ? "GB" : "MB";
+  const maxBytes = Math.max(mbUnit * 10, ...totals);
+  const useGB = maxBytes >= gbUnit;
+  const unitDiv = useGB ? gbUnit : mbUnit;
+  const unitName = useGB ? gbLabel : mbLabel;
 
   const sumRx = pts.reduce((a, p) => a + (p.rx_bytes || 0), 0);
   const sumTx = pts.reduce((a, p) => a + (p.tx_bytes || 0), 0);
-  const defaultSummary = `区间累计 ↓${fmtGB(sumRx)} GB · ↑${fmtGB(sumTx)} GB (合计 ${fmtGB(sumRx + sumTx)} GB)`;
+  const defaultSummary = tr(
+    `区间累计 ↓${fmtGB(sumRx, unitBase)} ${gbLabel} · ↑${fmtGB(sumTx, unitBase)} ${gbLabel} (合计 ${fmtGB(sumRx + sumTx, unitBase)} ${gbLabel})`,
+    `Window Sum ↓${fmtGB(sumRx, unitBase)} ${gbLabel} · ↑${fmtGB(sumTx, unitBase)} ${gbLabel} (Total ${fmtGB(sumRx + sumTx, unitBase)} ${gbLabel})`
+  );
   readout.textContent = defaultSummary;
   readout.title = defaultSummary;
 
@@ -254,7 +272,10 @@ export function renderInteractiveTrafficChart(
     }
     const rxStr = ((p.rx_bytes || 0) / unitDiv).toFixed(2);
     const txStr = ((p.tx_bytes || 0) / unitDiv).toFixed(2);
-    const txt = `[${fmtTimeCN(p.bucket_ts, true)}] ↓${rxStr} ${unitName} · ↑${txStr} ${unitName} · 峰值速率 ${fmtRate((p.rx_rate_bps || 0) + (p.tx_rate_bps || 0))}`;
+    const txt = tr(
+      `[${fmtTimeCN(p.bucket_ts, true)}] ↓${rxStr} ${unitName} · ↑${txStr} ${unitName} · 峰值速率 ${fmtRate((p.rx_rate_bps || 0) + (p.tx_rate_bps || 0))}`,
+      `[${fmtTimeCN(p.bucket_ts, true)}] ↓${rxStr} ${unitName} · ↑${txStr} ${unitName} · Peak ${fmtRate((p.rx_rate_bps || 0) + (p.tx_rate_bps || 0))}`
+    );
     readout.textContent = txt;
     readout.title = txt;
   });

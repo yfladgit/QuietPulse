@@ -20,27 +20,49 @@ import {
   bytesPerTrafficGB,
   computeBillableBytes,
   computeBillingCycleKey,
+  computeCycleStartEpochSec,
   daysUntilExpiry,
   daysUntilNextReset,
   normalizeTrafficUnitBase,
   normalizeTzOffsetMin,
 } from "./billing";
+import { dispatchWeeklyHealthDigest } from "./cron";
 import {
   OFFICIAL_TELEGRAM_API_BASE,
   dispatchAlert,
   evaluateNotifyConfigStatus,
   isValidNotifyProvider,
   loadResolvedNotifyState,
+  loadRuntimeNotifySettings,
+  normalizeAlertLocale,
   resolveNotifyStateFromRaw,
   sanitizeEmailHeader,
+  validateBarkWebhookUrl,
   validateCustomReportOrigin,
+  validateDingTalkWebhookUrl,
+  validateDiscordWebhookUrl,
+  validateFeishuWebhookUrl,
+  validateNtfyAccessToken,
+  validateNtfyTopicUrl,
+  validateSigningSecret,
   validateTelegramApiBase,
   validateTelegramBotToken,
   validateTelegramChatId,
   validateWeComWebhookUrl,
+  type ExtraVaultChannelKey,
   type StoredNotifySettings,
+  type StoredVaultItem,
 } from "./notify";
-import type { BillingMode, Env, ServerRow, SparkPoint } from "./types";
+import {
+  createLoginAssertionOptions,
+  createRegistrationOptions,
+  deleteStoredPasskey,
+  loadStoredPasskeys,
+  toPublicPasskeyList,
+  verifyAndStoreRegistration,
+  verifyLoginAssertion,
+} from "./passkey";
+import type { BillingMode, DiskMountItem, Env, ServerRow, SparkPoint } from "./types";
 
 const VALID_BILLING_MODES = new Set<BillingMode>(["bidirectional", "tx_only", "max_dir"]);
 
@@ -123,6 +145,18 @@ function serializeServerForClient(s: ServerRow, nowSec: number) {
     sparkline = [];
   }
 
+  let diskMounts: DiskMountItem[] = [];
+  try {
+    const parsedMounts = JSON.parse(s.disk_mounts_json || "[]");
+    if (Array.isArray(parsedMounts)) diskMounts = parsedMounts;
+  } catch {
+    diskMounts = [];
+  }
+
+  const rawMutedUntil = Number(s.muted_until || 0);
+  const activeMutedUntil = rawMutedUntil > nowSec ? rawMutedUntil : 0;
+  const rawOomKills = typeof s.oom_kills === "number" ? Math.floor(s.oom_kills) : -1;
+
   return {
     id: s.id,
     name: s.name,
@@ -150,6 +184,7 @@ function serializeServerForClient(s: ServerRow, nowSec: number) {
     offline_threshold_sec: s.offline_threshold_sec,
     report_interval_sec: s.report_interval_sec,
     notes: s.notes,
+    muted_until: activeMutedUntil,
 
     status: s.status,
     os_info: s.os_info,
@@ -164,6 +199,10 @@ function serializeServerForClient(s: ServerRow, nowSec: number) {
     cpu_pct: s.cpu_pct,
     cpu_steal_pct: Number(s.cpu_steal_pct || 0),
     resource_alert_mask: Number(s.resource_alert_mask || 0),
+    oom_kills: rawOomKills >= 0 ? rawOomKills : 0,
+    tcp_inuse: Math.max(0, Number(s.tcp_inuse || 0)),
+    tcp_tw: Math.max(0, Number(s.tcp_tw || 0)),
+    tcp_orphan: Math.max(0, Number(s.tcp_orphan || 0)),
     load_1: s.load_1,
     load_5: s.load_5,
     load_15: s.load_15 || 0,
@@ -173,6 +212,7 @@ function serializeServerForClient(s: ServerRow, nowSec: number) {
     swap_total_bytes: s.swap_total_bytes,
     disk_used_bytes: s.disk_used_bytes,
     disk_total_bytes: s.disk_total_bytes,
+    disk_mounts: diskMounts,
     rx_rate_bps: s.rx_rate_bps,
     tx_rate_bps: s.tx_rate_bps,
     detected_nic: s.detected_nic,
@@ -253,6 +293,121 @@ export function handleAuthLogout(req: Request): Response {
   );
 }
 
+export async function handlePasskeyLoginOptions(req: Request, env: Env): Promise<Response> {
+  const clientIp = getClientIp(req);
+  const limitCheck = checkLoginRateLimit(clientIp);
+  if (!limitCheck.allowed) {
+    const waitMin = Math.max(1, Math.ceil(limitCheck.retryAfterSec / 60));
+    return Response.json(
+      { ok: false, error: `登录失败次数过多，请 ${waitMin} 分钟后再试` },
+      { status: 429, headers: { "Retry-After": String(limitCheck.retryAfterSec) } }
+    );
+  }
+  const isLocal = isLocalRequest(req);
+  if (!isLocal && !isAdminPasswordConfigured(env)) {
+    return Response.json(
+      { ok: false, error: "生产环境尚未配置 ADMIN_PASSWORD" },
+      { status: 503 }
+    );
+  }
+  const res = await createLoginAssertionOptions(req, env);
+  if (!res.ok) {
+    return Response.json({ ok: false, error: res.error }, { status: res.status });
+  }
+  return Response.json({ ok: true, challenge_id: res.challenge_id, options: res.options });
+}
+
+export async function handlePasskeyLoginVerify(req: Request, env: Env): Promise<Response> {
+  const clientIp = getClientIp(req);
+  const limitCheck = checkLoginRateLimit(clientIp);
+  if (!limitCheck.allowed) {
+    const waitMin = Math.max(1, Math.ceil(limitCheck.retryAfterSec / 60));
+    return Response.json(
+      { ok: false, error: `登录失败次数过多，请 ${waitMin} 分钟后再试` },
+      { status: 429, headers: { "Retry-After": String(limitCheck.retryAfterSec) } }
+    );
+  }
+  const isLocal = isLocalRequest(req);
+  if (!isLocal && !isAdminPasswordConfigured(env)) {
+    return Response.json(
+      { ok: false, error: "生产环境尚未配置 ADMIN_PASSWORD" },
+      { status: 503 }
+    );
+  }
+  const body = await readJsonObject(req);
+  if (!body) {
+    return Response.json({ ok: false, error: "请求格式错误" }, { status: 400 });
+  }
+  const verified = await verifyLoginAssertion(req, env, body);
+  if (!verified.ok) {
+    const failState = recordLoginFailure(clientIp);
+    if (failState.locked) {
+      const waitMin = Math.max(1, Math.ceil(failState.retryAfterSec / 60));
+      return Response.json(
+        { ok: false, error: `连续验证失败过多，当前 IP 已临时锁定 ${waitMin} 分钟` },
+        { status: 429, headers: { "Retry-After": String(failState.retryAfterSec) } }
+      );
+    }
+    return Response.json({ ok: false, error: verified.error }, { status: verified.status });
+  }
+
+  clearLoginFailures(clientIp);
+  const isHttps = new URL(req.url).protocol === "https:";
+  const { cookie, expiresAt } = await createSessionCookie(env, isHttps, isLocal);
+  return Response.json(
+    {
+      ok: true,
+      expires_at: expiresAt,
+      credential_label: verified.credentialLabel,
+      default_dev_password: isUsingDefaultDevPassword(env, req),
+    },
+    { headers: { "Set-Cookie": cookie } }
+  );
+}
+
+export async function handlePasskeysList(env: Env): Promise<Response> {
+  const list = await loadStoredPasskeys(env);
+  return Response.json({ ok: true, passkeys: toPublicPasskeyList(list) });
+}
+
+export async function handlePasskeyRegisterOptions(req: Request, env: Env): Promise<Response> {
+  const body = (await readJsonObject(req)) || {};
+  const label = typeof body.label === "string" ? body.label.trim() : "";
+  const res = await createRegistrationOptions(req, env, label);
+  if (!res.ok) {
+    return Response.json({ ok: false, error: res.error }, { status: res.status });
+  }
+  return Response.json({ ok: true, challenge_id: res.challenge_id, options: res.options });
+}
+
+export async function handlePasskeyRegisterVerify(req: Request, env: Env): Promise<Response> {
+  const body = await readJsonObject(req);
+  if (!body) {
+    return Response.json({ ok: false, error: "请求格式错误" }, { status: 400 });
+  }
+  const res = await verifyAndStoreRegistration(req, env, body);
+  if (!res.ok) {
+    return Response.json({ ok: false, error: res.error }, { status: res.status });
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const newest = res.passkeys[res.passkeys.length - 1];
+  await env.DB.prepare(
+    `INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel)
+     VALUES (?, 'system', 'QuietPulse 安全', 'system', 'info', '已绑定 WebAuthn Passkey 免密密钥', ?, 0, '')`
+  )
+    .bind(
+      nowSec,
+      `已新增硬件通行密钥「${newest?.label || "Passkey"}」(${newest?.hint || ""})，支持指纹 / Face ID / Windows Hello 免口令解锁面板。`
+    )
+    .run();
+  return Response.json({ ok: true, passkeys: res.passkeys });
+}
+
+export async function handlePasskeyDelete(credentialId: string, env: Env): Promise<Response> {
+  const res = await deleteStoredPasskey(env, credentialId);
+  return Response.json({ ok: true, deleted: res.ok, passkeys: res.passkeys });
+}
+
 export async function handleOverview(env: Env, req?: Request): Promise<Response> {
   const nowSec = Math.floor(Date.now() / 1000);
   const allowDevKey = req ? isLocalRequest(req) : true;
@@ -269,15 +424,15 @@ export async function handleOverview(env: Env, req?: Request): Promise<Response>
   // Estimate steady-state daily D1 Free-tier consumption (post-0004 PK-only time-series tables):
   // - Writes: per report (1 metrics_raw + 1 servers) + daily raw purge (1) + hourly 4h-window rollup & hourly purge (120/node) + meta (25)
   // - Reads: 1m cron (servers + 2 meta) + heartbeat token lookup (1) + 4h-window hourly rollup (4) + daily purge (1)
-  const activeCount = Math.max(1, servers.length);
+  const activeCount = servers.length;
   const avgInterval =
-    servers.length > 0
+    activeCount > 0
       ? servers.reduce((acc, s) => acc + Math.max(30, s.report_interval_sec || 60), 0) /
-        servers.length
+        activeCount
       : 60;
-  const estDailyReports = Math.round((86400 / avgInterval) * activeCount);
+  const estDailyReports = activeCount > 0 ? Math.round((86400 / avgInterval) * activeCount) : 0;
   const estDailyWrites = estDailyReports * 3 + 120 * activeCount + 25;
-  const estDailyReads = 1440 * (activeCount + 2) + estDailyReports * 6;
+  const estDailyReads = 1440 * (activeCount + 3) + estDailyReports * 6;
 
   return Response.json({
     ok: true,
@@ -293,6 +448,12 @@ export async function handleOverview(env: Env, req?: Request): Promise<Response>
       email_to: notifySettings.emailTo,
       wecom_enabled: notifySettings.wecomEnabled,
       telegram_enabled: notifySettings.telegramEnabled,
+      bark_enabled: notifySettings.barkEnabled,
+      feishu_enabled: notifySettings.feishuEnabled,
+      dingtalk_enabled: notifySettings.dingtalkEnabled,
+      discord_enabled: notifySettings.discordEnabled,
+      ntfy_enabled: notifySettings.ntfyEnabled,
+      weekly_digest_enabled: notifySettings.weeklyDigestEnabled,
       config_ready: notifyStatus.ready,
       config_issue: notifyStatus.issue,
       wecom_reserved: notifyState.bindings.has_wecom,
@@ -380,34 +541,65 @@ export async function handleServerHistory(
     });
   }
 
-  // 30d or 90d -> query `metrics_hourly` (only ~720 or ~2160 rows scanned!)
+  // 30d or 90d -> query `metrics_hourly` PLUS live un-rolled-up current hour from `metrics_raw`
+  // (eliminates up-to-59-minute lag on 30d/90d charts and applies sample-weighted averaging)
   const days = range === "90d" ? 90 : 30;
   const since = nowSec - days * 86400;
   const bucketSec = days === 90 ? 6 * 3600 : 3600;
+  const currentHourFloor = Math.floor(nowSec / 3600) * 3600;
+  const liveRawSince = Math.max(since, currentHourFloor);
 
   const { results } = await env.DB.prepare(
     `SELECT
        CAST(hour_ts / ? AS INTEGER) * ? AS bucket_ts,
-       ROUND(AVG(cpu_avg), 1) AS cpu_avg,
+       ROUND(SUM(cpu_avg * samples) / MAX(1, SUM(samples)), 1) AS cpu_avg,
        ROUND(MAX(cpu_max), 1) AS cpu_max,
-       ROUND(AVG(mem_avg), 1) AS mem_avg,
+       ROUND(SUM(mem_avg * samples) / MAX(1, SUM(samples)), 1) AS mem_avg,
        ROUND(MAX(disk_max), 1) AS disk_pct,
        MAX(rx_rate_max) AS rx_rate_bps,
        MAX(tx_rate_max) AS tx_rate_bps,
        SUM(rx_bytes) AS rx_bytes,
        SUM(tx_bytes) AS tx_bytes
-     FROM metrics_hourly
-     WHERE server_id = ? AND hour_ts >= ?
+     FROM (
+       SELECT hour_ts, samples, cpu_avg, cpu_max, mem_avg, disk_max, rx_rate_max, tx_rate_max, rx_bytes, tx_bytes
+       FROM metrics_hourly
+       WHERE server_id = ? AND hour_ts >= ? AND hour_ts < ?
+       UNION ALL
+       SELECT
+         (ts / 3600) * 3600 AS hour_ts,
+         COUNT(*) AS samples,
+         AVG(cpu_pct) AS cpu_avg,
+         MAX(cpu_pct) AS cpu_max,
+         AVG(mem_pct) AS mem_avg,
+         MAX(disk_pct) AS disk_max,
+         MAX(rx_rate_bps) AS rx_rate_max,
+         MAX(tx_rate_bps) AS tx_rate_max,
+         SUM(rx_delta_bytes) AS rx_bytes,
+         SUM(tx_delta_bytes) AS tx_bytes
+       FROM metrics_raw
+       WHERE server_id = ? AND ts >= ?
+       GROUP BY (ts / 3600) * 3600
+     )
      GROUP BY CAST(hour_ts / ? AS INTEGER) * ?
      ORDER BY bucket_ts ASC`
   )
-    .bind(bucketSec, bucketSec, serverId, since, bucketSec, bucketSec)
+    .bind(
+      bucketSec,
+      bucketSec,
+      serverId,
+      since,
+      currentHourFloor,
+      serverId,
+      liveRawSince,
+      bucketSec,
+      bucketSec
+    )
     .all();
 
   return Response.json({
     ok: true,
-    source: "metrics_hourly",
-    granularity: days === 90 ? "6h (自 90 天小时归档表)" : "1h (自小时归档表)",
+    source: "metrics_hourly+live",
+    granularity: days === 90 ? "6h (小时归档 + 实时分钟尾段加权)" : "1h (小时归档 + 实时分钟尾段)",
     range,
     points: results,
   });
@@ -794,6 +986,16 @@ export async function handleUpdateServer(
       cycleRx = 0;
       cycleTx = targetBytes;
     }
+  } else if (resetDayChanged && existing.last_seen_at > 0) {
+    // Reconstruct exact cycle RX/TX bytes from recorded historical deltas when reset day or timezone changes!
+    const cycleStartSec = computeCycleStartEpochSec(expectedCycleKey, nextTzOffset);
+    if (cycleStartSec !== null) {
+      const recon = await reconstructCycleBytesFromHistory(env, serverId, cycleStartSec, nowSec);
+      if (recon.hasHistory) {
+        cycleRx = recon.rxBytes;
+        cycleTx = recon.txBytes;
+      }
+    }
   }
 
   // Keep traffic alert threshold aligned with the updated quota / unit base / billing mode / calibrated traffic
@@ -948,11 +1150,122 @@ export async function handleDeleteServer(serverId: string, env: Env): Promise<Re
   return Response.json({ ok: true });
 }
 
+async function reconstructCycleBytesFromHistory(
+  env: Env,
+  serverId: string,
+  cycleStartSec: number,
+  nowSec: number
+): Promise<{ hasHistory: boolean; rxBytes: number; txBytes: number }> {
+  const rawWindowCutoff = nowSec - 7 * 86400;
+  if (cycleStartSec >= rawWindowCutoff) {
+    const row = await env.DB.prepare(
+      `SELECT
+         COUNT(*) AS cnt,
+         COALESCE(SUM(rx_delta_bytes), 0) AS rx,
+         COALESCE(SUM(tx_delta_bytes), 0) AS tx
+       FROM metrics_raw
+       WHERE server_id = ? AND ts >= ?`
+    )
+      .bind(serverId, cycleStartSec)
+      .first<{ cnt: number; rx: number; tx: number }>();
+    const cnt = Number(row?.cnt || 0);
+    return {
+      hasHistory: cnt > 0,
+      rxBytes: Math.max(0, Math.floor(Number(row?.rx || 0))),
+      txBytes: Math.max(0, Math.floor(Number(row?.tx || 0))),
+    };
+  }
+
+  const splitHour = Math.ceil(rawWindowCutoff / 3600) * 3600;
+  const startHourFloor = Math.floor(cycleStartSec / 3600) * 3600;
+  const [hRow, rRow] = await Promise.all([
+    env.DB.prepare(
+      `SELECT
+         COUNT(*) AS cnt,
+         COALESCE(SUM(rx_bytes), 0) AS rx,
+         COALESCE(SUM(tx_bytes), 0) AS tx
+       FROM metrics_hourly
+       WHERE server_id = ? AND hour_ts >= ? AND hour_ts < ?`
+    )
+      .bind(serverId, startHourFloor, splitHour)
+      .first<{ cnt: number; rx: number; tx: number }>(),
+    env.DB.prepare(
+      `SELECT
+         COUNT(*) AS cnt,
+         COALESCE(SUM(rx_delta_bytes), 0) AS rx,
+         COALESCE(SUM(tx_delta_bytes), 0) AS tx
+       FROM metrics_raw
+       WHERE server_id = ? AND ts >= ?`
+    )
+      .bind(serverId, splitHour)
+      .first<{ cnt: number; rx: number; tx: number }>(),
+  ]);
+
+  const totalCnt = Number(hRow?.cnt || 0) + Number(rRow?.cnt || 0);
+  return {
+    hasHistory: totalCnt > 0,
+    rxBytes: Math.max(0, Math.floor(Number(hRow?.rx || 0) + Number(rRow?.rx || 0))),
+    txBytes: Math.max(0, Math.floor(Number(hRow?.tx || 0) + Number(rRow?.tx || 0))),
+  };
+}
+
+export async function handleMuteServer(
+  serverId: string,
+  req: Request,
+  env: Env
+): Promise<Response> {
+  const rawBody = await readJsonObject(req);
+  if (!rawBody) {
+    return Response.json({ ok: false, error: "请求体不是合法的 JSON 对象" }, { status: 400 });
+  }
+  const minRes = parseValidatedNumber(rawBody.minutes, 0, 0, 10080, "静音分钟数", true);
+  if (!minRes.ok) {
+    return Response.json({ ok: false, error: minRes.error }, { status: 400 });
+  }
+
+  const existing = await env.DB.prepare("SELECT id, name FROM servers WHERE id = ?")
+    .bind(serverId)
+    .first<{ id: string; name: string }>();
+  if (!existing) {
+    return Response.json({ ok: false, error: "节点不存在" }, { status: 404 });
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const minutes = minRes.value;
+  const mutedUntil = minutes > 0 ? nowSec + minutes * 60 : 0;
+
+  const humanDur =
+    minutes >= 60 && minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`;
+  const title = minutes > 0 ? `开启节点维护静音 (${humanDur})` : "已解除节点维护静音";
+  const detail =
+    minutes > 0
+      ? `已手动开启 ${humanDur} 维护静音窗口，期间心跳指标与月流量照常精准入库，外部告警推送暂时静默（到期若仍异常将自动恢复推送）。`
+      : "已手动解除维护静音窗口，实时异常与离线推送恢复正常。";
+
+  await env.DB.batch([
+    env.DB.prepare("UPDATE servers SET muted_until = ?, updated_at = ? WHERE id = ?").bind(
+      mutedUntil,
+      nowSec,
+      serverId
+    ),
+    env.DB.prepare(
+      `INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel)
+       VALUES (?, ?, ?, 'system', 'info', ?, ?, 0, '')`
+    ).bind(nowSec, serverId, existing.name, title, detail),
+  ]);
+
+  return Response.json({
+    ok: true,
+    id: serverId,
+    muted_until: mutedUntil,
+  });
+}
+
 export async function handleGetSettings(env: Env, req?: Request): Promise<Response> {
   const allowDevKey = req ? isLocalRequest(req) : true;
   // Single kv_meta roundtrip for both notify settings and Cron health cursors
   const metaRows = await env.DB.prepare(
-    "SELECT key, value, updated_at FROM kv_meta WHERE key IN ('notify_settings', 'last_hourly_rollup', 'last_daily_maint')"
+    "SELECT key, value, updated_at FROM kv_meta WHERE key IN ('notify_settings', 'last_hourly_rollup', 'last_daily_maint', 'last_weekly_digest')"
   ).all<{ key: string; value: string; updated_at: number }>();
 
   const metaMap = new Map(metaRows.results.map((r) => [r.key, r]));
@@ -964,6 +1277,7 @@ export async function handleGetSettings(env: Env, req?: Request): Promise<Respon
 
   const hourlyRow = metaMap.get("last_hourly_rollup");
   const dailyRow = metaMap.get("last_daily_maint");
+  const weeklyRow = metaMap.get("last_weekly_digest");
   const notifyStatus = evaluateNotifyConfigStatus(state.publicSettings, env, state.credentials);
 
   return Response.json({
@@ -977,6 +1291,8 @@ export async function handleGetSettings(env: Env, req?: Request): Promise<Respon
       last_hourly_updated_at: Number(hourlyRow?.updated_at || "0") || 0,
       last_daily_maint: dailyRow?.value || "",
       last_daily_updated_at: Number(dailyRow?.updated_at || "0") || 0,
+      last_weekly_digest: weeklyRow?.value || "",
+      last_weekly_updated_at: Number(weeklyRow?.updated_at || "0") || 0,
     },
   });
 }
@@ -991,6 +1307,7 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     emailFrom?: unknown;
     emailTo?: unknown;
     enabled?: unknown;
+    alertLocale?: unknown;
     wecomEnabled?: unknown;
     telegramEnabled?: unknown;
     wecomWebhookUrl?: unknown;
@@ -1000,6 +1317,28 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     tgChatId?: unknown;
     clearTgChatId?: unknown;
     tgApiBase?: unknown;
+    barkEnabled?: unknown;
+    barkWebhookUrl?: unknown;
+    clearBarkWebhook?: unknown;
+    feishuEnabled?: unknown;
+    feishuWebhookUrl?: unknown;
+    clearFeishuWebhook?: unknown;
+    feishuSignSecret?: unknown;
+    clearFeishuSignSecret?: unknown;
+    dingtalkEnabled?: unknown;
+    dingtalkWebhookUrl?: unknown;
+    clearDingtalkWebhook?: unknown;
+    dingtalkSignSecret?: unknown;
+    clearDingtalkSignSecret?: unknown;
+    discordEnabled?: unknown;
+    discordWebhookUrl?: unknown;
+    clearDiscordWebhook?: unknown;
+    ntfyEnabled?: unknown;
+    ntfyTopicUrl?: unknown;
+    clearNtfyTopic?: unknown;
+    ntfyToken?: unknown;
+    clearNtfyToken?: unknown;
+    weeklyDigestEnabled?: unknown;
     resourceAlertsEnabled?: unknown;
     cpuAlertPct?: unknown;
     cpuAlertMinutes?: unknown;
@@ -1186,16 +1525,147 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     nextCustomReportOrigin = originRes.value;
   }
 
+  // Write-only AES-256-GCM Vault updates for Bark / Feishu / DingTalk / Discord / Ntfy
+  const nextExtraVault: Partial<Record<ExtraVaultChannelKey, StoredVaultItem>> = {
+    ...(cur.extraVault || {}),
+  };
+
+  const applyExtraVaultField = async (
+    key: ExtraVaultChannelKey,
+    urlInput: unknown,
+    clearUrl: unknown,
+    urlValidator: (raw: string) => { ok: true; value: string; hint: string } | { ok: false; error: string },
+    urlLabel: string,
+    secretInput?: unknown,
+    clearSecret?: unknown,
+    secretValidator?: (raw: string) => { ok: true; value: string; hint: string } | { ok: false; error: string },
+    secretLabel?: string
+  ): Promise<string | null> => {
+    const existingItem: StoredVaultItem = { ...(nextExtraVault[key] || {}) };
+    if (clearUrl === true) {
+      delete existingItem.enc;
+      delete existingItem.hint;
+    } else if (urlInput !== undefined) {
+      if (typeof urlInput !== "string") return `${urlLabel}必须是字符串`;
+      if (urlInput.trim() !== "") {
+        const v = urlValidator(urlInput);
+        if (!v.ok) return v.error;
+        if (!hasVaultMasterKey(env, allowDevKey)) {
+          return "服务端未配置 SESSION_SECRET 或 ADMIN_PASSWORD，无法加密保存面板凭证";
+        }
+        existingItem.enc = await encryptVaultSecret(env, v.value, allowDevKey);
+        existingItem.hint = v.hint;
+      }
+    }
+
+    if (clearSecret === true) {
+      delete existingItem.secretEnc;
+      delete existingItem.secretHint;
+    } else if (secretInput !== undefined && secretValidator) {
+      if (typeof secretInput !== "string") return `${secretLabel || "密钥"}必须是字符串`;
+      if (secretInput.trim() !== "") {
+        const sv = secretValidator(secretInput);
+        if (!sv.ok) return sv.error;
+        if (!hasVaultMasterKey(env, allowDevKey)) {
+          return "服务端未配置 SESSION_SECRET 或 ADMIN_PASSWORD，无法加密保存面板凭证";
+        }
+        existingItem.secretEnc = await encryptVaultSecret(env, sv.value, allowDevKey);
+        existingItem.secretHint = sv.hint;
+      }
+    }
+
+    if (existingItem.enc || existingItem.secretEnc) {
+      nextExtraVault[key] = existingItem;
+    } else {
+      delete nextExtraVault[key];
+    }
+    return null;
+  };
+
+  const vaultErrors = [
+    await applyExtraVaultField(
+      "bark",
+      body.barkWebhookUrl,
+      body.clearBarkWebhook,
+      validateBarkWebhookUrl,
+      "Bark 推送地址"
+    ),
+    await applyExtraVaultField(
+      "feishu",
+      body.feishuWebhookUrl,
+      body.clearFeishuWebhook,
+      validateFeishuWebhookUrl,
+      "飞书 Webhook URL",
+      body.feishuSignSecret,
+      body.clearFeishuSignSecret,
+      (r) => validateSigningSecret(r, "飞书"),
+      "飞书加签密钥"
+    ),
+    await applyExtraVaultField(
+      "dingtalk",
+      body.dingtalkWebhookUrl,
+      body.clearDingtalkWebhook,
+      validateDingTalkWebhookUrl,
+      "钉钉 Webhook URL",
+      body.dingtalkSignSecret,
+      body.clearDingtalkSignSecret,
+      (r) => validateSigningSecret(r, "钉钉"),
+      "钉钉加签密钥"
+    ),
+    await applyExtraVaultField(
+      "discord",
+      body.discordWebhookUrl,
+      body.clearDiscordWebhook,
+      validateDiscordWebhookUrl,
+      "Discord Webhook URL"
+    ),
+    await applyExtraVaultField(
+      "ntfy",
+      body.ntfyTopicUrl,
+      body.clearNtfyTopic,
+      validateNtfyTopicUrl,
+      "Ntfy 主题地址",
+      body.ntfyToken,
+      body.clearNtfyToken,
+      validateNtfyAccessToken,
+      "Ntfy 访问令牌"
+    ),
+  ].filter((e): e is string => Boolean(e));
+
+  if (vaultErrors.length > 0) {
+    const errMsg = vaultErrors[0];
+    const status = errMsg.includes("SESSION_SECRET") ? 503 : 400;
+    return Response.json({ ok: false, error: errMsg }, { status });
+  }
+
   const nextStored: StoredNotifySettings = {
     provider: nextProvider,
     emailFrom: nextEmailFrom,
     emailTo: nextEmailTo,
     enabled: typeof body.enabled === "boolean" ? body.enabled : cur.enabled,
+    alertLocale:
+      body.alertLocale !== undefined
+        ? normalizeAlertLocale(body.alertLocale)
+        : normalizeAlertLocale(cur.alertLocale),
     wecomEnabled: typeof body.wecomEnabled === "boolean" ? body.wecomEnabled : cur.wecomEnabled,
     telegramEnabled:
       typeof body.telegramEnabled === "boolean" ? body.telegramEnabled : cur.telegramEnabled,
     tgChatId: nextTgChatId,
     tgApiBase: nextTgApiBase,
+    barkEnabled: typeof body.barkEnabled === "boolean" ? body.barkEnabled : Boolean(cur.barkEnabled),
+    feishuEnabled:
+      typeof body.feishuEnabled === "boolean" ? body.feishuEnabled : Boolean(cur.feishuEnabled),
+    dingtalkEnabled:
+      typeof body.dingtalkEnabled === "boolean"
+        ? body.dingtalkEnabled
+        : Boolean(cur.dingtalkEnabled),
+    discordEnabled:
+      typeof body.discordEnabled === "boolean" ? body.discordEnabled : Boolean(cur.discordEnabled),
+    ntfyEnabled: typeof body.ntfyEnabled === "boolean" ? body.ntfyEnabled : Boolean(cur.ntfyEnabled),
+    weeklyDigestEnabled:
+      typeof body.weeklyDigestEnabled === "boolean"
+        ? body.weeklyDigestEnabled
+        : Boolean(cur.weeklyDigestEnabled),
     resourceAlertsEnabled:
       typeof body.resourceAlertsEnabled === "boolean"
         ? body.resourceAlertsEnabled
@@ -1207,6 +1677,7 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     customReportOrigin: nextCustomReportOrigin,
     ...(nextWecomEnc ? { wecomWebhookEnc: nextWecomEnc, wecomWebhookHint: nextWecomHint || "" } : {}),
     ...(nextTgTokenEnc ? { tgBotTokenEnc: nextTgTokenEnc, tgBotTokenHint: nextTgTokenHint || "" } : {}),
+    ...(Object.keys(nextExtraVault).length > 0 ? { extraVault: nextExtraVault } : {}),
   };
 
   const serialized = JSON.stringify(nextStored);
@@ -1230,18 +1701,28 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
 
 export async function handleTestNotify(env: Env): Promise<Response> {
   const nowSec = Math.floor(Date.now() / 1000);
+  const isEn = (await loadRuntimeNotifySettings(env)).alertLocale === "en";
   const res = await dispatchAlert(
     env,
     {
       serverId: "test-probe",
-      serverName: "QuietPulse 自检探针",
+      serverName: isEn ? "QuietPulse Self-Test" : "QuietPulse 自检探针",
       severity: "info",
-      subject: "[测试通知] QuietPulse 告警通道连通性正常",
-      summary: "这是一条由你在监控面板手动触发的测试通知。",
-      details: [
-        "架构模式: Cloudflare Workers + D1 + 60s 无状态短连接",
-        "防骚扰机制: 状态边沿跃迁触发 + 冷却窗口去重已启用",
-      ],
+      subject: isEn
+        ? "[Test Alert] QuietPulse notification channel is healthy"
+        : "[测试通知] QuietPulse 告警通道连通性正常",
+      summary: isEn
+        ? "This is a manual test notification triggered from your QuietPulse dashboard."
+        : "这是一条由你在监控面板手动触发的测试通知。",
+      details: isEn
+        ? [
+            "Architecture: Cloudflare Workers + D1 + 60s stateless short-conn",
+            "Anti-fatigue: Edge-transition alerts + decoupled retry backoff active",
+          ]
+        : [
+            "架构模式: Cloudflare Workers + D1 + 60s 无状态短连接",
+            "防骚扰机制: 状态边沿跃迁触发 + 冷却窗口去重已启用",
+          ],
       occurredAtSec: nowSec,
     },
     true
@@ -1261,6 +1742,18 @@ export async function handleTestNotify(env: Env): Promise<Response> {
     .run();
 
   return Response.json({ ok: res.sent && !res.error, result: res });
+}
+
+export async function handleSendDigestNow(env: Env): Promise<Response> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const res = await dispatchWeeklyHealthDigest(env, undefined, nowSec, true);
+  if (!res.sent) {
+    return Response.json(
+      { ok: false, error: res.error || `周报推送未完成 (${res.channel})`, result: res },
+      { status: res.channel === "skipped" ? 400 : 200 }
+    );
+  }
+  return Response.json({ ok: true, result: res });
 }
 
 /**
@@ -1299,12 +1792,19 @@ export async function handleBackupExport(env: Env, req?: Request): Promise<Respo
   // Never export panel custom tgApiBase (bound to write-only panel token) or any secret ciphertexts
   const safeNotify = {
     enabled: pub.enabled,
+    alertLocale: pub.alertLocale,
     provider: pub.provider,
     emailFrom: pub.emailFrom,
     emailTo: pub.emailTo,
     wecomEnabled: pub.wecomEnabled,
     telegramEnabled: pub.telegramEnabled,
     tgChatId: pub.tgChatId,
+    barkEnabled: pub.barkEnabled,
+    feishuEnabled: pub.feishuEnabled,
+    dingtalkEnabled: pub.dingtalkEnabled,
+    discordEnabled: pub.discordEnabled,
+    ntfyEnabled: pub.ntfyEnabled,
+    weeklyDigestEnabled: pub.weeklyDigestEnabled,
     resourceAlertsEnabled: pub.resourceAlertsEnabled,
     cpuAlertPct: pub.cpuAlertPct,
     cpuAlertMinutes: pub.cpuAlertMinutes,
@@ -1505,10 +2005,26 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
       emailFrom: nextFrom,
       emailTo: nextTo,
       enabled: typeof n.enabled === "boolean" ? n.enabled : cur.enabled,
+      alertLocale:
+        n.alertLocale !== undefined
+          ? normalizeAlertLocale(n.alertLocale)
+          : normalizeAlertLocale(cur.alertLocale),
       wecomEnabled: typeof n.wecomEnabled === "boolean" ? n.wecomEnabled : cur.wecomEnabled,
       telegramEnabled:
         typeof n.telegramEnabled === "boolean" ? n.telegramEnabled : cur.telegramEnabled,
       tgChatId: chatRes?.ok ? chatRes.value : cur.tgChatId,
+      barkEnabled: typeof n.barkEnabled === "boolean" ? n.barkEnabled : Boolean(cur.barkEnabled),
+      feishuEnabled:
+        typeof n.feishuEnabled === "boolean" ? n.feishuEnabled : Boolean(cur.feishuEnabled),
+      dingtalkEnabled:
+        typeof n.dingtalkEnabled === "boolean" ? n.dingtalkEnabled : Boolean(cur.dingtalkEnabled),
+      discordEnabled:
+        typeof n.discordEnabled === "boolean" ? n.discordEnabled : Boolean(cur.discordEnabled),
+      ntfyEnabled: typeof n.ntfyEnabled === "boolean" ? n.ntfyEnabled : Boolean(cur.ntfyEnabled),
+      weeklyDigestEnabled:
+        typeof n.weeklyDigestEnabled === "boolean"
+          ? n.weeklyDigestEnabled
+          : Boolean(cur.weeklyDigestEnabled),
       resourceAlertsEnabled:
         typeof n.resourceAlertsEnabled === "boolean"
           ? n.resourceAlertsEnabled

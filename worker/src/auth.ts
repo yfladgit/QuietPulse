@@ -402,7 +402,7 @@ export function extractBearerToken(req: Request): string {
 
 const VAULT_PREFIX = "v1:";
 
-function toBase64Url(bytes: Uint8Array): string {
+export function toBase64Url(bytes: Uint8Array): string {
   let binary = "";
   for (let i = 0; i < bytes.length; i++) {
     binary += String.fromCharCode(bytes[i]);
@@ -410,7 +410,7 @@ function toBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-function fromBase64Url(input: string): Uint8Array | null {
+export function fromBase64Url(input: string): Uint8Array | null {
   if (!input || !/^[A-Za-z0-9_-]+$/.test(input)) return null;
   const padLen = (4 - (input.length % 4)) % 4;
   const b64 = input.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen);

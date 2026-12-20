@@ -5,10 +5,17 @@ export type EventCategory =
   | "recovery"
   | "jitter_healed"
   | "traffic"
+  | "resource"
   | "expiry"
   | "reboot"
   | "system";
 export type EventSeverity = "info" | "warn" | "critical" | "ok";
+
+export interface DiskMountItem {
+  path: string;
+  used_bytes: number;
+  total_bytes: number;
+}
 
 export interface SendEmailBinding {
   send(message: unknown): Promise<void>;
@@ -37,6 +44,14 @@ export interface Env {
   TG_BOT_TOKEN?: string;
   TG_CHAT_ID?: string;
   TG_API_BASE?: string;
+  BARK_WEBHOOK_URL?: string;
+  FEISHU_WEBHOOK_URL?: string;
+  FEISHU_SIGN_SECRET?: string;
+  DINGTALK_WEBHOOK_URL?: string;
+  DINGTALK_SIGN_SECRET?: string;
+  DISCORD_WEBHOOK_URL?: string;
+  NTFY_TOPIC_URL?: string;
+  NTFY_TOKEN?: string;
 
   // Optional GitHub release base URL for binary download in install-agent.sh
   AGENT_RELEASE_BASE_URL?: string;
@@ -95,12 +110,20 @@ export interface ServerRow {
   swap_total_bytes: number;
   disk_used_bytes: number;
   disk_total_bytes: number;
+  disk_mounts_json?: string;
   rx_rate_bps: number;
   tx_rate_bps: number;
   last_raw_rx_bytes: number;
   last_raw_tx_bytes: number;
   detected_nic: string;
   sparkline_json: string;
+
+  muted_until?: number;
+  notify_retry_at?: number;
+  oom_kills?: number;
+  tcp_inuse?: number;
+  tcp_tw?: number;
+  tcp_orphan?: number;
 
   last_seen_at: number;
   last_sample_ts?: number;
@@ -126,11 +149,16 @@ export interface AgentSamplePoint {
   swap_total_bytes?: number;
   disk_used_bytes: number;
   disk_total_bytes: number;
+  disk_mounts?: DiskMountItem[];
   rx_total_bytes: number;
   tx_total_bytes: number;
   rx_rate_bps?: number;
   tx_rate_bps?: number;
   nic?: string;
+  oom_kills?: number;
+  tcp_inuse?: number;
+  tcp_tw?: number;
+  tcp_orphan?: number;
 }
 
 export interface AgentReportPayload {

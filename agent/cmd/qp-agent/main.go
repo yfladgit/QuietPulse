@@ -22,7 +22,7 @@ import (
 	"quietpulse/agent/internal/collector"
 )
 
-var agentVersion = "1.3.0"
+var agentVersion = "1.4.0"
 
 type reportPayload struct {
 	OSInfo       string                  `json:"os_info,omitempty"`
@@ -273,11 +273,18 @@ func main() {
 	)
 
 	var ring []collector.SamplePoint
+	var lastCollectTime time.Time
 
-	flushOnce := func() {
+	collectSample := func() {
 		pt := col.Collect()
+		lastCollectTime = time.Now()
 		ring = appendToRingBuffer(ring, pt, maxBuf)
+	}
 
+	sendRing := func(ctx context.Context) bool {
+		if len(ring) == 0 {
+			return true
+		}
 		payload := reportPayload{
 			OSInfo:       meta.OSInfo,
 			KernelInfo:   meta.KernelInfo,
@@ -290,13 +297,13 @@ func main() {
 		}
 		bodyBytes, err := json.Marshal(payload)
 		if err != nil {
-			return
+			return false
 		}
 
-		req, err := http.NewRequest(http.MethodPost, strings.TrimSpace(*endpoint), bytes.NewReader(bodyBytes))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSpace(*endpoint), bytes.NewReader(bodyBytes))
 		if err != nil {
 			log.Printf("[qp-agent] invalid endpoint: %v", err)
-			return
+			return false
 		}
 		req.Close = true
 		req.Header.Set("Content-Type", "application/json")
@@ -310,23 +317,24 @@ func main() {
 		resp, err := client.Do(req)
 		if err != nil {
 			log.Printf("[qp-agent] report deferred (%d buffered): %v", len(ring), err)
-			return
+			return false
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			ring = ring[:0]
-			return
+			return true
 		}
 		log.Printf("[qp-agent] server returned HTTP %d (%d samples retained in ring buffer)", resp.StatusCode, len(ring))
+		return false
 	}
 
-	// Initial heartbeat immediately on boot
-	flushOnce()
-
+	// Sample immediately on boot and anchor ticker BEFORE network I/O so slow initial dials never phase-shift sampling cadence
+	collectSample()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	sendRing(context.Background())
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -334,10 +342,27 @@ func main() {
 	for {
 		select {
 		case <-ticker.C:
-			flushOnce()
+			collectSample()
+			sendRing(context.Background())
 		case sig := <-sigCh:
+			// Capture pre-shutdown / pre-reboot traffic delta and flush any buffered ring points within a bounded 4s window
+			if shouldCollectShutdownSample(lastCollectTime, time.Now()) {
+				collectSample()
+			}
+			if len(ring) > 0 {
+				shutCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				sendRing(shutCtx)
+				cancel()
+			}
 			fmt.Fprintf(os.Stderr, "[qp-agent] received %s, exiting cleanly\n", sig)
 			return
 		}
 	}
+}
+
+func shouldCollectShutdownSample(lastCollectAt, now time.Time) bool {
+	if lastCollectAt.IsZero() {
+		return false
+	}
+	return now.Sub(lastCollectAt) >= 2*time.Second
 }

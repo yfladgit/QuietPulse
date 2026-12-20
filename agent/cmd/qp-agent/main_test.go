@@ -109,3 +109,17 @@ func TestEnvBoolOrDefault(t *testing.T) {
 		t.Errorf("expected fallback true when unset/empty")
 	}
 }
+
+func TestShouldCollectShutdownSample(t *testing.T) {
+	t0 := time.Unix(1700000000, 0)
+	if shouldCollectShutdownSample(time.Time{}, t0) {
+		t.Errorf("expected zero lastCollectAt to return false")
+	}
+	if shouldCollectShutdownSample(t0, t0.Add(1500*time.Millisecond)) {
+		t.Errorf("expected <2s gap to skip noisy shutdown sample")
+	}
+	if !shouldCollectShutdownSample(t0, t0.Add(2*time.Second)) {
+		t.Errorf("expected >=2s gap to capture final pre-shutdown delta")
+	}
+}
+

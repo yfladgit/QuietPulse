@@ -1,7 +1,7 @@
 import type { BillingMode } from "./types";
 
 const DEFAULT_TZ_OFFSET_MIN = 480; // Asia/Shanghai (UTC+8)
-export const WORKER_VERSION = "1.3.0";
+export const WORKER_VERSION = "1.4.0";
 
 export function normalizeTrafficUnitBase(raw?: number | null): 1000 | 1024 {
   return Number(raw) === 1000 ? 1000 : 1024;
@@ -88,6 +88,26 @@ export function computeBillingCycleKey(
   const prevMonthMax = daysInMonth(prevYear, prevMonth);
   const effectivePrevReset = Math.min(clampedReset, prevMonthMax);
   return `${prevYear}-${pad2(prevMonth)}-${pad2(effectivePrevReset)}`;
+}
+
+/**
+ * Converts a cycle key ("YYYY-MM-DD" at 00:00:00 in vendor timezone) into exact Unix epoch seconds.
+ * Enables exact retroactive byte-delta summation from `metrics_hourly` / `metrics_raw` when a user
+ * adjusts `billing_reset_day` or `billing_tz_offset_min` mid-cycle.
+ */
+export function computeCycleStartEpochSec(
+  cycleKey: string,
+  tzOffsetMin = DEFAULT_TZ_OFFSET_MIN
+): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((cycleKey || "").trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const utcMidnightMs = Date.UTC(y, mo - 1, d, 0, 0, 0);
+  if (!Number.isFinite(utcMidnightMs)) return null;
+  const offsetSec = normalizeTzOffsetMin(tzOffsetMin) * 60;
+  return Math.floor(utcMidnightMs / 1000) - offsetSec;
 }
 
 /**

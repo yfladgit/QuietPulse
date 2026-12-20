@@ -25,14 +25,16 @@ jobs:
           go vet ./...
           go test -race -v ./...
 
-      - name: Cross-compile static linux/amd64 & linux/arm64 binaries
+      - name: Cross-compile static Linux & FreeBSD binaries
         working-directory: agent
         run: |
           mkdir -p ../dist
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../dist/qp-agent-linux-amd64 ./cmd/qp-agent
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../dist/qp-agent-linux-arm64 ./cmd/qp-agent
+          CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o ../dist/qp-agent-freebsd-amd64 ./cmd/qp-agent
+          CGO_ENABLED=0 GOOS=freebsd GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o ../dist/qp-agent-freebsd-arm64 ./cmd/qp-agent
           cd ../dist
-          sha256sum qp-agent-linux-* > SHA256SUMS.txt
+          sha256sum qp-agent-* > SHA256SUMS.txt
           ls -lh
 
       - name: Upload build artifacts
