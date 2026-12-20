@@ -1,16 +1,19 @@
 import type { Env } from "./types";
 
 /**
- * Generates the read-only Linux systemd agent installer script served at GET /install-agent.sh.
+ * Generates the read-only Linux agent installer script served at GET /install-agent.sh.
  * Supports:
  *  - Manual per-node token mode: --token <per-node-token>
  *  - Single-use burn-after-use auto-enroll mode: --enroll-key <qpe_...>
  *  - In-place binary & sandbox upgrade mode: --upgrade-only (preserves /etc/quietpulse/agent.env)
+ *  - Systemd (auto-detects unprivileged LXC/Podman lacking CAP_SYS_ADMIN) and OpenRC (Alpine Linux)
+ *  - Cloudflare Access Service Token headers (--cf-access-id / --cf-access-secret)
+ *  - Explicit IPv4/IPv6 stack selection (--ip-family auto|v4|v6) & container cgroup CPU accounting (--cgroup-cpu)
  * Enforces QuietPulse safety redlines:
  *  - Zero inbound ports, zero WebSSH, zero remote command execution, zero auto-update
  *  - Zero third-party IP/Geo lookups (domestic/overseas & region detected by your CF Worker)
  *  - Dedicated unprivileged user `qpagent` + strict systemd sandbox (MemoryMax=32M, ProtectSystem=strict)
- *  - Fail-closed ELF + SHA-256 verification before replacing the agent binary
+ *  - Fail-closed ELF magic + e_machine arch + SHA-256 verification before replacing the agent binary
  */
 function sanitizeShellUrl(raw: string, fallback: string): string {
   const trimmed = (raw || "").trim();
@@ -33,8 +36,9 @@ export function buildAgentInstallScript(originUrl: string, env: Env): string {
   );
 
   return `#!/usr/bin/env bash
-# QuietPulse Read-Only Agent Installer (Zero-RCE / Zero-Inbound / Systemd Sandboxed)
+# QuietPulse Read-Only Agent Installer (Zero-RCE / Zero-Inbound / Sandboxed)
 set -euo pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\${PATH:-}"
 
 ORIGIN="${baseOrigin}"
 ENDPOINT="${baseOrigin}/api/v1/report"
@@ -48,6 +52,11 @@ IFACE=""
 IFACE_EXPLICIT=0
 DISK_PATH=""
 RESOLVE_IP=""
+CF_ACCESS_ID=""
+CF_ACCESS_SECRET=""
+IP_FAMILY=""
+CGROUP_CPU=""
+CGROUP_CPU_EXPLICIT=0
 RELEASE_BASE="${defaultReleaseBase}"
 BINARY_PATH=""
 SKIP_CHECKSUM=0
@@ -73,6 +82,11 @@ while [[ $# -gt 0 ]]; do
     --iface) IFACE="$2"; IFACE_EXPLICIT=1; shift 2 ;;
     --disk-path) DISK_PATH="$2"; shift 2 ;;
     --resolve-ip) RESOLVE_IP="$2"; shift 2 ;;
+    --cf-access-id) CF_ACCESS_ID="$2"; shift 2 ;;
+    --cf-access-secret) CF_ACCESS_SECRET="$2"; shift 2 ;;
+    --ip-family) IP_FAMILY="$2"; shift 2 ;;
+    --cgroup-cpu) CGROUP_CPU="1"; CGROUP_CPU_EXPLICIT=1; shift ;;
+    --no-cgroup-cpu) CGROUP_CPU="0"; CGROUP_CPU_EXPLICIT=1; shift ;;
     --release-base) RELEASE_BASE="$2"; shift 2 ;;
     --binary) BINARY_PATH="$2"; shift 2 ;;
     --skip-checksum) SKIP_CHECKSUM=1; shift ;;
@@ -82,18 +96,48 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ -n "$IP_FAMILY" && "$IP_FAMILY" != "auto" && "$IP_FAMILY" != "v4" && "$IP_FAMILY" != "v6" ]]; then
+  echo "[QuietPulse] Error: --ip-family must be one of auto, v4, v6." >&2
+  exit 1
+fi
+
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "[QuietPulse] Please run as root (sudo)." >&2
   exit 1
 fi
 
+detect_init() {
+  if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+    echo "systemd"
+  elif command -v rc-service >/dev/null 2>&1 && [[ -d /etc/init.d ]]; then
+    echo "openrc"
+  else
+    echo "none"
+  fi
+}
+
+INIT_SYSTEM="$(detect_init)"
+
 if [[ "$UNINSTALL" -eq 1 ]]; then
-  systemctl disable --now qp-agent.service 2>/dev/null || true
-  rm -f /etc/systemd/system/qp-agent.service /usr/local/bin/qp-agent
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl disable --now qp-agent.service 2>/dev/null || true
+  fi
+  if command -v rc-service >/dev/null 2>&1; then
+    rc-service qp-agent stop 2>/dev/null || true
+    rc-update del qp-agent default 2>/dev/null || true
+  fi
+  rm -f /etc/systemd/system/qp-agent.service /etc/init.d/qp-agent /usr/local/bin/qp-agent
   rm -rf /etc/quietpulse
-  systemctl daemon-reload
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl daemon-reload 2>/dev/null || true
+  fi
   echo "[QuietPulse] Agent uninstalled cleanly."
   exit 0
+fi
+
+if [[ "$INIT_SYSTEM" == "none" ]]; then
+  echo "[QuietPulse] Error: no supported running init system detected (systemd or OpenRC required)." >&2
+  exit 1
 fi
 
 if [[ "$UPGRADE_ONLY" -eq 1 ]]; then
@@ -114,10 +158,49 @@ case "$ARCH_RAW" in
 esac
 
 if ! id -u qpagent >/dev/null 2>&1; then
-  useradd --system --no-create-home --shell /usr/sbin/nologin qpagent
+  NOLOGIN_SHELL="/usr/sbin/nologin"
+  [[ -x "$NOLOGIN_SHELL" ]] || NOLOGIN_SHELL="/sbin/nologin"
+  [[ -x "$NOLOGIN_SHELL" ]] || NOLOGIN_SHELL="/bin/false"
+  if command -v useradd >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell "$NOLOGIN_SHELL" qpagent
+  elif command -v adduser >/dev/null 2>&1; then
+    addgroup -S qpagent 2>/dev/null || true
+    adduser -S -D -H -G qpagent -s "$NOLOGIN_SHELL" qpagent
+  else
+    echo "[QuietPulse] Error: neither useradd nor adduser is available to create qpagent user." >&2
+    exit 1
+  fi
 fi
 
 install -d -m 0750 -o root -g qpagent /etc/quietpulse
+
+env_clean() {
+  printf '%s' "$1" | tr -d '\\r\\n'
+}
+
+json_clean() {
+  printf '%s' "$1" | tr '\\r\\n\\t' '   ' | sed 's/["\\\\]//g'
+}
+
+read_existing_env() {
+  local key="$1"
+  local file="/etc/quietpulse/agent.env"
+  [[ -r "$file" ]] || return 0
+  awk -F= -v k="$key" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$file" | tr -d '\\r\\n'
+}
+
+# Preload existing Cloudflare Access Service Token if not overridden on CLI so downloads/enroll work behind CF Access
+if [[ -z "$CF_ACCESS_ID" ]]; then
+  CF_ACCESS_ID="$(read_existing_env QP_CF_ACCESS_CLIENT_ID)"
+fi
+if [[ -z "$CF_ACCESS_SECRET" ]]; then
+  CF_ACCESS_SECRET="$(read_existing_env QP_CF_ACCESS_CLIENT_SECRET)"
+fi
+
+CURL_AUTH_ARGS=()
+if [[ -n "$CF_ACCESS_ID" && -n "$CF_ACCESS_SECRET" ]]; then
+  CURL_AUTH_ARGS=(-H "CF-Access-Client-Id: $(env_clean "$CF_ACCESS_ID")" -H "CF-Access-Client-Secret: $(env_clean "$CF_ACCESS_SECRET")")
+fi
 
 compute_sha256() {
   local file="$1"
@@ -132,6 +215,40 @@ compute_sha256() {
   fi
 }
 
+verify_elf_binary() {
+  local file="$1"
+  local expected_arch="$2"
+  if command -v od >/dev/null 2>&1; then
+    local magic elf_class elf_machine expected_machine
+    magic="$(od -An -tx1 -N4 "$file" | tr -d ' \\t\\r\\n')"
+    if [[ "$magic" != "7f454c46" ]]; then
+      echo "[QuietPulse] Error: file is not a valid Linux ELF binary (magic=\${magic:-empty})." >&2
+      return 1
+    fi
+    elf_class="$(od -An -tx1 -j4 -N1 "$file" | tr -d ' \\t\\r\\n')"
+    if [[ "$elf_class" != "02" ]]; then
+      echo "[QuietPulse] Error: ELF binary is not 64-bit (class=\${elf_class:-empty})." >&2
+      return 1
+    fi
+    elf_machine="$(od -An -tx1 -j18 -N2 "$file" | tr -d ' \\t\\r\\n')"
+    case "$expected_arch" in
+      amd64) expected_machine="3e00" ;;
+      arm64) expected_machine="b700" ;;
+      *) expected_machine="" ;;
+    esac
+    if [[ -n "$expected_machine" && "$elf_machine" != "$expected_machine" ]]; then
+      echo "[QuietPulse] Error: ELF architecture mismatch for \${expected_arch} (expected e_machine=\${expected_machine}, got \${elf_machine:-empty})." >&2
+      return 1
+    fi
+  else
+    if [[ "$(head -c 4 "$file" | tr -d '\\0')" != $'\\x7fELF' ]]; then
+      echo "[QuietPulse] Error: file is not a valid Linux ELF binary." >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
 # Download and verify binary BEFORE burning a single-use enroll key so transient errors never waste it
 install -d -m 0755 /usr/local/bin
 if [[ -n "$BINARY_PATH" ]]; then
@@ -139,6 +256,7 @@ if [[ -n "$BINARY_PATH" ]]; then
     echo "[QuietPulse] Error: --binary file not found: \${BINARY_PATH}" >&2
     exit 1
   fi
+  verify_elf_binary "$BINARY_PATH" "$ARCH"
   install -m 0755 "$BINARY_PATH" /usr/local/bin/qp-agent
 else
   BIN_NAME="qp-agent-linux-\${ARCH}"
@@ -147,19 +265,18 @@ else
   TMP_BIN="$(mktemp /usr/local/bin/.qp-agent.XXXXXX)"
 
   echo "[QuietPulse] Downloading static agent binary (\${ARCH}) from \${BIN_URL} ..."
-  curl -fsSL --connect-timeout 10 --max-time 60 "$BIN_URL" -o "$TMP_BIN"
+  curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused --connect-timeout 10 --max-time 60 \\
+    \${CURL_AUTH_ARGS[@]+"\${CURL_AUTH_ARGS[@]}"} \\
+    "$BIN_URL" -o "$TMP_BIN"
 
-  # Verify ELF header so HTML error pages / captive portals can never overwrite the binary
-  if [[ "$(head -c 4 "$TMP_BIN" | tr -d '\\0')" != $'\\x7fELF' ]]; then
-    echo "[QuietPulse] Error: downloaded file is not a valid Linux ELF binary." >&2
-    exit 1
-  fi
+  # Verify ELF header & target architecture so HTML error pages or wrong-arch builds can never overwrite the binary
+  verify_elf_binary "$TMP_BIN" "$ARCH"
 
   # Fail-closed SHA-256 verification (override only with explicit --skip-checksum)
   if [[ "$SKIP_CHECKSUM" -eq 1 ]]; then
     echo "[QuietPulse] Warning: --skip-checksum enabled; skipping SHA-256 verification." >&2
   else
-    if ! SUMS_CONTENT="$(curl -fsSL --connect-timeout 10 --max-time 20 "$SUMS_URL")"; then
+    if ! SUMS_CONTENT="$(curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused --connect-timeout 10 --max-time 20 \${CURL_AUTH_ARGS[@]+"\${CURL_AUTH_ARGS[@]}"} "$SUMS_URL")"; then
       echo "[QuietPulse] Error: failed to download \${SUMS_URL} for SHA-256 verification (pass --skip-checksum only if you accept unverified binaries)." >&2
       exit 1
     fi
@@ -183,21 +300,6 @@ else
   mv "$TMP_BIN" /usr/local/bin/qp-agent
   TMP_BIN=""
 fi
-
-env_clean() {
-  printf '%s' "$1" | tr -d '\\r\\n'
-}
-
-json_clean() {
-  printf '%s' "$1" | tr '\\r\\n\\t' '   ' | sed 's/["\\\\]//g'
-}
-
-read_existing_env() {
-  local key="$1"
-  local file="/etc/quietpulse/agent.env"
-  [[ -r "$file" ]] || return 0
-  awk -F= -v k="$key" '$1 == k {sub(/^[^=]*=/, ""); print; exit}' "$file" | tr -d '\\r\\n'
-}
 
 if [[ "$UPGRADE_ONLY" -eq 0 ]]; then
   if [[ -n "$ENROLL_KEY" ]]; then
@@ -235,6 +337,7 @@ if [[ "$UPGRADE_ONLY" -eq 0 ]]; then
 
     echo "[QuietPulse] Enrolling node with single-use key at \${ENROLL_URL} ..."
     RESP_WITH_CODE="$(curl -sS --connect-timeout 10 --max-time 20 -w "\\n%{http_code}" \\
+      \${CURL_AUTH_ARGS[@]+"\${CURL_AUTH_ARGS[@]}"} \\
       -X POST \\
       -H "Content-Type: application/json" \\
       -H "Authorization: Bearer \${ENROLL_KEY}" \\
@@ -283,6 +386,12 @@ if [[ "$UPGRADE_ONLY" -eq 0 ]]; then
   if [[ "$IFACE_EXPLICIT" -eq 0 && -z "$IFACE" ]]; then
     IFACE="$(read_existing_env QP_IFACE)"
   fi
+  if [[ -z "$IP_FAMILY" ]]; then
+    IP_FAMILY="$(read_existing_env QP_IP_FAMILY)"
+  fi
+  if [[ "$CGROUP_CPU_EXPLICIT" -eq 0 && -z "$CGROUP_CPU" ]]; then
+    CGROUP_CPU="$(read_existing_env QP_CGROUP_CPU)"
+  fi
 
   # Atomic write under restricted umask so credentials are never world-readable (zero 0644 window)
   TMP_ENV="$(mktemp /etc/quietpulse/.agent.env.XXXXXX)"
@@ -300,6 +409,16 @@ if [[ "$UPGRADE_ONLY" -eq 0 ]]; then
       if [[ -n "$RESOLVE_IP" ]]; then
         printf 'QP_RESOLVE_IP=%s\\n' "$(env_clean "$RESOLVE_IP")"
       fi
+      if [[ -n "$CF_ACCESS_ID" && -n "$CF_ACCESS_SECRET" ]]; then
+        printf 'QP_CF_ACCESS_CLIENT_ID=%s\\n' "$(env_clean "$CF_ACCESS_ID")"
+        printf 'QP_CF_ACCESS_CLIENT_SECRET=%s\\n' "$(env_clean "$CF_ACCESS_SECRET")"
+      fi
+      if [[ -n "$IP_FAMILY" && "$IP_FAMILY" != "auto" ]]; then
+        printf 'QP_IP_FAMILY=%s\\n' "$(env_clean "$IP_FAMILY")"
+      fi
+      if [[ "$CGROUP_CPU" == "1" || "$CGROUP_CPU" == "true" ]]; then
+        printf 'QP_CGROUP_CPU=1\\n'
+      fi
     } > "$TMP_ENV"
   )
   chown root:qpagent "$TMP_ENV"
@@ -310,7 +429,26 @@ else
   echo "[QuietPulse] --upgrade-only mode: preserved existing /etc/quietpulse/agent.env untouched."
 fi
 
-cat > /etc/systemd/system/qp-agent.service <<'EOF'
+has_cap_sys_admin() {
+  local hex low8
+  hex="$(awk '/^CapEff:/ {print $2; exit}' /proc/self/status 2>/dev/null || true)"
+  if [[ -z "$hex" || ! "$hex" =~ ^[0-9a-fA-F]+$ ]]; then
+    return 0
+  fi
+  if [[ "\${#hex}" -gt 8 ]]; then
+    low8="\${hex: -8}"
+  else
+    low8="$hex"
+  fi
+  if (( (16#\${low8} & 0x200000) != 0 )); then
+    return 0
+  fi
+  return 1
+}
+
+if [[ "$INIT_SYSTEM" == "systemd" ]]; then
+  if has_cap_sys_admin; then
+    cat > /etc/systemd/system/qp-agent.service <<'EOF'
 [Unit]
 Description=QuietPulse Silent Read-Only Telemetry Agent
 After=network-online.target
@@ -351,11 +489,78 @@ CPUQuota=5%
 [Install]
 WantedBy=multi-user.target
 EOF
+  else
+    echo "[QuietPulse] Unprivileged container detected (no CAP_SYS_ADMIN): applying container-compatible systemd unit (avoiding 226/NAMESPACE)."
+    cat > /etc/systemd/system/qp-agent.service <<'EOF'
+[Unit]
+Description=QuietPulse Silent Read-Only Telemetry Agent
+After=network-online.target
+Wants=network-online.target
 
-systemctl daemon-reload
-systemctl enable qp-agent.service
-systemctl restart qp-agent.service
-echo "[QuietPulse] Agent installed/restarted in read-only sandbox (zero inbound ports)."
-systemctl status qp-agent.service --no-pager -n 5 || true
+[Service]
+Type=simple
+User=qpagent
+Group=qpagent
+Environment=GOMEMLIMIT=16MiB
+EnvironmentFile=/etc/quietpulse/agent.env
+ExecStart=/usr/local/bin/qp-agent
+Restart=always
+RestartSec=15s
+
+# Container-compatible least-privilege systemd profile (no mount-namespace directives requiring CAP_SYS_ADMIN)
+NoNewPrivileges=yes
+MemoryMax=32M
+CPUQuota=5%
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  fi
+
+  systemctl daemon-reload
+  systemctl enable qp-agent.service
+  systemctl restart qp-agent.service
+  echo "[QuietPulse] Agent installed/restarted in systemd read-only sandbox (zero inbound ports)."
+  systemctl status qp-agent.service --no-pager -n 5 || true
+elif [[ "$INIT_SYSTEM" == "openrc" ]]; then
+  cat > /etc/init.d/qp-agent <<'EOF'
+#!/sbin/openrc-run
+
+name="qp-agent"
+description="QuietPulse Silent Read-Only Telemetry Agent"
+command="/usr/local/bin/qp-agent"
+command_user="qpagent:qpagent"
+command_background="yes"
+pidfile="/run/\${RC_SVCNAME}.pid"
+
+depend() {
+  need net
+  after firewall
+}
+
+start_pre() {
+  export GOMEMLIMIT="16MiB"
+  if [ -r /etc/quietpulse/agent.env ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        ""|\\#*) continue ;;
+        *=*)
+          key="\${line%%=*}"
+          val="\${line#*=}"
+          case "$key" in
+            QP_[A-Z0-9_]*) export "\${key}=\${val}" ;;
+          esac
+          ;;
+      esac
+    done < /etc/quietpulse/agent.env
+  fi
+}
+EOF
+  chmod 0755 /etc/init.d/qp-agent
+  rc-update add qp-agent default >/dev/null 2>&1 || true
+  rc-service qp-agent restart
+  echo "[QuietPulse] Agent installed/restarted under OpenRC as unprivileged user qpagent (zero inbound ports)."
+  rc-service qp-agent status || true
+fi
 `;
 }

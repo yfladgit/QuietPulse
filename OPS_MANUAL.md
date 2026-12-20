@@ -1,6 +1,6 @@
 # QuietPulse 部署与运维排障手册（小白 & AI 实施版）
 
-> **适用版本**：QuietPulse Worker `v1.2.1`（D1 Migrations `0001`–`0005`） / Go Agent `v1.2.1`  
+> **适用版本**：QuietPulse Worker `v1.3.0`（D1 Migrations `0001`–`0006`） / Go Agent `v1.3.0`  
 > **适用对象**：零基础运维小白（按步骤复制执行即可） & 接手本项目的 AI Coding Agent（附机器可执行规范、约束红线与验收断言）  
 > **文档范围**：覆盖从 0 到 1 部署、节点接入/升级/轮换/卸载、日常发版与备份回滚、12 类高频故障排查与速查命令。  
 > **安全声明**：本文档不含任何密码、Token、私钥、真实域名或个人邮箱；首次部署前请先执行 `cp worker/wrangler.example.jsonc worker/wrangler.jsonc` 并按实际环境替换其中的 `<YOUR_DOMAIN>` / `<YOUR_D1_DATABASE_ID>`（`worker/wrangler.jsonc` 已被 `.gitignore` 忽略，切勿提交个人生产配置）。
@@ -54,6 +54,7 @@
 | `worker/migrations/0003_host_specs.sql` | 主机硬件与运行信息列（`cpu_model`、`virt_type`、`agent_version`、`load_15`） |
 | `worker/migrations/0004_optimize_d1_indexes.sql` | 移除 `metrics_raw`/`metrics_hourly` 冗余时间戳二级索引，D1 稳态日写入直降 ~40% |
 | `worker/migrations/0005_drop_unused_events_index.sql` | 移除 `events` 表闲置的 `idx_events_srv_ts` 二级索引，消除事件写入额外写放大 |
+| `worker/migrations/0006_v130_precision_and_alerts.sql` | 新增单节点进制基准、账单时区、独立流量池开关、`cpu_steal_pct` 与持续资源异常状态位 |
 | `worker/src/index.ts` | Worker 路由入口、同源 CSRF 防护、`Cache-Control: no-store` 安全响应头与 `scheduled` Cron 入口 |
 | `worker/src/auth.ts` | HMAC-SHA256 签名 Cookie 鉴权、内存态 IP 登录防爆破限流、生产 fail-closed 保护 |
 | `worker/src/api.ts` | 管理端 REST API（总览、历史曲线、节点增删改排序、Token 轮换、多通道通知配置、Cron 健康度） |
@@ -66,7 +67,7 @@
 | `worker/web/*` | 模块化前端源码（`index.html`、`styles.css`、`types.ts`、`format.ts`、`charts.ts`、`reorder.ts`、`app.ts`、`tsconfig.json`、`_headers`） |
 | `worker/scripts/build-web.mjs` | 使用 esbuild 将 `worker/web/*` 构建并复制到 `worker/public/` |
 | `worker/public/releases/` | 同源托管的静态 Agent 二进制（`qp-agent-linux-amd64`/`arm64`、`SHA256SUMS.txt`，已被 `.gitignore` 忽略） |
-| `worker/test/core.test.mjs` | 23 项核心单测与 `node:sqlite` 集成测试（加载全部 5 份迁移 SQL，含 DOM 选择器完整性校验） |
+| `worker/test/core.test.mjs` | 28 项核心单测与 `node:sqlite` 集成测试（加载全部 6 份迁移 SQL，含 DOM 选择器完整性校验） |
 | `agent/cmd/qp-agent/main.go` | Go Agent 主程序（无 Keep-Alive 短连接、多优选 IP 故障切换与 DNS 回退、120–180 点内存缓冲） |
 | `agent/internal/collector/collector.go` | Linux 只读采集器（sysfs 网桥/TUN/`uevent` WireGuard/VXLAN 过滤、对齐 `df` 的磁盘口径、硬件规格） |
 | `agent/deploy/qp-agent.service` | 参考 systemd 最小权限沙箱服务单元文件 |
@@ -157,7 +158,7 @@ npx wrangler d1 create quietpulse-db --location apac
 
 > 将终端输出的 `database_id` 填入 `worker/wrangler.jsonc` 的 `d1_databases[0].database_id`。
 
-3. **对远程与本地 D1 执行全部表结构迁移**（当前包含 `0001_init.sql`、`0002_reliability.sql`、`0003_host_specs.sql`、`0004_optimize_d1_indexes.sql`、`0005_drop_unused_events_index.sql`）：
+3. **对远程与本地 D1 执行全部表结构迁移**（当前包含 `0001_init.sql`–`0006_v130_precision_and_alerts.sql` 共 6 份）：
 
 ```powershell
 Set-Location "<PROJECT_DIR>\worker"
@@ -166,7 +167,7 @@ pnpm run db:migrate:remote
 pnpm run db:migrate:local
 ```
 
-> **预期结果**：5 份迁移文件状态全部显示 `✅`。
+> **预期结果**：6 份迁移文件状态全部显示 `✅`。
 
 ### 2.4 配置域名、变量与生产 Secret
 
@@ -385,10 +386,16 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- \
 | `--interval <dur>` | 采样与上报周期（最低 `30s`） | `60s` |
 | `--buffer-points <n>` | 断网内存环形缓冲点数（`10`–`180`） | `120`（60s 下约 2 小时） |
 | `--iface <csv>` | 手动指定采集网卡（逗号分隔），留空自动过滤虚拟接口 | 空（自动） |
+| `--disk-path <path>` | 监控磁盘挂载点 | `/` |
+| `--resolve-ip <csv>` | 优选 Cloudflare 边缘 IP（逗号分隔，自动 DNS 回退） | 空 |
+| `--cf-access-id <id>` | Cloudflare Access Service Token Client ID（需配合 `--cf-access-secret`） | 空 |
+| `--cf-access-secret <sec>` | Cloudflare Access Service Token Client Secret | 空 |
+| `--ip-family <mode>` | 出站网络协议栈偏好：`auto` / `v4` / `v6` | `auto` |
+| `--cgroup-cpu` | 启用容器 cgroup v2/v1 CPU 真实配额统计（`--no-cgroup-cpu` 可关闭） | 关闭 |
 | `--release-base <url>` | 自定义二进制下载基址 | `https://<当前域名>/releases` |
-| `--binary <path>` | 使用本机已有二进制路径（离线安装） | 空 |
+| `--binary <path>` | 使用本机已有二进制路径（离线安装，强制校验 ELF 架构） | 空 |
 | `--skip-checksum` | 显式跳过 SHA-256 校验（默认 Fail-Closed 强校验，仅应急使用） | 关闭 |
-| `--upgrade-only` | 原地无感升级二进制与 systemd 沙箱，保留现有 `/etc/quietpulse/agent.env` | 关闭 |
+| `--upgrade-only` | 原地无感升级二进制与服务配置（systemd/OpenRC），保留现有 `/etc/quietpulse/agent.env` | 关闭 |
 | `--uninstall` | 彻底卸载服务、二进制与配置目录 | 关闭 |
 
 ### 3.3 已有节点无感原地升级 Agent（不更换 Token，通用一条命令）
@@ -423,6 +430,10 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- --upgrad
 | `QP_IFACE` | `--iface` | 显式指定物理网卡（如 `eth0`），留空自动过滤网桥/TUN/虚拟网卡 | 空 |
 | `QP_DISK_PATH` | `--disk-path` | 监控磁盘挂载点 | `/` |
 | `QP_RESOLVE_IP` | `--resolve-ip` | 国内机指定优选 Cloudflare 边缘 IP（支持逗号分隔多 IP 故障切换与默认 DNS 回退，保留完整 HTTPS SNI 校验） | 空 |
+| `QP_CF_ACCESS_CLIENT_ID` | `--cf-access-id` | Cloudflare Access Service Token Client ID | 空 |
+| `QP_CF_ACCESS_CLIENT_SECRET` | `--cf-access-secret` | Cloudflare Access Service Token Client Secret | 空 |
+| `QP_IP_FAMILY` | `--ip-family` | 出站 IP 协议栈锁定（`auto` / `v4` / `v6`） | `auto` |
+| `QP_CGROUP_CPU` | `--cgroup-cpu` | 设为 `1` 时优先按容器 cgroup v2/v1 配额口径统计 CPU% | `0` |
 
 修改后生效命令：
 
@@ -648,7 +659,7 @@ sudo ls -la /etc/quietpulse/agent.env
 
 | 路径 | 方法 | 鉴权方式 | 用途 |
 | :--- | :--- | :--- | :--- |
-| `/install-agent.sh` | `GET` | 公开（CF Access 需 Bypass） | 动态生成只读安装脚本 |
+| `/install-agent.sh` | `GET` / `HEAD` | 公开（CF Access 可 Bypass 或用 Service Token） | 动态生成只读安装脚本（兼容 systemd/LXC 与 OpenRC/Alpine） |
 | `/releases/*` | `GET` | 公开静态资产（CF Access 需 Bypass） | 托管 `qp-agent-linux-amd64`/`arm64` 与 `SHA256SUMS.txt` |
 | `/api/v1/report` | `POST` | `Authorization: Bearer <节点Token>`（需 Bypass） | Agent 60s 心跳与批量补传 |
 | `/api/v1/enroll` | `POST` | `Authorization: Bearer <qpe_单次码>`（需 Bypass） | 单次自动注册建档（原子销毁） |
@@ -663,9 +674,11 @@ sudo ls -la /etc/quietpulse/agent.env
 | `/api/v1/servers/reorder` | `POST` | 会话 Cookie | 持久化卡片自定义排序 |
 | `/api/v1/enroll-tokens` | `GET` / `POST` | 会话 Cookie | 查看未核销单次码 / 生成新单次码 |
 | `/api/v1/enroll-tokens/:id` | `DELETE` | 会话 Cookie | 立即作废未使用的单次接入码 |
-| `/api/v1/events?category=all\|offline\|traffic\|expiry` | `GET` | 会话 Cookie | 查询历史事件与告警投递记录 |
-| `/api/v1/settings` | `GET` / `PUT` | 会话 Cookie | 读取/保存告警通知通道配置（邮件 + 企微/TG 加密凭证）与 Cron 健康度 |
+| `/api/v1/events?category=all\|offline\|traffic\|resource\|expiry` | `GET` | 会话 Cookie | 查询历史事件与告警投递记录 |
+| `/api/v1/settings` | `GET` / `PUT` | 会话 Cookie | 读取/保存告警通道、持续资源异常阈值、独立上报域名与 Cron 健康度 |
 | `/api/v1/notify/test` | `POST` | 会话 Cookie | 手动触发全通道并行测试通知（邮件 / 企业微信 / Telegram） |
+| `/api/v1/backup/export` | `GET` | 会话 Cookie | 导出脱敏 JSON 配置备份（不含 Token 哈希与密钥密文） |
+| `/api/v1/backup/import` | `POST` | 会话 Cookie | 导入脱敏 JSON 配置（原地更新保留 Token/流量/密文，新建缺失节点） |
 | `/api/v1/cron/run` | `POST` | 会话 Cookie | 手动触发一次离线巡检、小时归档与每日维护 |
 
 ### 6.2 生产 D1 只读诊断 SQL（在 `<PROJECT_DIR>\worker` 执行）

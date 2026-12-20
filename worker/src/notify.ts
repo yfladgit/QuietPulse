@@ -36,6 +36,12 @@ export interface RuntimeNotifySettings {
   telegramEnabled: boolean;
   tgChatId: string;
   tgApiBase: string;
+  resourceAlertsEnabled: boolean;
+  cpuAlertPct: number;
+  cpuAlertMinutes: number;
+  diskAlertPct: number;
+  swapAlertPct: number;
+  customReportOrigin: string;
 }
 
 /**
@@ -279,6 +285,38 @@ export function hasTelegramBinding(env: Env): boolean {
   return Boolean((env.TG_BOT_TOKEN || "").trim() && (env.TG_CHAT_ID || "").trim());
 }
 
+export function validateCustomReportOrigin(
+  raw: string
+): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return { ok: true, value: "" };
+  if (trimmed.length > 200 || /[\s"'`$\\]/.test(trimmed)) {
+    return { ok: false, error: "自定义 Agent 上报域名包含非法字符或长度超限" };
+  }
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "自定义 Agent 上报域名不是合法的 URL（如 https://ingest.example.com）" };
+  }
+  if (u.protocol !== "https:") {
+    return { ok: false, error: "自定义 Agent 上报域名必须使用 https://" };
+  }
+  if (u.username || u.password || u.search || u.hash || (u.pathname && u.pathname !== "/")) {
+    return { ok: false, error: "自定义 Agent 上报域名只能填写纯 Origin（如 https://ingest.example.com），不要带路径或参数" };
+  }
+  if (!isAllowedPublicProxyHost(u.hostname)) {
+    return { ok: false, error: "自定义 Agent 上报域名仅允许公网 HTTPS 域名" };
+  }
+  return { ok: true, value: u.origin };
+}
+
+function clampThreshold(raw: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
 export function defaultNotifySettings(env: Env): RuntimeNotifySettings {
   return {
     provider: (env.ALERT_EMAIL_PROVIDER || "console").trim(),
@@ -289,6 +327,12 @@ export function defaultNotifySettings(env: Env): RuntimeNotifySettings {
     telegramEnabled: hasTelegramBinding(env),
     tgChatId: "",
     tgApiBase: "",
+    resourceAlertsEnabled: false,
+    cpuAlertPct: 90,
+    cpuAlertMinutes: 5,
+    diskAlertPct: 90,
+    swapAlertPct: 85,
+    customReportOrigin: "",
   };
 }
 
@@ -302,6 +346,12 @@ export function extractPublicNotifySettings(s: StoredNotifySettings): RuntimeNot
     telegramEnabled: s.telegramEnabled,
     tgChatId: s.tgChatId || "",
     tgApiBase: s.tgApiBase || "",
+    resourceAlertsEnabled: Boolean(s.resourceAlertsEnabled),
+    cpuAlertPct: clampThreshold(s.cpuAlertPct, 90, 50, 100),
+    cpuAlertMinutes: clampThreshold(s.cpuAlertMinutes, 5, 2, 30),
+    diskAlertPct: clampThreshold(s.diskAlertPct, 90, 60, 99),
+    swapAlertPct: clampThreshold(s.swapAlertPct, 85, 50, 99),
+    customReportOrigin: s.customReportOrigin || "",
   };
 }
 
@@ -326,6 +376,16 @@ export function mergeStoredNotifySettings(
           : defaults.telegramEnabled,
       tgChatId: typeof parsed.tgChatId === "string" ? parsed.tgChatId.trim() : "",
       tgApiBase: typeof parsed.tgApiBase === "string" ? parsed.tgApiBase.trim() : "",
+      resourceAlertsEnabled:
+        typeof parsed.resourceAlertsEnabled === "boolean"
+          ? parsed.resourceAlertsEnabled
+          : defaults.resourceAlertsEnabled,
+      cpuAlertPct: clampThreshold(parsed.cpuAlertPct, defaults.cpuAlertPct, 50, 100),
+      cpuAlertMinutes: clampThreshold(parsed.cpuAlertMinutes, defaults.cpuAlertMinutes, 2, 30),
+      diskAlertPct: clampThreshold(parsed.diskAlertPct, defaults.diskAlertPct, 60, 99),
+      swapAlertPct: clampThreshold(parsed.swapAlertPct, defaults.swapAlertPct, 50, 99),
+      customReportOrigin:
+        typeof parsed.customReportOrigin === "string" ? parsed.customReportOrigin.trim() : "",
     };
     if (typeof parsed.wecomWebhookEnc === "string" && parsed.wecomWebhookEnc.trim()) {
       out.wecomWebhookEnc = parsed.wecomWebhookEnc.trim();

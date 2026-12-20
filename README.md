@@ -4,11 +4,23 @@
 
 ## 核心特性与安全红线
 
-- **真正低频静默、零常驻长连接**：不使用 Durable Objects / WebSocket；Go 只读静态 Agent（`CGO_ENABLED=0`）每 `60s` 发起一次无状态 `HTTPS POST`（显式关闭 HTTP/TCP Keep-Alive，发完即断）；国内机晚高峰断连时在内存环形队列缓存最近 **120–180 个采样点（2–3 小时）**，恢复后单次批量补传并完整归档至 30/90 天历史表。
-- **天生零远控、零入站端口、零主动拨测**：无 WebSSH、无远程命令下发、无自动更新、无 Ping/TCP 延迟拨测、无第三方 IP 地理查询（由 Cloudflare 边缘 `request.cf` 原生判别国内外与推荐离线防抖阈值）；每台服务器独立上报 `Token`（D1 仅存 SHA-256 哈希），`systemd` 最小权限只读沙箱运行（`ProtectSystem=strict`、`CapabilityBoundingSet=`、`MemoryMax=32M`、`CPUQuota=5%`）。
-- **精准月流量续算与 D1 免费配额极致优化**：自动排除 `lo / docker* / veth* / tun* / wg*` 及 Linux sysfs 任意自定义命名的网桥、TUN/TAP、WireGuard、VXLAN、MACVLAN、VLAN 虚拟接口；基于内核 `boot_id` 自动无损续算重启前后流量；磁盘使用率对齐 GNU `df` 非 root 可用口径；`metrics_raw`（8 天明细）+ `metrics_hourly`（180 天小时聚合）采用纯复合主键 `WITHOUT ROWID` 无冗余二级索引设计，60s 采样下免费版 10 万行/天 D1 写额度可稳定承载 **20+ 台节点**。
-- **多通道边沿告警（邮件 + 企业微信 + Telegram）**：支持 **Cloudflare 原生 `send_email`**、**Resend**、**Brevo**，以及 **企业微信群机器人 Webhook** 与 **Telegram Bot** 多通道并行推送（也可纯 IM 推送不配邮箱）；严格状态边沿跃迁触发 + 并发窗口闭环 + 失败冷却自愈重试，杜绝告警轰炸与恢复漏报。
-- **现代原生 Web 面板**：零框架、零运行时第三方依赖（打包后约 64KB），严格 `script-src 'self'` CSP、防爆破登录限流、同源 `Origin` / `Sec-Fetch-Site` CSRF 防护、原生 `<dialog>`、`light-dark()` 主题切换、手写交互式 SVG 双曲线与指针/键盘双模 FLIP 卡片排序。
+- **真正低频静默、零常驻长连接**：不使用 Durable Objects / WebSocket；Go 只读静态 Agent（`CGO_ENABLED=0`）每 `60s` 发起一次无状态 `HTTPS POST`（显式关闭 HTTP/TCP Keep-Alive，发完即断）；支持显式 `--ip-family v4|v6`、Cloudflare Access Service Token（`--cf-access-id`/`--cf-access-secret`）以及独立上报域名与面板解耦；国内机晚高峰断连时在内存环形队列缓存最近 **120–180 个采样点（2–3 小时）**，恢复后单次批量补传并完整归档至 30/90 天历史表。
+- **天生零远控、零入站端口、零主动拨测**：无 WebSSH、无远程命令下发、无自动更新、无 Ping/TCP 延迟拨测、无第三方 IP 地理查询（由 Cloudflare 边缘 `request.cf` 原生判别国内外与推荐离线防抖阈值）；每台服务器独立上报 `Token`（D1 仅存 SHA-256 哈希）；安装脚本自动校验 ELF 魔数、架构 `e_machine` 与 SHA-256，支持 **systemd（自动识别无 `CAP_SYS_ADMIN` 的非特权 LXC/Podman 容器，零 `226/NAMESPACE` 报错）与 OpenRC（Alpine Linux）**。
+- **精准月流量续算、超售透视与 D1 免费配额极致优化**：自动排除 `lo / docker* / veth* / tun* / wg*` 及 Linux sysfs 任意自定义命名的网桥、TUN/TAP、WireGuard、VXLAN、MACVLAN、VLAN 虚拟接口；支持单节点 **1000 进制 (GB) / 1024 进制 (GiB)**、**自定义账单重置时区（UTC+8 / UTC+0 / 美西等）**、**中转/落地排除总流量池** 与 **快捷续费按钮（+1月/+3月/+1年）**；采集 `CPU Steal %`、容器 `--cgroup-cpu` 真实配额占用与 LXC/OpenVZ/Xen 虚拟化识别；`metrics_raw`（8 天明细）+ `metrics_hourly`（180 天小时聚合）采用纯复合主键 `WITHOUT ROWID` 无冗余二级索引设计，60s 采样下免费版 10 万行/天 D1 写额度可稳定承载 **20+ 台节点**。
+- **多通道边沿告警与持续资源异常监测**：支持 **Cloudflare 原生 `send_email`**、**Resend**、**Brevo**，以及 **企业微信群机器人 Webhook** 与 **Telegram Bot** 多通道并行推送（也可纯 IM 推送不配邮箱）；除离线/恢复、流量 80%&95% 与续费到期提醒外，内置 **防挖矿 CPU 持续高负载（连续 N 分钟）**、**根盘空间爆盘** 与 **内存+Swap 双高压力** 边沿告警（正常心跳零额外 D1 读）；严格状态跃迁触发 + 并发窗口闭环 + 失败冷却自愈重试。
+- **现代原生 Web 面板与脱敏备份迁移**：零框架、零运行时第三方依赖，严格 `script-src 'self'` CSP、请求体上限防护、防爆破登录限流、同源 CSRF 防护、原生 `<dialog>`、`light-dark()` 主题切换、手写交互式 SVG 双曲线、指针/键盘双模 FLIP 卡片排序、后台标签页切回自动刷新与 **一键脱敏 JSON 配置导入/导出**（绝不导出 Token 或密钥密文）。
+
+## 与主流开源探针的定位对比
+
+| 维度 | **QuietPulse** | Komari | CF-Server-Monitor | 极简探针 (monitor) |
+| :--- | :--- | :--- | :--- | :--- |
+| **运行底座** | Cloudflare Workers + D1（0 服务器运维） | 自建 Go 中心服务端 | Cloudflare Workers + KV/D1 | 自建中心端 |
+| **安全红线（零 RCE）** | **硬性零远控、零 WebSSH、零自动更新** | 含 WebSSH / 远程执行 / 终端能力 | 纯监控 | 纯监控 |
+| **网络形态** | **60s 无状态短连接 HTTPS POST** | WebSocket 长连接 | HTTP POST | WebSocket / HTTP |
+| **敏感节点纯净度** | **零主动 Ping 拨测、零第三方 IP/Geo 查询** | 含延迟拨测与 GeoIP | 轻量 | 含多点延迟拨测 |
+| **宿主机最小权限** | **专用 `qpagent` + systemd 32MB 沙箱 + LXC/OpenRC 自适应** | 通常 root 运行 | 脚本/容器 | 通常 root 运行 |
+| **账单与资源深度** | **1000/1024 双进制 + 独立时区 + 排除总池 + CPU Steal + 持续防挖矿告警** | 丰富监控与插件生态 | 轻量化展示 | 极简实时面板 |
+| **最适合场景** | **高隐私/敏感节点、追求零攻击面与 Cloudflare 永久免费稳跑的个人机群** | 公开展示站、需要 WebSSH 与多维拨测 | 快速尝鲜 CF 监控 | 极简公开状态页 |
 
 ---
 
@@ -74,14 +86,14 @@ pnpm run seed:local
    pnpm run deploy
    ```
 
-> **Cloudflare Access 防刷提示**：面板已内置 `HttpOnly` 签名 Cookie 鉴权、同源 CSRF 防护与内存态登录防爆破限流（未登录请求零 D1 读消耗）。若额外给域名叠加了 Cloudflare Access (Zero Trust)，请务必将 `/api/v1/report`、`/api/v1/enroll`、`/install-agent.sh` 与 `/releases/*` 四条路径设为 **Bypass**。
+> **Cloudflare Access 防刷提示**：面板已内置 `HttpOnly` 签名 Cookie 鉴权、同源 CSRF 防护与内存态登录防爆破限流（未登录请求零 D1 读消耗）。若额外给域名叠加了 Cloudflare Access (Zero Trust)，可将 `/api/v1/report`、`/api/v1/enroll`、`/install-agent.sh` 与 `/releases/*` 设为 **Bypass**，也可在安装 Agent 时传入 `--cf-access-id` / `--cf-access-secret` 使用 Service Token，或在面板配置独立上报域名实现面板与上报解耦。
 
 ---
 
 ## 三、构建与部署 Linux 只读 Agent
 
 1. **获取双架构静态二进制（`linux/amd64` & `linux/arm64`）**：
-   - 推送版本标签（如 `v1.2.1`）或在 GitHub Actions 手动运行 [`.github/workflows/build-agent.yml`](.github/workflows/build-agent.yml)，自动执行 `go vet`、`go test` 并产出 `qp-agent-linux-amd64`、`qp-agent-linux-arm64` 与 `SHA256SUMS.txt`。
+   - 推送版本标签（如 `v1.3.0`）或在 GitHub Actions 手动运行 [`.github/workflows/build-agent.yml`](.github/workflows/build-agent.yml)，自动执行 `go vet`、`go test` 并产出 `qp-agent-linux-amd64`、`qp-agent-linux-arm64` 与 `SHA256SUMS.txt`。
    - 将三份产物放入 `worker/public/releases/` 后执行 `pnpm run deploy`（由你自己的 Worker 域名同源托管），或在 `wrangler.jsonc` 中配置 `AGENT_RELEASE_BASE_URL` 指向 GitHub Release 下载基址。
 
 2. **一键接入 Linux VPS（支持单次自动接入或独立 Token 接入）**：

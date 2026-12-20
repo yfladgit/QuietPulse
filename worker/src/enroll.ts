@@ -1,4 +1,4 @@
-import { extractBearerToken, randomHex, sha256Hex } from "./auth";
+import { extractBearerToken, randomHex, readBoundedJson, sha256Hex } from "./auth";
 import { computeBillingCycleKey } from "./billing";
 import type { Env } from "./types";
 
@@ -281,12 +281,14 @@ interface EnrollRequestBody {
  * - Issues a fresh isolated per-node Bearer token stored only as SHA-256 hash.
  */
 export async function handleAgentEnroll(req: Request, env: Env): Promise<Response> {
-  let body: EnrollRequestBody = {};
-  try {
-    body = (await req.json()) as EnrollRequestBody;
-  } catch {
+  const parsed = await readBoundedJson(req, 32 * 1024);
+  if (!parsed.ok) {
+    return Response.json({ ok: false, error: parsed.error }, { status: parsed.status });
+  }
+  if (!parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) {
     return Response.json({ ok: false, error: "Invalid JSON payload" }, { status: 400 });
   }
+  const body = parsed.data as EnrollRequestBody;
 
   const enrollKey = (extractBearerToken(req) || body.enroll_key || "").trim();
   // Reject malformed keys BEFORE touching D1 to protect free read quota

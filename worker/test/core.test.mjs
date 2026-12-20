@@ -47,6 +47,7 @@ const MIGRATION_0002 = readFileSync(resolve(root, "migrations/0002_reliability.s
 const MIGRATION_0003 = readFileSync(resolve(root, "migrations/0003_host_specs.sql"), "utf-8");
 const MIGRATION_0004 = readFileSync(resolve(root, "migrations/0004_optimize_d1_indexes.sql"), "utf-8");
 const MIGRATION_0005 = readFileSync(resolve(root, "migrations/0005_drop_unused_events_index.sql"), "utf-8");
+const MIGRATION_0006 = readFileSync(resolve(root, "migrations/0006_v130_precision_and_alerts.sql"), "utf-8");
 
 /**
  * Lightweight D1-compatible adapter over Node's built-in SQLite (`node:sqlite`)
@@ -59,6 +60,7 @@ function createTestD1(queryLog = null) {
   db.exec(MIGRATION_0003);
   db.exec(MIGRATION_0004);
   db.exec(MIGRATION_0005);
+  db.exec(MIGRATION_0006);
 
   function makeStatement(sql, params = []) {
     return {
@@ -2231,4 +2233,408 @@ test("Audit P1-5, P1-6 & P2-3: multi-cookie auth, NaN TTL/cooldown fallback, IPv
   assert.ok(!scriptText.includes("$(id)"));
   assert.ok(scriptText.includes("install -d -m 0755 /usr/local/bin"));
   assert.ok(scriptText.includes("--binary file not found"));
+});
+
+test("v1.3.0 Billing precision: decimal 1000 GB vs binary 1024 GiB, per-node timezone cycle, month-end renew clamping, and corrupted counter rejection", async () => {
+  // 1. Month-end clamping on renew helper
+  assert.equal(billing.extendExpiryDateMonths("2026-01-31", 1), "2026-02-28");
+  assert.equal(billing.extendExpiryDateMonths("2028-01-31", 1), "2028-02-29");
+  assert.equal(billing.extendExpiryDateMonths("2026-08-31", 3), "2026-11-30");
+  assert.equal(billing.extendExpiryDateMonths("2026-05-15", 12), "2027-05-15");
+
+  // 2. Per-node timezone cycle rollover boundary: 2026-06-30 18:00 UTC is 2026-07-01 02:00 UTC+8 (already July in UTC+8, still June in UTC+0)
+  const boundarySec = Math.floor(Date.UTC(2026, 5, 30, 18, 0, 0) / 1000);
+  assert.equal(billing.computeBillingCycleKey(boundarySec, 1, 480), "2026-07-01");
+  assert.equal(billing.computeBillingCycleKey(boundarySec, 1, 0), "2026-06-01");
+
+  // 3. Corrupted / unsafe kernel counter rejection (> MAX_SAFE_INTEGER or negative)
+  const negDelta = billing.computeMonotonicDelta("b1", 1000, 1000, 100, "b1", -50, 1000, "eth0", "eth0");
+  assert.equal(negDelta.rxDelta, 0);
+  assert.equal(negDelta.txDelta, 0);
+  assert.equal(negDelta.outOfOrder, true);
+  const hugeDelta = billing.computeMonotonicDelta(
+    "b1",
+    1000,
+    1000,
+    100,
+    "b1",
+    Number.MAX_SAFE_INTEGER + 1024,
+    1000,
+    "eth0",
+    "eth0"
+  );
+  assert.equal(hugeDelta.rxDelta, 0);
+  assert.equal(hugeDelta.txDelta, 0);
+  assert.equal(hugeDelta.outOfOrder, true);
+
+  // 4. Decimal 1000-base calibration & quota %
+  const db = createTestD1();
+  const env = { DB: db, ALERT_EMAIL_PROVIDER: "console" };
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Carrier-1000-Node",
+          monthly_quota_gb: 100,
+          traffic_unit_base: 1000,
+          billing_tz_offset_min: 0,
+          exclude_from_total: true,
+        }),
+      }),
+      env
+    )
+  ).json();
+  assert.equal(cr.ok, true);
+
+  // Calibrate 50 GB in 1000-base => 50_000_000_000 bytes => exactly 50% of 100 GB
+  const updResp = await api.handleUpdateServer(
+    cr.id,
+    new Request(`https://pulse.example.com/api/v1/servers/${cr.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ manual_used_gb: 50, traffic_unit_base: 1000 }),
+    }),
+    env
+  );
+  assert.equal(updResp.status, 200);
+
+  const ov = await (await api.handleOverview(env)).json();
+  assert.equal(ov.worker_version, billing.WORKER_VERSION);
+  const srv = ov.servers.find((s) => s.id === cr.id);
+  assert.equal(srv.traffic_unit_base, 1000);
+  assert.equal(srv.billing_tz_offset_min, 0);
+  assert.equal(srv.exclude_from_total, true);
+  assert.equal(srv.cycle_billable_bytes, 50_000_000_000);
+  assert.equal(srv.traffic_pct, 50);
+});
+
+test("v1.3.0 Security hardening: bounded JSON 413 protection, XFF IP:port rate-limit normalization, and customReportOrigin validation", async () => {
+  auth.resetLoginRateLimiterForTest();
+  const db = createTestD1();
+  const env = { DB: db, ADMIN_PASSWORD: "StrongPassword!2026" };
+
+  // 1. Oversize /api/v1/report (> 256 KiB) returns 413 before parsing
+  const bigReport = await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: "Bearer qp_dummy_token_12345" },
+      body: JSON.stringify({ pad: "x".repeat(270 * 1024), samples: [] }),
+    }),
+    env
+  );
+  assert.equal(bigReport.status, 413);
+
+  // 2. Oversize /api/v1/enroll (> 32 KiB) returns 413
+  const bigEnroll = await enroll.handleAgentEnroll(
+    new Request("https://pulse.example.com/api/v1/enroll", {
+      method: "POST",
+      headers: { Authorization: "Bearer qpe_dummy_key_12345" },
+      body: JSON.stringify({ pad: "y".repeat(40 * 1024) }),
+    }),
+    env
+  );
+  assert.equal(bigEnroll.status, 413);
+
+  // 3. X-Forwarded-For with ephemeral ports (IPv4:port & [IPv6]:port) share the same rate-limit bucket
+  for (let i = 0; i < 5; i++) {
+    const r = await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/auth/login", {
+        method: "POST",
+        headers: {
+          Origin: "https://pulse.example.com",
+          "X-Forwarded-For": `203.0.113.77:${40000 + i}`,
+        },
+        body: JSON.stringify({ password: "wrong" }),
+      }),
+      env
+    );
+    assert.equal(r.status, i < 4 ? 401 : 429);
+  }
+  const lockedV4 = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/login", {
+      method: "POST",
+      headers: {
+        Origin: "https://pulse.example.com",
+        "X-Forwarded-For": "203.0.113.77:59999",
+      },
+      body: JSON.stringify({ password: "StrongPassword!2026" }),
+    }),
+    env
+  );
+  assert.equal(lockedV4.status, 429);
+  auth.resetLoginRateLimiterForTest();
+
+  // 4. customReportOrigin strict validation
+  assert.equal(notify.validateCustomReportOrigin("https://report.example.com/").ok, true);
+  assert.equal(notify.validateCustomReportOrigin("https://report.example.com/").value, "https://report.example.com");
+  assert.equal(notify.validateCustomReportOrigin("http://report.example.com").ok, false);
+  assert.equal(notify.validateCustomReportOrigin("https://127.0.0.1").ok, false);
+  assert.equal(notify.validateCustomReportOrigin("https://report.example.com/path").ok, false);
+  assert.equal(notify.validateCustomReportOrigin('https://report.example.com/$(id)').ok, false);
+});
+
+test("v1.3.0 Sustained resource anomaly alerts (CPU streak, Disk, Swap+Mem) with zero extra kv_meta reads on healthy heartbeats", async () => {
+  const qlog = [];
+  const db = createTestD1(qlog);
+  const env = { DB: db, ALERT_EMAIL_PROVIDER: "console" };
+
+  await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: true,
+        provider: "console",
+        resourceAlertsEnabled: true,
+        cpuAlertPct: 90,
+        cpuAlertMinutes: 3,
+        diskAlertPct: 90,
+        swapAlertPct: 85,
+      }),
+    }),
+    env
+  );
+
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({ name: "Miner-Watch-Node", region_code: "US" }),
+      }),
+      env
+    )
+  ).json();
+
+  const GB = 1024 ** 3;
+  const baseTs = Math.floor(Date.now() / 1000) - 600;
+  const sendSample = async (step, overrides) => {
+    const r = await ingest.handleAgentReport(
+      new Request("https://pulse.example.com/api/v1/report", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cr.token}` },
+        body: JSON.stringify({
+          samples: [
+            {
+              ts: baseTs + step * 60,
+              boot_id: "b-res-1",
+              uptime_sec: 1000 + step * 60,
+              cpu_pct: 20,
+              cpu_steal_pct: 6.4,
+              load_1: 0.4,
+              mem_used_bytes: 400 * 1024 * 1024,
+              mem_total_bytes: 1024 * 1024 * 1024,
+              swap_used_bytes: 900 * 1024 * 1024, // high swap, LOW ram (39%) -> must NOT trigger swap alert!
+              swap_total_bytes: 1024 * 1024 * 1024,
+              disk_used_bytes: 4 * GB,
+              disk_total_bytes: 10 * GB,
+              rx_total_bytes: 1000 + step * 100,
+              tx_total_bytes: 1000 + step * 100,
+              nic: "eth0",
+              ...overrides,
+            },
+          ],
+        }),
+      }),
+      env
+    );
+    assert.equal(r.status, 200);
+  };
+
+  // 1. Healthy heartbeat must NOT read kv_meta (0 extra D1 reads)
+  qlog.length = 0;
+  await sendSample(0, { swap_used_bytes: 100 * 1024 * 1024 });
+  assert.equal(
+    qlog.some((q) => q.includes("kv_meta")),
+    false,
+    "healthy heartbeat must perform zero kv_meta reads"
+  );
+
+  // Verify cpu_steal_pct persisted
+  const ov0 = await (await api.handleOverview(env)).json();
+  assert.equal(ov0.servers[0].cpu_steal_pct, 6.4);
+
+  // 2. CPU high streak: ticks 1 & 2 do NOT alert; tick 3 triggers [持续高负载] once; tick 4 does NOT duplicate
+  await sendSample(1, { cpu_pct: 95 });
+  await sendSample(2, { cpu_pct: 96 });
+  let resEvs = (await db.prepare("SELECT * FROM events WHERE category = 'resource' ORDER BY id ASC").all()).results;
+  assert.equal(resEvs.length, 0);
+
+  await sendSample(3, { cpu_pct: 94 });
+  await sendSample(4, { cpu_pct: 97 });
+  resEvs = (await db.prepare("SELECT * FROM events WHERE category = 'resource' ORDER BY id ASC").all()).results;
+  assert.equal(resEvs.length, 1);
+  assert.ok(resEvs[0].title.includes("CPU"));
+  assert.equal(resEvs[0].notified, 1);
+
+  // 3. Disk >= 90% AND Swap >= 85% with RAM >= 80% trigger; CPU recovery clears bit 1
+  await sendSample(5, {
+    cpu_pct: 25,
+    mem_used_bytes: 900 * 1024 * 1024, // 87.9% RAM
+    swap_used_bytes: 920 * 1024 * 1024, // 89.8% Swap
+    disk_used_bytes: 9.3 * GB, // 93% Disk
+  });
+  resEvs = (await db.prepare("SELECT * FROM events WHERE category = 'resource' ORDER BY id ASC").all()).results;
+  // Expected events: CPU alert (1), CPU recovery (2), Disk alert (3), Swap alert (4)
+  assert.equal(resEvs.length, 4);
+  const srvMask = (await db.prepare("SELECT resource_alert_mask, cpu_high_streak FROM servers WHERE id = ?").bind(cr.id).first());
+  assert.equal(srvMask.resource_alert_mask, 6); // Disk(2) | Swap(4)
+  assert.equal(srvMask.cpu_high_streak, 0);
+
+  // 4. Disk & Swap recover back to healthy => mask returns to 0
+  await sendSample(6, {
+    cpu_pct: 18,
+    mem_used_bytes: 400 * 1024 * 1024,
+    swap_used_bytes: 200 * 1024 * 1024,
+    disk_used_bytes: 5 * GB,
+  });
+  const srvCleared = (await db.prepare("SELECT resource_alert_mask FROM servers WHERE id = ?").bind(cr.id).first());
+  assert.equal(srvCleared.resource_alert_mask, 0);
+});
+
+test("v1.3.0 Installer & HEAD route: HEAD 200 no-store, LXC CAP_SYS_ADMIN fallback, OpenRC Alpine, ELF e_machine check, and new flags", async () => {
+  const db = createTestD1();
+  const env = { DB: db };
+
+  const headResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/install-agent.sh", { method: "HEAD" }),
+    env
+  );
+  assert.equal(headResp.status, 200);
+  assert.equal(headResp.headers.get("Cache-Control"), "no-store");
+  assert.equal(await headResp.text(), "");
+
+  const getResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/install-agent.sh", { method: "GET" }),
+    env
+  );
+  assert.equal(getResp.status, 200);
+  const script = await getResp.text();
+  assert.ok(script.includes('export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'));
+  assert.ok(script.includes("--retry 3 --retry-delay 2 --retry-connrefused"));
+  assert.ok(script.includes("verify_elf_binary"));
+  assert.ok(script.includes("3e00") && script.includes("b700"));
+  assert.ok(script.includes("has_cap_sys_admin") && script.includes("0x200000"));
+  assert.ok(script.includes("226/NAMESPACE"));
+  assert.ok(script.includes("/etc/init.d/qp-agent") && script.includes("#!/sbin/openrc-run"));
+  assert.ok(script.includes("QP_CF_ACCESS_CLIENT_ID") && script.includes("--cf-access-id"));
+  assert.ok(script.includes("QP_IP_FAMILY") && script.includes("--ip-family"));
+  assert.ok(script.includes("QP_CGROUP_CPU") && script.includes("--cgroup-cpu"));
+});
+
+test("v1.3.0 Sanitized Config Backup Export & Import preserves tokens, telemetry, and encrypted vault secrets", async () => {
+  const db = createTestD1();
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: "StrongPassword!2026",
+    SESSION_SECRET: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  };
+
+  // Seed encrypted WeCom & Telegram panel credentials + customReportOrigin
+  const putRes = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: true,
+        provider: "none",
+        wecomEnabled: true,
+        wecomWebhookUrl: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=secret-wecom-backup-test",
+        telegramEnabled: true,
+        tgBotToken: "987654321:AAH_secret_tg_token_for_backup_test",
+        tgChatId: "-100777888",
+        tgApiBase: "https://tg-relay.example.com",
+        resourceAlertsEnabled: true,
+        cpuAlertPct: 88,
+        customReportOrigin: "https://ingest.example.com",
+      }),
+    }),
+    env
+  );
+  assert.equal(putRes.status, 200);
+
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          id: "jp-tokyo-01",
+          name: "Tokyo-Original",
+          region_code: "JP",
+          monthly_quota_gb: 500,
+          traffic_unit_base: 1000,
+          billing_tz_offset_min: 540,
+          exclude_from_total: true,
+        }),
+      }),
+      env
+    )
+  ).json();
+
+  await db
+    .prepare("UPDATE servers SET cycle_rx_bytes = 123456789 WHERE id = ?")
+    .bind(cr.id)
+    .run();
+  const beforeRow = await db.prepare("SELECT token_hash, cycle_rx_bytes FROM servers WHERE id = ?").bind(cr.id).first();
+
+  // 1. Export backup -> MUST strip all secrets & token hashes
+  const expResp = await api.handleBackupExport(
+    env,
+    new Request("https://pulse.example.com/api/v1/backup/export")
+  );
+  assert.equal(expResp.status, 200);
+  const expText = await expResp.text();
+  assert.ok(!expText.includes("secret-wecom-backup-test"), "WeCom secret must never appear in backup export");
+  assert.ok(!expText.includes("AAH_secret_tg_token"), "TG secret must never appear in backup export");
+  assert.ok(!expText.includes("tg-relay.example.com"), "panel custom tgApiBase must never appear in backup export");
+  assert.ok(!expText.includes(beforeRow.token_hash), "server token_hash must never appear in backup export");
+
+  const expData = JSON.parse(expText);
+  assert.equal(expData.format, "quietpulse-backup-v1");
+  assert.equal(expData.worker_version, billing.WORKER_VERSION);
+  assert.equal(expData.servers.length, 1);
+  assert.equal(expData.notify.customReportOrigin, "https://ingest.example.com");
+  assert.equal(expData.notify.cpuAlertPct, 88);
+
+  // 2. Modify exported payload: rename existing node + add a brand-new node + change cpuAlertPct
+  expData.servers[0].name = "Tokyo-Restored";
+  expData.servers.push({
+    id: "sg-edge-02",
+    name: "Singapore-New",
+    region_code: "SG",
+    monthly_quota_gb: 2000,
+    traffic_unit_base: 1024,
+    billing_tz_offset_min: 480,
+  });
+  expData.notify.cpuAlertPct = 92;
+
+  const impResp = await api.handleBackupImport(
+    new Request("https://pulse.example.com/api/v1/backup/import", {
+      method: "POST",
+      body: JSON.stringify(expData),
+    }),
+    env
+  );
+  assert.equal(impResp.status, 200);
+  const impData = await impResp.json();
+  assert.equal(impData.updated, 1);
+  assert.equal(impData.created, 1);
+  assert.equal(impData.notify_restored, true);
+
+  // Existing server preserved token_hash and cycle_rx_bytes while updating name
+  const afterRow = await db.prepare("SELECT name, token_hash, cycle_rx_bytes FROM servers WHERE id = ?").bind(cr.id).first();
+  assert.equal(afterRow.name, "Tokyo-Restored");
+  assert.equal(afterRow.token_hash, beforeRow.token_hash);
+  assert.equal(afterRow.cycle_rx_bytes, 123456789);
+
+  // New server created cleanly with non-empty token_hash
+  const newRow = await db.prepare("SELECT name, token_hash FROM servers WHERE id = 'sg-edge-02'").first();
+  assert.equal(newRow.name, "Singapore-New");
+  assert.ok(newRow.token_hash.length === 64);
+
+  // Vault secrets (WeCom + Telegram + tgApiBase) MUST remain intact after backup import
+  const settingsAfter = await (
+    await api.handleGetSettings(env, new Request("https://pulse.example.com/api/v1/settings"))
+  ).json();
+  assert.equal(settingsAfter.bindings.has_wecom, true);
+  assert.equal(settingsAfter.bindings.has_telegram, true);
+  assert.equal(settingsAfter.notify.tgApiBase, "https://tg-relay.example.com");
+  assert.equal(settingsAfter.notify.cpuAlertPct, 92);
 });

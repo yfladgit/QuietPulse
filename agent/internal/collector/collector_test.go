@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestShouldIncludeNIC(t *testing.T) {
@@ -91,12 +92,34 @@ func TestShouldIncludeNIC(t *testing.T) {
 func TestReadCPUModelAndVirtType(t *testing.T) {
 	origCpu := procCpuInfoPath
 	origDmi := dmiIdDir
+	origDocker := dockerEnvPath
+	origPodman := podmanEnvPath
+	origEnv := proc1EnvironPath
+	origDevLxc := devLxcDir
+	origBean := procBeancounters
+	origBc := procBcDir
+	origHyp := sysHypervisorType
 	defer func() {
 		procCpuInfoPath = origCpu
 		dmiIdDir = origDmi
+		dockerEnvPath = origDocker
+		podmanEnvPath = origPodman
+		proc1EnvironPath = origEnv
+		devLxcDir = origDevLxc
+		procBeancounters = origBean
+		procBcDir = origBc
+		sysHypervisorType = origHyp
 	}()
 
 	tmp := t.TempDir()
+	// Isolate container/hypervisor probe paths from the test runner's real host
+	dockerEnvPath = filepath.Join(tmp, "no-dockerenv")
+	podmanEnvPath = filepath.Join(tmp, "no-containerenv")
+	proc1EnvironPath = filepath.Join(tmp, "no-environ")
+	devLxcDir = filepath.Join(tmp, "no-dev-lxc")
+	procBeancounters = filepath.Join(tmp, "no-beancounters")
+	procBcDir = filepath.Join(tmp, "no-bc")
+	sysHypervisorType = filepath.Join(tmp, "no-hypervisor")
 
 	// 1. x86_64 model name cleaning
 	x86File := filepath.Join(tmp, "cpuinfo_x86")
@@ -129,6 +152,73 @@ func TestReadCPUModelAndVirtType(t *testing.T) {
 	dmiIdDir = dmiDir
 	if got := readVirtType(); got != "KVM" {
 		t.Errorf("virt type = %q, want %q", got, "KVM")
+	}
+
+	// 4. LXC detection via /proc/1/environ
+	lxcEnv := filepath.Join(tmp, "lxc_environ")
+	if err := os.WriteFile(lxcEnv, []byte("PATH=/usr/sbin\x00container=lxc\x00HOME=/root\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	proc1EnvironPath = lxcEnv
+	if got := readVirtType(); got != "LXC" {
+		t.Errorf("lxc environ virt type = %q, want %q", got, "LXC")
+	}
+	proc1EnvironPath = filepath.Join(tmp, "no-environ")
+
+	// 5. OpenVZ detection via /proc/user_beancounters without /proc/bc
+	beanFile := filepath.Join(tmp, "user_beancounters")
+	if err := os.WriteFile(beanFile, []byte("Version: 2.5\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	procBeancounters = beanFile
+	if got := readVirtType(); got != "OpenVZ" {
+		t.Errorf("openvz virt type = %q, want %q", got, "OpenVZ")
+	}
+	procBeancounters = filepath.Join(tmp, "no-beancounters")
+
+	// 6. Xen detection via /sys/hypervisor/type
+	xenFile := filepath.Join(tmp, "hypervisor_type")
+	if err := os.WriteFile(xenFile, []byte("xen\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sysHypervisorType = xenFile
+	if got := readVirtType(); got != "Xen" {
+		t.Errorf("xen virt type = %q, want %q", got, "Xen")
+	}
+}
+
+func TestParseProcStatCPUSteal(t *testing.T) {
+	sample := "cpu  1000 50 300 8000 100 10 40 500 0 0\ncpu0 500 25 150 4000 50 5 20 250 0 0\n"
+	snap, ok := parseProcStatCPU(strings.NewReader(sample))
+	if !ok {
+		t.Fatal("parseProcStatCPU returned ok=false")
+	}
+	if snap.total != 10000 || snap.idle != 8100 || snap.steal != 500 {
+		t.Errorf("got total=%d idle=%d steal=%d, want 10000/8100/500", snap.total, snap.idle, snap.steal)
+	}
+}
+
+func TestCgroupCPUAccounting(t *testing.T) {
+	stat := "usage_usec 2500000\nuser_usec 2000000\nsystem_usec 500000\n"
+	ns, ok := parseCgroupV2CPUStat(strings.NewReader(stat))
+	if !ok || ns != 2_500_000_000 {
+		t.Fatalf("parseCgroupV2CPUStat got ns=%d ok=%v, want 2500000000/true", ns, ok)
+	}
+
+	eff, ok := parseCgroupV2CPUMax("150000 100000\n", 4)
+	if !ok || eff != 1.5 {
+		t.Errorf("parseCgroupV2CPUMax capped got eff=%v ok=%v, want 1.5/true", eff, ok)
+	}
+
+	effMax, ok := parseCgroupV2CPUMax("max 100000\n", 4)
+	if !ok || effMax != 4 {
+		t.Errorf("parseCgroupV2CPUMax unlimited got eff=%v ok=%v, want 4/true", effMax, ok)
+	}
+
+	// 1.5 cores effective, 1 second elapsed, 750ms CPU time consumed => 50.0%
+	pct, valid := computeCgroupCPUPct(1_000_000_000, 1_750_000_000, time.Second, 1.5)
+	if !valid || pct != 50.0 {
+		t.Errorf("computeCgroupCPUPct got pct=%v valid=%v, want 50.0/true", pct, valid)
 	}
 }
 

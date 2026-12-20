@@ -1,6 +1,8 @@
 import {
   handleAuthLogin,
   handleAuthLogout,
+  handleBackupExport,
+  handleBackupImport,
   handleCreateServer,
   handleDeleteServer,
   handleEventsList,
@@ -58,9 +60,9 @@ export default {
     const method = req.method.toUpperCase();
 
     try {
-      // 1. Public Agent Bootstrap Script (read-only systemd installer)
-      if (pathname === "/install-agent.sh" && method === "GET") {
-        const script = buildAgentInstallScript(url.origin, env);
+      // 1. Public Agent Bootstrap Script (read-only systemd/OpenRC installer; supports HEAD probes)
+      if (pathname === "/install-agent.sh" && (method === "GET" || method === "HEAD")) {
+        const script = method === "GET" ? buildAgentInstallScript(url.origin, env) : null;
         return withSecurityHeaders(
           new Response(script, {
             status: 200,
@@ -159,6 +161,12 @@ export default {
         }
         if (pathname === "/api/v1/notify/test" && method === "POST") {
           return withSecurityHeaders(await handleTestNotify(env), true);
+        }
+        if (pathname === "/api/v1/backup/export" && method === "GET") {
+          return withSecurityHeaders(await handleBackupExport(env, req), true);
+        }
+        if (pathname === "/api/v1/backup/import" && method === "POST") {
+          return withSecurityHeaders(await handleBackupImport(req, env), true);
         }
         // Manual cron trigger endpoint for admin testing/debugging
         if (pathname === "/api/v1/cron/run" && method === "POST") {

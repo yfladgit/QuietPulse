@@ -1,11 +1,14 @@
-import { extractBearerToken, sha256Hex } from "./auth";
+import { extractBearerToken, readBoundedJson, sha256Hex } from "./auth";
 import {
+  bytesPerTrafficGB,
   computeBillableBytes,
   computeBillingCycleKey,
   computeMonotonicDelta,
   daysUntilNextReset,
+  normalizeTrafficUnitBase,
+  normalizeTzOffsetMin,
 } from "./billing";
-import { dispatchAlert } from "./notify";
+import { dispatchAlert, loadRuntimeNotifySettings } from "./notify";
 import type {
   AgentReportPayload,
   AgentSamplePoint,
@@ -15,16 +18,20 @@ import type {
 } from "./types";
 
 const MAX_BATCH_SAMPLES = 180;
+const MAX_REPORT_BODY_BYTES = 256 * 1024;
 const SPARKLINE_MAX_POINTS = 28;
-const GB_BYTES = 1024 ** 3;
+const RES_ALERT_CPU_BIT = 1;
+const RES_ALERT_DISK_BIT = 2;
+const RES_ALERT_SWAP_BIT = 4;
+const MIN_SWAP_BYTES_FOR_ALERT = 128 * 1024 * 1024;
 
 function clampPct(v: number): number {
   if (!Number.isFinite(v)) return 0;
   return Math.max(0, Math.min(100, Math.round(v * 10) / 10));
 }
 
-function formatBytesGB(bytes: number): string {
-  return (bytes / GB_BYTES).toFixed(2);
+function formatBytesGB(bytes: number, unitBase?: number | null): string {
+  return (bytes / bytesPerTrafficGB(unitBase)).toFixed(2);
 }
 
 function formatDurationSec(sec: number): string {
@@ -50,12 +57,14 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     return Response.json({ ok: false, error: "Missing or invalid Bearer token" }, { status: 401 });
   }
 
-  let body: AgentReportPayload;
-  try {
-    body = (await req.json()) as AgentReportPayload;
-  } catch {
+  const parsed = await readBoundedJson(req, MAX_REPORT_BODY_BYTES);
+  if (!parsed.ok) {
+    return Response.json({ ok: false, error: parsed.error }, { status: parsed.status });
+  }
+  if (!parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) {
     return Response.json({ ok: false, error: "Invalid JSON payload" }, { status: 400 });
   }
+  const body = parsed.data as AgentReportPayload;
 
   const incoming: AgentSamplePoint[] = [];
   if (Array.isArray(body.samples)) {
@@ -270,6 +279,11 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   let newBootIdForLog = "";
   let nicChangeLog: { from: string; to: string } | null = null;
 
+  const tzOffsetMin = normalizeTzOffsetMin(server.billing_tz_offset_min);
+  const unitBase = normalizeTrafficUnitBase(server.traffic_unit_base);
+  const unitGbBytes = bytesPerTrafficGB(unitBase);
+  const unitGbLabel = unitBase === 1000 ? "GB" : "GiB";
+
   for (const pt of fresh) {
     const sampleRawTs = pt.ts;
     const sampleUptimeSec = Number.isFinite(pt.uptime_sec)
@@ -277,8 +291,8 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       : 0;
     const alignedTs = Math.min(maxAllowedTs, Math.max(1, sampleRawTs + clockShiftSec));
 
-    // Check billing cycle rollover at aligned UTC sample timestamp
-    const expectedCycle = computeBillingCycleKey(alignedTs, server.billing_reset_day);
+    // Check billing cycle rollover at aligned timestamp in vendor timezone
+    const expectedCycle = computeBillingCycleKey(alignedTs, server.billing_reset_day, tzOffsetMin);
     if (cycleKey !== expectedCycle) {
       cycleKey = expectedCycle;
       cycleRx = 0;
@@ -436,7 +450,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   // Evaluate monthly traffic quota thresholds (80% and 95%)
   // Defer advancing `traffic_alert_level` until dispatchAlert confirms delivery (or disabled),
   // preventing transient provider errors from permanently silencing alerts for the entire cycle.
-  const quotaBytes = Math.max(1, server.monthly_quota_gb * GB_BYTES);
+  const quotaBytes = Math.max(1, server.monthly_quota_gb * unitGbBytes);
   const billableBytes = computeBillableBytes(cycleRx, cycleTx, server.billing_mode);
   const quotaPct = (billableBytes / quotaBytes) * 100;
   const parsedCooldownMin = Number((env.ALERT_COOLDOWN_MINUTES || "").trim() || "30");
@@ -453,6 +467,154 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       triggeredTrafficThreshold = 95;
     } else if (quotaPct >= 80 && trafficAlertLevel < 80) {
       triggeredTrafficThreshold = 80;
+    }
+  }
+
+  // Evaluate sustained resource anomaly candidates (zero extra D1 reads on healthy heartbeats!)
+  const latestSwapTotal = Math.max(0, Math.floor(latest.swap_total_bytes || 0));
+  const latestCpuStealPct = clampPct(latest.cpu_steal_pct ?? 0);
+  let nextCpuHighStreak = Math.max(0, Math.floor(server.cpu_high_streak || 0));
+  let curResourceMask = Math.max(0, Math.floor(server.resource_alert_mask || 0));
+
+  interface PendingResourceAlert {
+    bit: number;
+    isRecovery: boolean;
+    severity: "warn" | "critical" | "ok";
+    subject: string;
+    summary: string;
+    title: string;
+    detail: string;
+    details: string[];
+  }
+  const pendingResourceAlerts: PendingResourceAlert[] = [];
+
+  const needsResourceCheck =
+    latestRaw.cpuPct >= 50 ||
+    latestRaw.diskPct >= 60 ||
+    (latestSwapTotal >= MIN_SWAP_BYTES_FOR_ALERT && latestRaw.swapPct >= 50) ||
+    curResourceMask !== 0 ||
+    nextCpuHighStreak > 0;
+
+  if (needsResourceCheck) {
+    const notifyCfg = await loadRuntimeNotifySettings(env);
+    if (notifyCfg.resourceAlertsEnabled) {
+      const cpuThresh = notifyCfg.cpuAlertPct;
+      const diskThresh = notifyCfg.diskAlertPct;
+      const swapThresh = notifyCfg.swapAlertPct;
+      const reqCpuTicks = Math.max(
+        2,
+        Math.ceil((notifyCfg.cpuAlertMinutes * 60) / Math.max(30, server.report_interval_sec || 60))
+      );
+
+      for (const pt of fresh) {
+        const c = clampPct(pt.cpu_pct);
+        if (c >= cpuThresh) {
+          nextCpuHighStreak = Math.min(1000, nextCpuHighStreak + 1);
+        } else if (c < Math.max(0, cpuThresh - 10)) {
+          nextCpuHighStreak = 0;
+        }
+      }
+
+      // 1. Sustained high CPU (anti-cryptominer / runaway process)
+      const cpuActive = (curResourceMask & RES_ALERT_CPU_BIT) !== 0;
+      if (!cpuActive && nextCpuHighStreak >= reqCpuTicks && !inRetryCooldown) {
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_CPU_BIT,
+          isRecovery: false,
+          severity: "critical",
+          subject: `[高负载预警] ${server.name} CPU 持续 ≥ ${cpuThresh}% (${latestRaw.cpuPct}%)`,
+          summary: `CPU 已连续 ${nextCpuHighStreak} 次采样处于高负载状态（阈值 ${cpuThresh}% / ${notifyCfg.cpuAlertMinutes} 分钟），请排查异常进程或挖矿风险`,
+          title: `CPU 持续高负载预警 (${latestRaw.cpuPct}%)`,
+          detail: `CPU 连续 ${nextCpuHighStreak} 次采样 ≥ ${cpuThresh}%（当前 ${latestRaw.cpuPct}%，Load1 ${latestRaw.load1}${latestCpuStealPct > 0 ? `，Steal ${latestCpuStealPct}%` : ""}）。`,
+          details: [
+            `当前 CPU: ${latestRaw.cpuPct}%${latestCpuStealPct > 0 ? ` (Steal ${latestCpuStealPct}%)` : ""}`,
+            `平均负载: Load1 ${latestRaw.load1} / Load5 ${Math.round((latest.load_5 || 0) * 100) / 100}`,
+            `持续次数: 连续 ${nextCpuHighStreak} 次上报超过 ${cpuThresh}% 阈值`,
+          ],
+        });
+      } else if (cpuActive && latestRaw.cpuPct <= Math.max(0, cpuThresh - 15)) {
+        nextCpuHighStreak = 0;
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_CPU_BIT,
+          isRecovery: true,
+          severity: "ok",
+          subject: `[负载恢复] ${server.name} CPU 占用已回落至 ${latestRaw.cpuPct}%`,
+          summary: `CPU 已回落至安全水位以下（当前 ${latestRaw.cpuPct}%）`,
+          title: `CPU 负载恢复正常 (${latestRaw.cpuPct}%)`,
+          detail: `CPU 占用率已回落至 ${latestRaw.cpuPct}%（Load1 ${latestRaw.load1}），高负载状态解除。`,
+          details: [`当前 CPU: ${latestRaw.cpuPct}%`, `平均负载: Load1 ${latestRaw.load1}`],
+        });
+      }
+
+      // 2. Disk near-full warning
+      const diskActive = (curResourceMask & RES_ALERT_DISK_BIT) !== 0;
+      if (!diskActive && latestRaw.diskPct >= diskThresh && !inRetryCooldown) {
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_DISK_BIT,
+          isRecovery: false,
+          severity: latestRaw.diskPct >= 95 ? "critical" : "warn",
+          subject: `[磁盘预警] ${server.name} 磁盘使用率已达 ${latestRaw.diskPct}%`,
+          summary: `根文件系统占用跨过 ${diskThresh}% 预警线（防日志写满致服务异常）`,
+          title: `磁盘空间预警 (${latestRaw.diskPct}%)`,
+          detail: `磁盘使用率达到 ${latestRaw.diskPct}%（阈值 ${diskThresh}%），建议及时清理日志或无用镜像。`,
+          details: [
+            `磁盘使用率: ${latestRaw.diskPct}% (阈值 ${diskThresh}%)`,
+            `已用/可用池: ${formatBytesGB(latest.disk_used_bytes || 0, 1024)} / ${formatBytesGB(latest.disk_total_bytes || 0, 1024)} GiB`,
+          ],
+        });
+      } else if (diskActive && latestRaw.diskPct <= Math.max(0, diskThresh - 8)) {
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_DISK_BIT,
+          isRecovery: true,
+          severity: "ok",
+          subject: `[磁盘恢复] ${server.name} 磁盘使用率已回落至 ${latestRaw.diskPct}%`,
+          summary: `磁盘空间已释放回安全水位（当前 ${latestRaw.diskPct}%）`,
+          title: `磁盘空间恢复正常 (${latestRaw.diskPct}%)`,
+          detail: `磁盘使用率已降至 ${latestRaw.diskPct}%，磁盘预警状态解除。`,
+          details: [`当前磁盘使用率: ${latestRaw.diskPct}%`],
+        });
+      }
+
+      // 3. Memory + Swap pressure warning (requires RAM >= 80% AND Swap >= threshold to avoid idle-swap noise)
+      const swapActive = (curResourceMask & RES_ALERT_SWAP_BIT) !== 0;
+      if (
+        !swapActive &&
+        latestSwapTotal >= MIN_SWAP_BYTES_FOR_ALERT &&
+        latestRaw.memPct >= 80 &&
+        latestRaw.swapPct >= swapThresh &&
+        !inRetryCooldown
+      ) {
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_SWAP_BIT,
+          isRecovery: false,
+          severity: "warn",
+          subject: `[内存/Swap 预警] ${server.name} 内存 ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`,
+          summary: `物理内存与 Swap 同时处于高占用状态（OOM 风险）`,
+          title: `内存与 Swap 高压预警 (Swap ${latestRaw.swapPct}%)`,
+          detail: `物理内存已用 ${latestRaw.memPct}% 且 Swap 已用 ${latestRaw.swapPct}%（阈值 ${swapThresh}%），存在 OOM Killer 杀进程风险。`,
+          details: [
+            `物理内存: ${latestRaw.memPct}%`,
+            `Swap 占用: ${latestRaw.swapPct}% (阈值 ${swapThresh}%)`,
+            `平均负载: Load1 ${latestRaw.load1}`,
+          ],
+        });
+      } else if (
+        swapActive &&
+        (latestRaw.memPct < 70 || latestRaw.swapPct <= Math.max(0, swapThresh - 15))
+      ) {
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_SWAP_BIT,
+          isRecovery: true,
+          severity: "ok",
+          subject: `[内存/Swap 恢复] ${server.name} 内存与 Swap 压力已缓解`,
+          summary: `内存 ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`,
+          title: `内存与 Swap 压力缓解`,
+          detail: `当前物理内存 ${latestRaw.memPct}%、Swap ${latestRaw.swapPct}%，高压预警解除。`,
+          details: [`物理内存: ${latestRaw.memPct}%`, `Swap 占用: ${latestRaw.swapPct}%`],
+        });
+      }
+    } else {
+      nextCpuHighStreak = 0;
     }
   }
 
@@ -475,6 +637,8 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         boot_id = ?,
         uptime_sec = ?,
         cpu_pct = ?,
+        cpu_steal_pct = ?,
+        cpu_high_streak = ?,
         load_1 = ?,
         load_5 = ?,
         load_15 = ?,
@@ -518,6 +682,8 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       curBootId,
       curUptimeSec,
       latestRaw.cpuPct,
+      latestCpuStealPct,
+      nextCpuHighStreak,
       latestRaw.load1,
       Math.max(0, Math.round((latest.load_5 || 0) * 100) / 100),
       Math.max(0, Math.round((latest.load_15 || 0) * 100) / 100),
@@ -653,20 +819,20 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   }
 
   if (triggeredTrafficThreshold !== null) {
-    const usedGB = formatBytesGB(billableBytes);
+    const usedGB = formatBytesGB(billableBytes, unitBase);
     const pctStr = quotaPct.toFixed(1);
-    const leftDays = daysUntilNextReset(nowSec, server.billing_reset_day);
+    const leftDays = daysUntilNextReset(nowSec, server.billing_reset_day, tzOffsetMin);
     const sev = triggeredTrafficThreshold >= 95 ? "critical" : "warn";
 
     const alertRes = await dispatchAlert(env, {
       serverId: server.id,
       serverName: server.name,
       severity: sev,
-      subject: `[流量预警 ${triggeredTrafficThreshold}%] ${server.name} 本月已用 ${usedGB}/${server.monthly_quota_gb} GB`,
+      subject: `[流量预警 ${triggeredTrafficThreshold}%] ${server.name} 本月已用 ${usedGB}/${server.monthly_quota_gb} ${unitGbLabel}`,
       summary: `当月计费流量已达 ${pctStr}%（跨过 ${triggeredTrafficThreshold}% 预警线）`,
       details: [
-        `已用计费流量: ${usedGB} GB / ${server.monthly_quota_gb} GB (${pctStr}%)`,
-        `下行 RX: ${formatBytesGB(cycleRx)} GB | 上行 TX: ${formatBytesGB(cycleTx)} GB`,
+        `已用计费流量: ${usedGB} ${unitGbLabel} / ${server.monthly_quota_gb} ${unitGbLabel} (${pctStr}%)`,
+        `下行 RX: ${formatBytesGB(cycleRx, unitBase)} ${unitGbLabel} | 上行 TX: ${formatBytesGB(cycleTx, unitBase)} ${unitGbLabel}`,
         `计费口径: ${server.billing_mode} | 距离下次重置 (${server.billing_reset_day}日): ${leftDays} 天`,
       ],
       occurredAtSec: nowSec,
@@ -674,7 +840,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
 
     const isDisabled = alertRes.channel === "disabled";
     const notifiedFlag = alertRes.sent ? 1 : isDisabled ? 0 : -1;
-    let detailMsg = `本账单周期已消耗 ${usedGB} / ${server.monthly_quota_gb} GB (${pctStr}%)，距每月 ${server.billing_reset_day} 日重置还有 ${leftDays} 天。`;
+    let detailMsg = `本账单周期已消耗 ${usedGB} / ${server.monthly_quota_gb} ${unitGbLabel} (${pctStr}%)，距每月 ${server.billing_reset_day} 日重置还有 ${leftDays} 天。`;
     if (isDisabled) {
       detailMsg += "（全局告警推送已关闭，静默归档）";
     } else if (alertRes.sent) {
@@ -718,6 +884,76 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     }
 
     await env.DB.batch(postTrafficStmts);
+  }
+
+  // Dispatch edge-triggered sustained resource anomaly alerts / recoveries
+  if (pendingResourceAlerts.length > 0) {
+    const resStmts: D1PreparedStatement[] = [];
+    let updatedMask = curResourceMask;
+    let anyDeliveryFailed = false;
+
+    for (const item of pendingResourceAlerts) {
+      const alertRes = await dispatchAlert(env, {
+        serverId: server.id,
+        serverName: server.name,
+        severity: item.severity,
+        subject: item.subject,
+        summary: item.summary,
+        details: item.details,
+        occurredAtSec: nowSec,
+      });
+
+      const isDisabled = alertRes.channel === "disabled";
+      const notifiedFlag = alertRes.sent ? 1 : isDisabled ? 0 : -1;
+      let detailMsg = item.detail;
+      if (isDisabled) {
+        detailMsg += "（全局告警推送已关闭，静默归档）";
+      } else if (alertRes.sent) {
+        if (alertRes.error) {
+          detailMsg += `（${alertRes.error}）`;
+        }
+      } else {
+        anyDeliveryFailed = true;
+        console.error(`[QuietPulse Alert Error][resource][${server.id}]`, alertRes.error);
+        detailMsg += `（投递失败原因: ${alertRes.error || "未知错误"}；将在冷却后自动重试）`;
+      }
+
+      if (alertRes.sent || isDisabled) {
+        updatedMask = item.isRecovery ? updatedMask & ~item.bit : updatedMask | item.bit;
+      }
+
+      resStmts.push(
+        env.DB.prepare(
+          `INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel)
+           VALUES (?, ?, ?, 'resource', ?, ?, ?, ?, ?)`
+        ).bind(
+          nowSec,
+          server.id,
+          server.name,
+          item.severity,
+          item.title,
+          detailMsg,
+          notifiedFlag,
+          alertRes.channel
+        )
+      );
+    }
+
+    if (updatedMask !== curResourceMask) {
+      resStmts.push(
+        env.DB.prepare(
+          `UPDATE servers SET resource_alert_mask = ?, updated_at = ? WHERE id = ?`
+        ).bind(updatedMask, nowSec, server.id)
+      );
+    }
+    if (anyDeliveryFailed) {
+      resStmts.push(
+        env.DB.prepare(
+          `UPDATE servers SET last_alert_at = ?, updated_at = ? WHERE id = ?`
+        ).bind(nowSec, nowSec, server.id)
+      );
+    }
+    await env.DB.batch(resStmts);
   }
 
   return Response.json({

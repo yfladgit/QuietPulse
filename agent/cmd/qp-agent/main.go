@@ -22,7 +22,7 @@ import (
 	"quietpulse/agent/internal/collector"
 )
 
-var agentVersion = "1.2.1"
+var agentVersion = "1.3.0"
 
 type reportPayload struct {
 	OSInfo       string                  `json:"os_info,omitempty"`
@@ -49,6 +49,59 @@ func envIntOrDefault(key string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+func envBoolOrDefault(key string, fallback bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
+}
+
+func normalizeIPFamily(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "v4", "4", "ipv4", "tcp4":
+		return "v4"
+	case "v6", "6", "ipv6", "tcp6":
+		return "v6"
+	default:
+		return "auto"
+	}
+}
+
+func selectDialNetwork(defaultNetwork, ipFamily string) string {
+	switch normalizeIPFamily(ipFamily) {
+	case "v4":
+		return "tcp4"
+	case "v6":
+		return "tcp6"
+	default:
+		return defaultNetwork
+	}
+}
+
+func filterCandidatesByIPFamily(candidates []string, ipFamily string) []string {
+	fam := normalizeIPFamily(ipFamily)
+	if fam == "auto" || len(candidates) == 0 {
+		return candidates
+	}
+	var out []string
+	for _, c := range candidates {
+		ip := net.ParseIP(c)
+		if ip == nil {
+			out = append(out, c)
+			continue
+		}
+		isV4 := ip.To4() != nil
+		if (fam == "v4" && isV4) || (fam == "v6" && !isV4) {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func parseResolveIPs(raw string) []string {
@@ -113,8 +166,9 @@ func selectProbeCandidates(candidates []string, maxProbes int, round uint64) []s
 	return out
 }
 
-func buildShortConnClient(resolveIPRaw string) *http.Client {
-	candidates := parseResolveIPs(resolveIPRaw)
+func buildShortConnClient(resolveIPRaw, ipFamilyRaw string) *http.Client {
+	ipFamily := normalizeIPFamily(ipFamilyRaw)
+	candidates := filterCandidatesByIPFamily(parseResolveIPs(resolveIPRaw), ipFamily)
 	perDialTimeout, clientTimeout, maxProbes := computeShortConnTimeouts(len(candidates))
 
 	dialer := &net.Dialer{
@@ -139,12 +193,13 @@ func buildShortConnClient(resolveIPRaw string) *http.Client {
 			MinVersion: tls.VersionTLS12,
 		},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialNet := selectDialNetwork(network, ipFamily)
 			if len(candidates) == 0 {
-				return dialer.DialContext(ctx, network, addr)
+				return dialer.DialContext(ctx, dialNet, addr)
 			}
 			_, port, err := net.SplitHostPort(addr)
 			if err != nil {
-				return fallbackDialer.DialContext(ctx, network, addr)
+				return fallbackDialer.DialContext(ctx, dialNet, addr)
 			}
 			round := dialRound.Add(1) - 1
 			for _, ip := range selectProbeCandidates(candidates, maxProbes, round) {
@@ -153,14 +208,14 @@ func buildShortConnClient(resolveIPRaw string) *http.Client {
 				}
 				target := net.JoinHostPort(ip, port)
 				attemptCtx, cancel := context.WithTimeout(ctx, perDialTimeout)
-				conn, dialErr := dialer.DialContext(attemptCtx, network, target)
+				conn, dialErr := dialer.DialContext(attemptCtx, dialNet, target)
 				cancel()
 				if dialErr == nil {
 					return conn, nil
 				}
 			}
 			// All preferred edge IPs failed -> fall back gracefully to default DNS resolution
-			return fallbackDialer.DialContext(ctx, network, addr)
+			return fallbackDialer.DialContext(ctx, dialNet, addr)
 		},
 	}
 
@@ -172,14 +227,18 @@ func buildShortConnClient(resolveIPRaw string) *http.Client {
 
 func main() {
 	var (
-		endpoint     = flag.String("endpoint", envOrDefault("QP_ENDPOINT", ""), "QuietPulse Worker report URL (e.g. https://pulse.example.com/api/v1/report)")
-		token        = flag.String("token", envOrDefault("QP_TOKEN", ""), "Per-server isolated Bearer token")
-		intervalStr  = flag.String("interval", envOrDefault("QP_INTERVAL", "60s"), "Sampling & reporting interval (min 30s)")
-		bufferPoints = flag.Int("buffer-points", envIntOrDefault("QP_BUFFER_POINTS", 120), "Max in-memory buffered samples during network outage (default 120 = 2h at 60s)")
-		iface        = flag.String("iface", envOrDefault("QP_IFACE", ""), "Optional comma-separated NIC names (empty = auto-exclude virtual NICs)")
-		diskPath     = flag.String("disk-path", envOrDefault("QP_DISK_PATH", "/"), "Filesystem mount path to monitor")
-		resolveIP    = flag.String("resolve-ip", envOrDefault("QP_RESOLVE_IP", ""), "Optional comma-separated Cloudflare edge IP overrides (IPv4/IPv6) with automatic DNS fallback")
-		noPing       = flag.Bool("no-ping", true, "Strictly disable active ICMP/TCP latency probing (always enforced)")
+		endpoint       = flag.String("endpoint", envOrDefault("QP_ENDPOINT", ""), "QuietPulse Worker report URL (e.g. https://pulse.example.com/api/v1/report)")
+		token          = flag.String("token", envOrDefault("QP_TOKEN", ""), "Per-server isolated Bearer token")
+		intervalStr    = flag.String("interval", envOrDefault("QP_INTERVAL", "60s"), "Sampling & reporting interval (min 30s)")
+		bufferPoints   = flag.Int("buffer-points", envIntOrDefault("QP_BUFFER_POINTS", 120), "Max in-memory buffered samples during network outage (default 120 = 2h at 60s)")
+		iface          = flag.String("iface", envOrDefault("QP_IFACE", ""), "Optional comma-separated NIC names (empty = auto-exclude virtual NICs)")
+		diskPath       = flag.String("disk-path", envOrDefault("QP_DISK_PATH", "/"), "Filesystem mount path to monitor")
+		resolveIP      = flag.String("resolve-ip", envOrDefault("QP_RESOLVE_IP", ""), "Optional comma-separated Cloudflare edge IP overrides (IPv4/IPv6) with automatic DNS fallback")
+		cfAccessID     = flag.String("cf-access-id", envOrDefault("QP_CF_ACCESS_CLIENT_ID", ""), "Optional Cloudflare Access Service Token Client ID")
+		cfAccessSecret = flag.String("cf-access-secret", envOrDefault("QP_CF_ACCESS_CLIENT_SECRET", ""), "Optional Cloudflare Access Service Token Client Secret")
+		ipFamily       = flag.String("ip-family", envOrDefault("QP_IP_FAMILY", "auto"), "Outbound IP stack preference: auto, v4, or v6")
+		cgroupCPU      = flag.Bool("cgroup-cpu", envBoolOrDefault("QP_CGROUP_CPU", false), "Account CPU usage from container cgroup v2/v1 instead of host /proc/stat")
+		noPing         = flag.Bool("no-ping", true, "Strictly disable active ICMP/TCP latency probing (always enforced)")
 	)
 	flag.Parse()
 	_ = noPing // QuietPulse never includes active ping probing by architectural redline
@@ -199,13 +258,18 @@ func main() {
 		maxBuf = 180
 	}
 
+	family := normalizeIPFamily(*ipFamily)
+	accessID := strings.TrimSpace(*cfAccessID)
+	accessSecret := strings.TrimSpace(*cfAccessSecret)
+	hasCFAccess := accessID != "" && accessSecret != ""
+
 	meta := collector.ReadHostMeta()
-	col := collector.New(*diskPath, *iface)
-	client := buildShortConnClient(strings.TrimSpace(*resolveIP))
+	col := collector.NewWithOptions(*diskPath, *iface, *cgroupCPU)
+	client := buildShortConnClient(strings.TrimSpace(*resolveIP), family)
 
 	log.Printf(
-		"[qp-agent] started (ver=%s os=%q arch=%s cpu=%q virt=%q interval=%s max_buffer=%d stateless_short_conn=true zero_inbound=true)",
-		agentVersion, meta.OSInfo, meta.Arch, meta.CPUModel, meta.VirtType, interval, maxBuf,
+		"[qp-agent] started (ver=%s os=%q arch=%s cpu=%q virt=%q interval=%s max_buffer=%d ip_family=%s cgroup_cpu=%t cf_access=%t stateless_short_conn=true zero_inbound=true)",
+		agentVersion, meta.OSInfo, meta.Arch, meta.CPUModel, meta.VirtType, interval, maxBuf, family, *cgroupCPU, hasCFAccess,
 	)
 
 	var ring []collector.SamplePoint
@@ -238,6 +302,10 @@ func main() {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(*token))
 		req.Header.Set("User-Agent", "QuietPulse-Agent/"+agentVersion)
+		if hasCFAccess {
+			req.Header.Set("CF-Access-Client-Id", accessID)
+			req.Header.Set("CF-Access-Client-Secret", accessSecret)
+		}
 
 		resp, err := client.Do(req)
 		if err != nil {

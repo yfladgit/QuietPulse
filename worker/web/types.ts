@@ -17,6 +17,9 @@ export interface ClientServer {
   billing_mode: "bidirectional" | "tx_only" | "max_dir";
   billing_reset_day: number;
   monthly_quota_gb: number;
+  traffic_unit_base?: 1000 | 1024;
+  billing_tz_offset_min?: number;
+  exclude_from_total?: boolean;
   cycle_key: string;
   cycle_rx_bytes: number;
   cycle_tx_bytes: number;
@@ -40,6 +43,8 @@ export interface ClientServer {
   boot_id: string;
   uptime_sec: number;
   cpu_pct: number;
+  cpu_steal_pct?: number;
+  resource_alert_mask?: number;
   load_1: number;
   load_5: number;
   load_15?: number;
@@ -83,6 +88,8 @@ export interface NotifySummary {
 export interface OverviewResponse {
   ok: boolean;
   server_time: number;
+  worker_version?: string;
+  custom_report_origin?: string;
   default_dev_password: boolean;
   servers: ClientServer[];
   recent_events?: EventRecord[];
@@ -149,6 +156,7 @@ export interface CronHealthInfo {
 
 export interface SettingsResponse {
   ok: boolean;
+  worker_version?: string;
   notify: {
     provider: string;
     emailFrom: string;
@@ -158,6 +166,12 @@ export interface SettingsResponse {
     telegramEnabled?: boolean;
     tgChatId?: string;
     tgApiBase?: string;
+    resourceAlertsEnabled?: boolean;
+    cpuAlertPct?: number;
+    cpuAlertMinutes?: number;
+    diskAlertPct?: number;
+    swapAlertPct?: number;
+    customReportOrigin?: string;
   };
   notify_status?: {
     ready: boolean;

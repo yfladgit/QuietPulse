@@ -70,3 +70,42 @@ func TestAppendToRingBuffer(t *testing.T) {
 		t.Errorf("ring timestamps = [%d, %d, %d], want [3, 4, 5]", ring[0].Ts, ring[1].Ts, ring[2].Ts)
 	}
 }
+
+func TestIPFamilySelectionAndFiltering(t *testing.T) {
+	if got := selectDialNetwork("tcp", "auto"); got != "tcp" {
+		t.Errorf("auto dial network = %q, want tcp", got)
+	}
+	if got := selectDialNetwork("tcp", "v4"); got != "tcp4" {
+		t.Errorf("v4 dial network = %q, want tcp4", got)
+	}
+	if got := selectDialNetwork("tcp", "ipv6"); got != "tcp6" {
+		t.Errorf("ipv6 dial network = %q, want tcp6", got)
+	}
+
+	pool := []string{"104.16.1.1", "2606:4700::1", "172.67.1.2"}
+	v4 := filterCandidatesByIPFamily(pool, "v4")
+	wantV4 := []string{"104.16.1.1", "172.67.1.2"}
+	if !reflect.DeepEqual(v4, wantV4) {
+		t.Errorf("v4 candidates = %#v, want %#v", v4, wantV4)
+	}
+	v6 := filterCandidatesByIPFamily(pool, "v6")
+	wantV6 := []string{"2606:4700::1"}
+	if !reflect.DeepEqual(v6, wantV6) {
+		t.Errorf("v6 candidates = %#v, want %#v", v6, wantV6)
+	}
+}
+
+func TestEnvBoolOrDefault(t *testing.T) {
+	t.Setenv("QP_TEST_BOOL_ON", "1")
+	t.Setenv("QP_TEST_BOOL_OFF", "false")
+	t.Setenv("QP_TEST_BOOL_EMPTY", "")
+	if !envBoolOrDefault("QP_TEST_BOOL_ON", false) {
+		t.Errorf("expected QP_TEST_BOOL_ON=1 to be true")
+	}
+	if envBoolOrDefault("QP_TEST_BOOL_OFF", true) {
+		t.Errorf("expected QP_TEST_BOOL_OFF=false to be false")
+	}
+	if !envBoolOrDefault("QP_TEST_BOOL_EMPTY", true) {
+		t.Errorf("expected fallback true when unset/empty")
+	}
+}

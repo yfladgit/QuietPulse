@@ -2634,3 +2634,30 @@ dialog.qp-dialog[open][data-closing] {
   margin: 0;
   color: var(--fg);
 }
+
+.qp-renew-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  margin-block-start: 0.25rem;
+}
+
+.qp-res-alert-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  font-size: 0.72rem;
+}
+
+.qp-res-alert-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.14rem 0.5rem;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--c-amber);
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.38);
+}

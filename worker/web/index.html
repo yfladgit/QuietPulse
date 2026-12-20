@@ -258,6 +258,7 @@
             <button type="button" data-evcat="all" class="qp-pill ev-pill active">全部记录</button>
             <button type="button" data-evcat="offline" class="qp-pill ev-pill">离线 / 恢复 / 抖动自愈</button>
             <button type="button" data-evcat="traffic" class="qp-pill ev-pill">月流量预警</button>
+            <button type="button" data-evcat="resource" class="qp-pill ev-pill">持续资源异常</button>
             <button type="button" data-evcat="expiry" class="qp-pill ev-pill">续费到期提醒</button>
           </div>
           <div class="qp-toolbar-right">
@@ -561,6 +562,58 @@
                 </div>
               </fieldset>
 
+              <!-- Section 3: Sustained Resource Anomaly Alerts -->
+              <fieldset class="qp-notify-group">
+                <legend class="qp-notify-legend">持续资源异常告警（防挖矿 / 爆盘 / Swap 压力）</legend>
+                <div class="qp-form-stack">
+                  <label class="qp-field-inline">
+                    <input type="checkbox" id="cfg-res-alerts-enabled" name="resourceAlertsEnabled" />
+                    <span>启用持续资源异常告警（仅触发与恢复各推一次 · 正常心跳零额外 D1 读）</span>
+                  </label>
+                  <div class="qp-field-row">
+                    <label class="qp-field">
+                      <span>CPU 持续阈值 (%)</span>
+                      <input type="number" id="cfg-res-cpu-pct" name="cpuAlertPct" min="50" max="100" step="1" value="90" />
+                    </label>
+                    <label class="qp-field">
+                      <span>CPU 持续时长 (分钟)</span>
+                      <input type="number" id="cfg-res-cpu-min" name="cpuAlertMinutes" min="2" max="30" step="1" value="5" />
+                    </label>
+                  </div>
+                  <div class="qp-field-row">
+                    <label class="qp-field">
+                      <span>磁盘空间告警阈值 (%)</span>
+                      <input type="number" id="cfg-res-disk-pct" name="diskAlertPct" min="60" max="99" step="1" value="90" />
+                    </label>
+                    <label class="qp-field">
+                      <span>Swap 压力阈值 (%, 需同步内存≥80%)</span>
+                      <input type="number" id="cfg-res-swap-pct" name="swapAlertPct" min="50" max="99" step="1" value="85" />
+                    </label>
+                  </div>
+                  <span class="qp-field-hint">CPU 告警需连续多分钟超阈值才触发，屏蔽瞬时编译/备份尖峰；Swap 告警配合内存 ≥ 80% 过滤，屏蔽闲置冷 Swap 误报。</span>
+                </div>
+              </fieldset>
+
+              <!-- Section 4: Optional Separated Agent Report Origin -->
+              <fieldset class="qp-notify-group">
+                <legend class="qp-notify-legend">Agent 独立上报域名（可选 · 面板与上报解耦）</legend>
+                <div class="qp-field">
+                  <label for="cfg-custom-report-origin">自定义 Agent 上报基址 (HTTPS Origin)</label>
+                  <span id="custom-report-origin-hint" class="qp-field-hint">留空默认使用当前面板域名。可填写绑定在同一 Worker 的备用公网 HTTPS 域名（如 <code>https://report.example.com</code>），安装/升级脚本将自动指向该域名，便于面板侧独立开启严格 CF Access 鉴权。</span>
+                  <input
+                    type="url"
+                    id="cfg-custom-report-origin"
+                    name="customReportOrigin"
+                    placeholder="https://report.example.com"
+                    autocomplete="off"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    aria-describedby="custom-report-origin-hint"
+                  />
+                </div>
+              </fieldset>
+
               <div id="notify-msg" class="qp-status-note" role="status" aria-live="polite" hidden></div>
 
               <div class="qp-btn-row">
@@ -586,6 +639,10 @@
                 <dd id="cron-last-hourly" class="qp-mono">—</dd>
                 <dt>最近每日维护</dt>
                 <dd id="cron-last-daily" class="qp-mono">—</dd>
+                <dt>Worker 版本</dt>
+                <dd id="sys-worker-ver" class="qp-mono">—</dd>
+                <dt>Agent 集群版本</dt>
+                <dd id="sys-agent-fleet-ver" class="qp-mono">—</dd>
               </dl>
               <div class="qp-btn-row qp-system-actions">
                 <button type="button" id="btn-run-cron-manage" class="qp-btn qp-btn-ghost qp-btn-sm">
@@ -615,10 +672,27 @@
             </div>
 
             <div class="qp-surface-card qp-guardrail-card qp-system-span">
+              <h3>配置备份与恢复（安全脱敏 JSON）</h3>
+              <p class="qp-muted-xs" style="margin: 0 0 0.75rem;">
+                用于跨账号迁移或批量配置归档。导出的 JSON 严格剔除节点 Token 哈希、企业微信 Webhook 与 Telegram Bot Token 密文，可安全存盘；导入时按节点 ID 原地更新非涉密参数并自动保留现有 Token、历史流量与通知密文。
+              </p>
+              <div class="qp-btn-row">
+                <button type="button" id="btn-export-backup" class="qp-btn qp-btn-ghost qp-btn-sm">
+                  导出脱敏配置 JSON
+                </button>
+                <button type="button" id="btn-import-backup" class="qp-btn qp-btn-ghost qp-btn-sm">
+                  导入并恢复配置
+                </button>
+                <input type="file" id="backup-file-input" accept="application/json,.json" hidden />
+              </div>
+              <div id="backup-msg" class="qp-status-note" role="status" aria-live="polite" style="margin-block-start: 0.7rem;" hidden></div>
+            </div>
+
+            <div class="qp-surface-card qp-guardrail-card qp-system-span">
               <h3>Cloudflare Access、防刷与凭证加密说明</h3>
               <ul>
-                <li>若整站叠加 Cloudflare Access (Zero Trust)，请将 <code>/api/v1/report</code>、<code>/api/v1/enroll</code>、<code>/install-agent.sh</code> 与 <code>/releases/*</code> 四条路径设为 <strong>Bypass</strong>。</li>
-                <li>面板内置签名 Cookie 鉴权、同源 CSRF 防护与内存态登录防爆破限流：未登录请求在接触 D1 前直接返回 <code>401</code>，爬虫无法消耗 D1 500 万行/天读额度。</li>
+                <li>若整站叠加 Cloudflare Access (Zero Trust)，可将 <code>/api/v1/report</code>、<code>/api/v1/enroll</code>、<code>/install-agent.sh</code> 与 <code>/releases/*</code> 设为 <strong>Bypass</strong>，或安装时传入 <code>--cf-access-id</code> / <code>--cf-access-secret</code> 使用 Service Token 鉴权，亦可在「告警通知通道」配置独立上报域名实现面板与上报分离。</li>
+                <li>面板内置签名 Cookie 鉴权、同源 CSRF 防护、请求体上限防护与内存态登录防爆破限流：未登录请求在接触 D1 前直接返回 <code>401</code>，爬虫无法消耗 D1 500 万行/天读额度。</li>
                 <li>企微 Webhook 与 Telegram Bot Token 在面板中采用 <strong>AES-256-GCM 加密存库 + 只写不回显</strong>，密钥优先由 <code>SESSION_SECRET</code> 派生，兼容 Cloudflare Dashboard 控制台配置 Secret。</li>
               </ul>
             </div>
@@ -758,17 +832,48 @@
         </label>
       </div>
 
-      <div class="qp-field-row-3">
+      <div class="qp-field-row">
         <label class="qp-field">
-          <span>续费到期日 (留空为永久)</span>
-          <input type="date" id="ed-expiry-date" />
+          <span>流量进制换算基准</span>
+          <select id="ed-unit-base">
+            <option value="1024">二进制 1024 (GiB · 通用 Linux / 多数 VPS)</option>
+            <option value="1000">十进制 1000 (GB · 运营商 / 部分轻量云)</option>
+          </select>
         </label>
+        <label class="qp-field">
+          <span>账单重置与到期时区</span>
+          <select id="ed-tz-offset">
+            <option value="480">UTC+8 北京 / 香港 / 新加坡 (默认)</option>
+            <option value="0">UTC+0 格林威治 (欧美通用国际商)</option>
+            <option value="540">UTC+9 东京 / 首尔</option>
+            <option value="60">UTC+1 法兰克福 / 阿姆斯特丹</option>
+            <option value="-300">UTC-5 美东纽约</option>
+            <option value="-480">UTC-8 美西洛杉矶</option>
+          </select>
+        </label>
+      </div>
+
+      <label class="qp-field-inline">
+        <input type="checkbox" id="ed-exclude-total" />
+        <span>不计入顶部总流量池（适用于中转 + 落地避免重复计数，或无限流量主机）</span>
+      </label>
+
+      <div class="qp-field-row-3">
+        <div class="qp-field">
+          <label for="ed-expiry-date">续费到期日 (留空为永久)</label>
+          <input type="date" id="ed-expiry-date" />
+          <div class="qp-renew-pills" role="group" aria-label="快捷延长到期日">
+            <button type="button" id="btn-renew-1m" class="qp-mini-action">+1月</button>
+            <button type="button" id="btn-renew-3m" class="qp-mini-action">+3月</button>
+            <button type="button" id="btn-renew-1y" class="qp-mini-action">+1年</button>
+          </div>
+        </div>
         <label class="qp-field">
           <span>续费价格标签</span>
           <input type="text" id="ed-price-label" placeholder="¥15.99/月 或 永久免费" />
         </label>
         <label class="qp-field">
-          <span>校准当前已用流量 (GB，可选)</span>
+          <span>校准当前已用流量 (按所选进制，可选)</span>
           <input type="number" id="ed-manual-gb" min="0" step="0.1" placeholder="留空保持当前累计" />
         </label>
       </div>

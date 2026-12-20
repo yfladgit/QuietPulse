@@ -5,16 +5,20 @@ import {
   renderInteractiveTrafficChart,
 } from "./charts";
 import {
-  GB,
   billingModeLabel,
   buildUpgradeCommand,
+  bytesPerTrafficGB,
+  compareSemver,
   copyTextWithFeedback,
+  describeResourceAlertMask,
   esc,
+  extendDateMonths,
   fmtAgo,
   fmtBytesCompact,
   fmtGB,
   fmtRate,
   fmtTimeCN,
+  fmtTzOffset,
   fmtUptime,
   fmtVirtLabel,
   gaugeStrokeColor,
@@ -22,6 +26,7 @@ import {
   needsAttention,
   regionEmblemClass,
   shortOsName,
+  trafficUnitLabel,
 } from "./format";
 import { announceReorder, initCardReorderDelegation } from "./reorder";
 import type {
@@ -38,6 +43,9 @@ import type {
 // Application State
 let serversCache: ClientServer[] = [];
 let serverTimeSec = Math.floor(Date.now() / 1000);
+let workerVersion = "1.3.0";
+let customReportOrigin = "";
+let lastOverviewFetchedAtMs = 0;
 let activeTab: "overview" | "events" | "manage" = "overview";
 let activeManageSubtab: "nodes" | "notify" | "system" = "nodes";
 let activeFilter: "all" | "overseas" | "domestic" | "attention" = "all";
@@ -73,6 +81,10 @@ let isRefreshingOverview = false;
 
 function $(id: string): HTMLElement {
   return document.getElementById(id)!;
+}
+
+function getScriptOrigin(): string {
+  return (customReportOrigin || window.location.origin).replace(/\/+$/, "");
 }
 
 // ---------------- Top-Layer Dialog Helpers (Modern Web Guidance) ----------------
@@ -231,11 +243,20 @@ function renderHeroKpis(data: OverviewResponse): void {
   const totalRxRate = srvs.reduce((a, s) => a + (s.status === "online" ? s.rx_rate_bps : 0), 0);
   const totalTxRate = srvs.reduce((a, s) => a + (s.status === "online" ? s.tx_rate_bps : 0), 0);
 
-  const totalBillableBytes = srvs.reduce((a, s) => a + s.cycle_billable_bytes, 0);
-  const totalQuotaGB = srvs.reduce((a, s) => a + s.monthly_quota_gb, 0);
-  const poolPct = totalQuotaGB > 0 ? Math.min(100, (totalBillableBytes / GB / totalQuotaGB) * 100) : 0;
+  const poolServers = srvs.filter((s) => !s.exclude_from_total);
+  const excludedCount = srvs.length - poolServers.length;
+  const totalBillableGB = poolServers.reduce(
+    (a, s) => a + s.cycle_billable_bytes / bytesPerTrafficGB(s.traffic_unit_base),
+    0
+  );
+  const totalQuotaGB = poolServers.reduce((a, s) => a + s.monthly_quota_gb, 0);
+  const poolPct = totalQuotaGB > 0 ? Math.min(100, (totalBillableGB / totalQuotaGB) * 100) : 0;
+  const totalBillableText =
+    totalBillableGB >= 100 ? totalBillableGB.toFixed(1) : totalBillableGB.toFixed(2);
 
-  const topTrafficNode = [...srvs].sort((a, b) => b.traffic_pct - a.traffic_pct)[0];
+  const topTrafficNode = [...(poolServers.length > 0 ? poolServers : srvs)].sort(
+    (a, b) => b.traffic_pct - a.traffic_pct
+  )[0];
   const d1 = data.d1_budget_estimate;
   const onlineRatio = total > 0 ? (online / total) * 100 : 100;
 
@@ -289,10 +310,10 @@ function renderHeroKpis(data: OverviewResponse): void {
 
     <div class="qp-kpi-card">
       <div class="qp-kpi-top">
-        <span class="qp-kpi-label">当月计费流量池</span>
+        <span class="qp-kpi-label">当月计费流量池${excludedCount > 0 ? ` (已排除 ${excludedCount} 台)` : ""}</span>
         <span class="qp-kpi-icon" style="background: rgba(139,92,246,0.14); color: var(--c-violet);">◈</span>
       </div>
-      <div class="qp-kpi-val">${fmtGB(totalBillableBytes)} <span style="font-size: 0.9rem; color: var(--fg-muted); font-weight: 500;">/ ${totalQuotaGB} GB</span></div>
+      <div class="qp-kpi-val">${totalBillableText} <span style="font-size: 0.9rem; color: var(--fg-muted); font-weight: 500;">/ ${totalQuotaGB} GB</span></div>
       <div class="qp-mini-track">
         <div class="qp-mini-fill" style="inline-size: ${poolPct.toFixed(1)}%; background: linear-gradient(90deg, var(--c-cyan), var(--c-indigo));"></div>
       </div>
@@ -449,6 +470,12 @@ function renderServersView(): void {
         s.sparkline.length > 0
           ? Math.max(...s.sparkline.map((p) => p.c)).toFixed(1)
           : s.cpu_pct.toFixed(1);
+      const unitLabel = trafficUnitLabel(s.traffic_unit_base);
+      const resAlerts = describeResourceAlertMask(s.resource_alert_mask);
+      const resAlertStripHtml =
+        resAlerts.length > 0
+          ? `<div class="qp-res-alert-strip">${resAlerts.map((a) => `<span class="qp-res-alert-chip">⚠ ${esc(a)}</span>`).join("")}</div>`
+          : "";
 
       return `
         <article class="qp-node-card" data-state="${cardState}" data-server-id="${esc(s.id)}" data-detail-id="${esc(s.id)}">
@@ -519,10 +546,10 @@ function renderServersView(): void {
 
             <div class="qp-quota-row">
               <span style="color: var(--fg-muted)">
-                ${billingModeLabel(s.billing_mode)} · ${s.billing_reset_day}日重置
+                ${billingModeLabel(s.billing_mode)} · ${s.billing_reset_day}日重置${s.exclude_from_total ? " · 独立池" : ""}
               </span>
               <span class="qp-mono" style="font-weight: 600; color: ${s.traffic_pct >= 80 ? "var(--c-amber)" : "var(--fg)"}">
-                ${fmtGB(s.cycle_billable_bytes)} / ${s.monthly_quota_gb} GB (${s.traffic_pct}%)
+                ${fmtGB(s.cycle_billable_bytes, s.traffic_unit_base)} / ${s.monthly_quota_gb} ${unitLabel} (${s.traffic_pct}%)
               </span>
             </div>
 
@@ -532,6 +559,7 @@ function renderServersView(): void {
             </div>
           </div>
 
+          ${resAlertStripHtml}
           ${s.notes && !isPending ? `<div class="qp-node-note" title="${esc(s.notes)}">备注：${esc(s.notes)}</div>` : ""}
 
           <div class="qp-node-foot">
@@ -583,7 +611,7 @@ function renderServersView(): void {
           <td data-label="近1m均速" class="num qp-mono">↓${fmtRate(s.rx_rate_bps)} ↑${fmtRate(s.tx_rate_bps)}</td>
           <td data-label="月度计费流量" class="qp-mono">
             <span style="color: ${s.traffic_pct >= 80 ? "var(--c-amber)" : "var(--fg)"}">
-              ${fmtGB(s.cycle_billable_bytes)} / ${s.monthly_quota_gb}G (${s.traffic_pct}%)
+              ${fmtGB(s.cycle_billable_bytes, s.traffic_unit_base)} / ${s.monthly_quota_gb} ${trafficUnitLabel(s.traffic_unit_base)} (${s.traffic_pct}%)
             </span>
           </td>
           <td data-label="续费到期" class="num qp-mono" style="${s.days_until_expiry !== null && s.days_until_expiry <= 7 ? "color: var(--c-amber); font-weight: 700;" : ""}">${expStr}</td>
@@ -705,14 +733,24 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
     : `${srv.load_1.toFixed(2)} / ${srv.load_5.toFixed(2)}${hasLoad15 ? ` / ${(srv.load_15 || 0).toFixed(2)}` : ""}`;
 
   const verRaw = (srv.agent_version || "").trim();
-  const canUpgradeInline = verRaw === "1.0" || (srv.status === "online" && !srv.cpu_model);
+  const canUpgradeInline =
+    Boolean(verRaw && compareSemver(verRaw, workerVersion) < 0) ||
+    (srv.status === "online" && !srv.cpu_model);
   const agentVerHtml = verRaw
     ? `<span class="qp-spec-badge">v${esc(verRaw)}</span>${
         canUpgradeInline
-          ? ` <button type="button" class="qp-mini-action qp-mini-action-inline" data-copy-upgrade="1" title="复制保留现有 Token 与 agent.env 的无感升级命令">复制升级命令</button>`
+          ? ` <button type="button" class="qp-mini-action qp-mini-action-inline" data-copy-upgrade="1" title="复制保留现有 Token 与 agent.env 的无感升级命令">升级至 v${esc(workerVersion)}</button>`
           : ""
       }`
     : `<span class="qp-spec-muted">待上报</span>`;
+
+  const stealPct = typeof srv.cpu_steal_pct === "number" ? srv.cpu_steal_pct : 0;
+  const stealHtml = isOffOrPending
+    ? `<span class="qp-spec-muted">—</span>`
+    : `<span class="${stealPct >= 5 ? "qp-spec-warn" : ""}">${stealPct.toFixed(1)}%${stealPct >= 5 ? " (宿主机超售争抢)" : ""}</span>`;
+  const unitLabel = trafficUnitLabel(srv.traffic_unit_base);
+  const unitBaseTag = srv.traffic_unit_base === 1000 ? "1000进制" : "1024进制";
+  const tzLabel = fmtTzOffset(srv.billing_tz_offset_min);
 
   const virtLabel = fmtVirtLabel(srv.virt_type);
   const runtimeHtml = `${virtLabel ? `${esc(virtLabel)} · ` : ""}已运行 ${fmtUptime(srv.uptime_sec)}`;
@@ -765,6 +803,8 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
         <dd>${esc(srv.kernel_info || "—")}</dd>
         <dt>系统负载</dt>
         <dd>${loadHtml}</dd>
+        <dt>CPU Steal</dt>
+        <dd>${stealHtml}</dd>
       </dl>
     </section>
 
@@ -784,9 +824,9 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
         <dd>${srv.is_domestic ? "国内节点" : "海外节点"} · 逾 ${Math.round(srv.offline_threshold_sec / 60)}m 告警</dd>
         <dt>月流量计费</dt>
         <dd>
-          ${billingModeLabel(srv.billing_mode)} · ${srv.billing_reset_day}日重置 ·
-          <span class="qp-nowrap">${fmtGB(srv.cycle_billable_bytes)}/${srv.monthly_quota_gb}G</span>
-          <span class="qp-spec-muted">(<span class="qp-nowrap">↓${fmtGB(srv.cycle_rx_bytes)}G</span> / <span class="qp-nowrap">↑${fmtGB(srv.cycle_tx_bytes)}G</span>)</span>
+          ${billingModeLabel(srv.billing_mode)} · ${srv.billing_reset_day}日重置 (${tzLabel} · ${unitBaseTag}${srv.exclude_from_total ? " · 独立池" : ""}) ·
+          <span class="qp-nowrap">${fmtGB(srv.cycle_billable_bytes, srv.traffic_unit_base)}/${srv.monthly_quota_gb} ${unitLabel}</span>
+          <span class="qp-spec-muted">(<span class="qp-nowrap">↓${fmtGB(srv.cycle_rx_bytes, srv.traffic_unit_base)}</span> / <span class="qp-nowrap">↑${fmtGB(srv.cycle_tx_bytes, srv.traffic_unit_base)}</span>)</span>
         </dd>
         <dt>续费到期</dt>
         <dd>${expiryHtml}</dd>
@@ -935,7 +975,7 @@ function renderScriptDialogContent(serverId: string): boolean {
   if (!target) return false;
 
   scriptServerId = target.id;
-  const origin = window.location.origin;
+  const origin = getScriptOrigin();
 
   const regionBadge = $("script-region-badge");
   regionBadge.textContent = target.region_code || "UN";
@@ -1014,9 +1054,40 @@ function switchManageSubtab(sub: "nodes" | "notify" | "system"): void {
 }
 
 function renderSystemCheatsheet(): void {
-  const origin = window.location.origin;
+  const origin = getScriptOrigin();
   $("sys-upgrade-pre").textContent = buildUpgradeCommand(origin);
   $("sys-uninstall-pre").textContent = buildUninstallCommand(origin);
+  renderSystemVersionStatus();
+}
+
+function renderSystemVersionStatus(): void {
+  $("sys-worker-ver").textContent = `v${workerVersion}`;
+  const fleetEl = $("sys-agent-fleet-ver");
+  if (serversCache.length === 0) {
+    fleetEl.textContent = "尚未接入节点";
+    return;
+  }
+  const reported = serversCache.filter((s) => Boolean((s.agent_version || "").trim()));
+  if (reported.length === 0) {
+    fleetEl.textContent = `0/${serversCache.length} 已上报版本`;
+    return;
+  }
+  const outdated = reported.filter(
+    (s) => compareSemver(s.agent_version || "0.0.0", workerVersion) < 0
+  );
+  if (outdated.length === 0) {
+    fleetEl.textContent = `✓ ${reported.length}/${serversCache.length} 已对齐 v${workerVersion}`;
+  } else {
+    fleetEl.textContent = `⚠ ${outdated.length} 台可升级至 v${workerVersion}（共 ${reported.length} 台已上报）`;
+  }
+}
+
+function setBackupMsg(text: string, tone: "ok" | "warn" | "error" | "info" = "ok"): void {
+  const note = $("backup-msg");
+  note.classList.remove("is-info", "is-warn", "is-error");
+  if (tone !== "ok") note.classList.add(`is-${tone}`);
+  note.textContent = text;
+  note.hidden = !text;
 }
 
 function renderManagePanel(): void {
@@ -1114,7 +1185,7 @@ function renderEnrollSection(): void {
   const cmdBox = $("enroll-cmd-box");
   if (freshEnrollToken) {
     cmdBox.hidden = false;
-    const origin = window.location.origin;
+    const origin = getScriptOrigin();
     const expStr = fmtTimeCN(freshEnrollToken.expiresAt, true);
     const presetInfo = freshEnrollToken.presetName
       ? ` · 预设名: ${freshEnrollToken.presetName}`
@@ -1283,6 +1354,13 @@ function renderNotifyBindingWarning(): void {
   ($("cfg-notify-from") as HTMLInputElement).disabled = isNoEmail;
   ($("cfg-notify-to") as HTMLInputElement).disabled = isNoEmail;
 
+  const resEnabled = ($("cfg-res-alerts-enabled") as HTMLInputElement).checked;
+  (["cfg-res-cpu-pct", "cfg-res-cpu-min", "cfg-res-disk-pct", "cfg-res-swap-pct"] as const).forEach(
+    (id) => {
+      ($(id) as HTMLInputElement).disabled = !resEnabled;
+    }
+  );
+
   const notifySubBadge = document.getElementById("subtab-notify-badge");
 
   if (!enabled) {
@@ -1403,6 +1481,8 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
       }
       if (!resp.ok) return;
       const data = (await resp.json()) as SettingsResponse;
+      if (data.worker_version) workerVersion = data.worker_version;
+      customReportOrigin = (data.notify.customReportOrigin || "").trim().replace(/\/+$/, "");
       cachedBindings = data.bindings || null;
       savedTgApiBase = (data.notify.tgApiBase || "").trim().replace(/\/+$/, "");
 
@@ -1418,6 +1498,15 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
         ($("cfg-tg-token") as HTMLInputElement).value = "";
         ($("cfg-tg-chat-id") as HTMLInputElement).value = data.notify.tgChatId || "";
         ($("cfg-tg-api-base") as HTMLInputElement).value = data.notify.tgApiBase || "";
+        ($("cfg-res-alerts-enabled") as HTMLInputElement).checked = Boolean(
+          data.notify.resourceAlertsEnabled
+        );
+        ($("cfg-res-cpu-pct") as HTMLInputElement).value = String(data.notify.cpuAlertPct ?? 90);
+        ($("cfg-res-cpu-min") as HTMLInputElement).value = String(data.notify.cpuAlertMinutes ?? 5);
+        ($("cfg-res-disk-pct") as HTMLInputElement).value = String(data.notify.diskAlertPct ?? 90);
+        ($("cfg-res-swap-pct") as HTMLInputElement).value = String(data.notify.swapAlertPct ?? 85);
+        ($("cfg-custom-report-origin") as HTMLInputElement).value =
+          data.notify.customReportOrigin || "";
         resetSecretVisibility("cfg-wecom-url");
         resetSecretVisibility("cfg-tg-token");
         notifyFormDirty = false;
@@ -1441,6 +1530,7 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
 
       renderNotifyBindingWarning();
       renderCronHealth(data.cron_health);
+      renderSystemCheatsheet();
     } catch {
       // ignore transient error
     }
@@ -1476,6 +1566,19 @@ function openEditorDialog(serverId = ""): void {
   ($("ed-billing-mode") as HTMLSelectElement).value = existing?.billing_mode || "bidirectional";
   ($("ed-reset-day") as HTMLInputElement).value = String(existing?.billing_reset_day ?? 1);
   ($("ed-quota-gb") as HTMLInputElement).value = String(existing?.monthly_quota_gb ?? 1000);
+  ($("ed-unit-base") as HTMLSelectElement).value = String(existing?.traffic_unit_base === 1000 ? 1000 : 1024);
+  const tzSel = $("ed-tz-offset") as HTMLSelectElement;
+  const tzVal = String(
+    typeof existing?.billing_tz_offset_min === "number" ? existing.billing_tz_offset_min : 480
+  );
+  if (!Array.from(tzSel.options).some((opt) => opt.value === tzVal)) {
+    const customOpt = document.createElement("option");
+    customOpt.value = tzVal;
+    customOpt.textContent = `${fmtTzOffset(Number(tzVal))} (自定义)`;
+    tzSel.appendChild(customOpt);
+  }
+  tzSel.value = tzVal;
+  ($("ed-exclude-total") as HTMLInputElement).checked = Boolean(existing?.exclude_from_total);
   ($("ed-expiry-date") as HTMLInputElement).value = existing?.expiry_date || "";
   ($("ed-price-label") as HTMLInputElement).value = existing?.price_label || "";
   ($("ed-manual-gb") as HTMLInputElement).value = "";
@@ -1541,6 +1644,11 @@ async function refreshOverview(): Promise<boolean> {
     const data = (await resp.json()) as OverviewResponse;
     serversCache = data.servers || [];
     serverTimeSec = data.server_time || Math.floor(Date.now() / 1000);
+    if (data.worker_version) workerVersion = data.worker_version;
+    if (typeof data.custom_report_origin === "string") {
+      customReportOrigin = data.custom_report_origin.trim().replace(/\/+$/, "");
+    }
+    lastOverviewFetchedAtMs = Date.now();
     $("top-dev-warning").hidden = !data.default_dev_password;
 
     renderHeroKpis(data);
@@ -1594,6 +1702,8 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   notifyFormDirty = false;
   notifySettingsLoaded = false;
   savedTgApiBase = "";
+  customReportOrigin = "";
+  lastOverviewFetchedAtMs = 0;
 
   $("installer-pre").textContent = "";
   $("enroll-cmd-pre").textContent = "";
@@ -1608,9 +1718,11 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   ($("cfg-tg-token") as HTMLInputElement).value = "";
   ($("cfg-tg-chat-id") as HTMLInputElement).value = "";
   ($("cfg-tg-api-base") as HTMLInputElement).value = "";
+  ($("cfg-custom-report-origin") as HTMLInputElement).value = "";
   resetSecretVisibility("cfg-wecom-url");
   resetSecretVisibility("cfg-tg-token");
   setNotifyMsg("", "ok");
+  setBackupMsg("", "ok");
 
   $("app-shell").hidden = true;
   $("auth-view").hidden = false;
@@ -1753,7 +1865,7 @@ function wireDelegatedContainers(): void {
     }
     const upgradeBtn = target.closest<HTMLElement>("[data-copy-upgrade]");
     if (upgradeBtn) {
-      void copyTextWithFeedback(upgradeBtn, buildUpgradeCommand(window.location.origin));
+      void copyTextWithFeedback(upgradeBtn, buildUpgradeCommand(getScriptOrigin()));
     }
   });
 }
@@ -1837,16 +1949,126 @@ async function bootstrap(): Promise<void> {
 
   // Global upgrade & system cheatsheet copy buttons
   $("btn-copy-global-upgrade").addEventListener("click", () => {
-    void copyTextWithFeedback($("btn-copy-global-upgrade"), buildUpgradeCommand(window.location.origin));
+    void copyTextWithFeedback($("btn-copy-global-upgrade"), buildUpgradeCommand(getScriptOrigin()));
   });
   $("btn-sys-copy-upgrade").addEventListener("click", () => {
-    void copyTextWithFeedback($("btn-sys-copy-upgrade"), buildUpgradeCommand(window.location.origin));
+    void copyTextWithFeedback($("btn-sys-copy-upgrade"), buildUpgradeCommand(getScriptOrigin()));
   });
   $("btn-sys-copy-uninstall").addEventListener("click", () => {
-    void copyTextWithFeedback($("btn-sys-copy-uninstall"), buildUninstallCommand(window.location.origin));
+    void copyTextWithFeedback($("btn-sys-copy-uninstall"), buildUninstallCommand(getScriptOrigin()));
   });
   $("btn-copy-uninstall").addEventListener("click", () => {
-    void copyTextWithFeedback($("btn-copy-uninstall"), buildUninstallCommand(window.location.origin));
+    void copyTextWithFeedback($("btn-copy-uninstall"), buildUninstallCommand(getScriptOrigin()));
+  });
+
+  // Config Backup Export / Import (sanitized JSON)
+  $("btn-export-backup").addEventListener("click", async () => {
+    const btn = $("btn-export-backup") as HTMLButtonElement;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    setBackupMsg("正在生成脱敏配置备份...", "info");
+    try {
+      const resp = await fetch("/api/v1/backup/export");
+      if (resp.status === 401) {
+        showAuthScreen();
+        return;
+      }
+      if (!resp.ok) {
+        setBackupMsg(`⚠ 导出失败 (HTTP ${resp.status})`, "error");
+        return;
+      }
+      const data = await resp.json();
+      const jsonText = JSON.stringify(data, null, 2);
+      const blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const d = new Date(Date.now() + 8 * 3600 * 1000);
+      const stamp = `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, "0")}${String(d.getUTCDate()).padStart(2, "0")}`;
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `quietpulse-config-${stamp}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setBackupMsg(`✓ 已导出脱敏备份 quietpulse-config-${stamp}.json（不含任何 Token 或密钥密文）`, "ok");
+    } catch {
+      setBackupMsg("⚠ 导出失败，请检查网络连接", "error");
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  const backupInput = $("backup-file-input") as HTMLInputElement;
+  $("btn-import-backup").addEventListener("click", () => {
+    backupInput.value = "";
+    backupInput.click();
+  });
+  backupInput.addEventListener("change", async () => {
+    const file = backupInput.files?.[0];
+    backupInput.value = "";
+    if (!file) return;
+    if (file.size > 256 * 1024) {
+      setBackupMsg("⚠ 备份文件超过 256 KiB 上限，已拒绝读取", "error");
+      return;
+    }
+    const importBtn = $("btn-import-backup") as HTMLButtonElement;
+    importBtn.disabled = true;
+    setBackupMsg("正在校验并恢复配置...", "info");
+    try {
+      const rawText = await file.text();
+      let parsed: { format?: string; servers?: unknown[] };
+      try {
+        parsed = JSON.parse(rawText) as { format?: string; servers?: unknown[] };
+      } catch {
+        setBackupMsg("⚠ 文件不是合法的 JSON 格式", "error");
+        return;
+      }
+      if (parsed.format !== "quietpulse-backup-v1" || !Array.isArray(parsed.servers)) {
+        setBackupMsg("⚠ 备份格式不匹配（仅支持 quietpulse-backup-v1 脱敏备份文件）", "error");
+        return;
+      }
+      const ok = window.confirm(
+        `即将导入 ${parsed.servers.length} 条节点配置及非涉密通知设置。\n已有节点将按 ID 原地更新配置（保留原 Token 与流量记录），不存在的节点将新建并签发独立 Token。确定继续？`
+      );
+      if (!ok) {
+        setBackupMsg("已取消导入", "info");
+        return;
+      }
+      const resp = await fetch("/api/v1/backup/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: rawText,
+      });
+      if (resp.status === 401) {
+        showAuthScreen();
+        return;
+      }
+      const res = (await resp.json().catch(() => ({ ok: false }))) as {
+        ok: boolean;
+        updated?: number;
+        created?: number;
+        notify_restored?: boolean;
+        error?: string;
+      };
+      if (!resp.ok || !res.ok) {
+        setBackupMsg(`⚠ 导入失败：${res.error || `HTTP ${resp.status}`}`, "error");
+        return;
+      }
+      await refreshOverview();
+      await loadNotifySettingsForm(true);
+      const createdNote =
+        res.created && res.created > 0
+          ? `（新创建的 ${res.created} 台节点请前往「节点接入与脚本」轮换/查看 Token 后再部署 Agent）`
+          : "";
+      setBackupMsg(
+        `✓ 导入完成：原地更新 ${res.updated ?? 0} 台，新建 ${res.created ?? 0} 台${res.notify_restored ? "，已恢复非涉密告警设置" : ""}${createdNote}`,
+        "ok"
+      );
+    } catch {
+      setBackupMsg("⚠ 导入请求失败，请检查网络连接", "error");
+    } finally {
+      importBtn.disabled = false;
+    }
   });
   $("btn-run-cron-manage").addEventListener("click", async () => {
     const btn = $("btn-run-cron-manage") as HTMLButtonElement;
@@ -2003,6 +2225,20 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  // Quick-extend expiry date buttons (+1m / +3m / +1y with month-end clamping)
+  (
+    [
+      ["btn-renew-1m", 1],
+      ["btn-renew-3m", 3],
+      ["btn-renew-1y", 12],
+    ] as const
+  ).forEach(([btnId, months]) => {
+    $(btnId).addEventListener("click", () => {
+      const input = $("ed-expiry-date") as HTMLInputElement;
+      input.value = extendDateMonths(input.value, months);
+    });
+  });
+
   $("btn-editor-cancel").addEventListener("click", () => {
     void closeDialogSmooth($("editor-dialog") as HTMLDialogElement);
   });
@@ -2029,6 +2265,9 @@ async function bootstrap(): Promise<void> {
       billing_mode: ($("ed-billing-mode") as HTMLSelectElement).value,
       billing_reset_day: Number(($("ed-reset-day") as HTMLInputElement).value),
       monthly_quota_gb: Number(($("ed-quota-gb") as HTMLInputElement).value),
+      traffic_unit_base: Number(($("ed-unit-base") as HTMLSelectElement).value) === 1000 ? 1000 : 1024,
+      billing_tz_offset_min: Number(($("ed-tz-offset") as HTMLSelectElement).value),
+      exclude_from_total: ($("ed-exclude-total") as HTMLInputElement).checked,
       expiry_date: ($("ed-expiry-date") as HTMLInputElement).value.trim(),
       price_label: ($("ed-price-label") as HTMLInputElement).value.trim(),
       report_interval_sec: Number(($("ed-interval-sec") as HTMLInputElement).value),
@@ -2200,6 +2439,12 @@ async function bootstrap(): Promise<void> {
     "cfg-tg-token",
     "cfg-tg-chat-id",
     "cfg-tg-api-base",
+    "cfg-res-alerts-enabled",
+    "cfg-res-cpu-pct",
+    "cfg-res-cpu-min",
+    "cfg-res-disk-pct",
+    "cfg-res-swap-pct",
+    "cfg-custom-report-origin",
   ].forEach((id) => {
     const el = $(id);
     const onDirty = () => {
@@ -2336,6 +2581,12 @@ async function bootstrap(): Promise<void> {
       telegramEnabled: ($("cfg-notify-telegram") as HTMLInputElement).checked,
       tgChatId,
       tgApiBase,
+      resourceAlertsEnabled: ($("cfg-res-alerts-enabled") as HTMLInputElement).checked,
+      cpuAlertPct: Number(($("cfg-res-cpu-pct") as HTMLInputElement).value),
+      cpuAlertMinutes: Number(($("cfg-res-cpu-min") as HTMLInputElement).value),
+      diskAlertPct: Number(($("cfg-res-disk-pct") as HTMLInputElement).value),
+      swapAlertPct: Number(($("cfg-res-swap-pct") as HTMLInputElement).value),
+      customReportOrigin: ($("cfg-custom-report-origin") as HTMLInputElement).value.trim(),
     };
     if (provider !== "none") {
       payload.emailFrom = ($("cfg-notify-from") as HTMLInputElement).value.trim();
@@ -2356,11 +2607,21 @@ async function bootstrap(): Promise<void> {
       if (resp.ok && res.ok) {
         if (res.bindings) cachedBindings = res.bindings;
         savedTgApiBase = (res.notify?.tgApiBase || "").trim().replace(/\/+$/, "");
+        customReportOrigin = (res.notify?.customReportOrigin || "").trim().replace(/\/+$/, "");
         // Clear write-only plaintext secret drafts from DOM immediately after encrypted save
         ($("cfg-wecom-url") as HTMLInputElement).value = "";
         ($("cfg-tg-token") as HTMLInputElement).value = "";
         ($("cfg-tg-chat-id") as HTMLInputElement).value = res.notify?.tgChatId || "";
         ($("cfg-tg-api-base") as HTMLInputElement).value = res.notify?.tgApiBase || "";
+        ($("cfg-res-alerts-enabled") as HTMLInputElement).checked = Boolean(
+          res.notify?.resourceAlertsEnabled
+        );
+        ($("cfg-res-cpu-pct") as HTMLInputElement).value = String(res.notify?.cpuAlertPct ?? 90);
+        ($("cfg-res-cpu-min") as HTMLInputElement).value = String(res.notify?.cpuAlertMinutes ?? 5);
+        ($("cfg-res-disk-pct") as HTMLInputElement).value = String(res.notify?.diskAlertPct ?? 90);
+        ($("cfg-res-swap-pct") as HTMLInputElement).value = String(res.notify?.swapAlertPct ?? 85);
+        ($("cfg-custom-report-origin") as HTMLInputElement).value =
+          res.notify?.customReportOrigin || "";
         resetSecretVisibility("cfg-wecom-url");
         resetSecretVisibility("cfg-tg-token");
         notifyFormDirty = false;
@@ -2372,6 +2633,8 @@ async function bootstrap(): Promise<void> {
           "ok"
         );
         renderNotifyBindingWarning();
+        renderSystemCheatsheet();
+        renderEnrollSection();
         void refreshOverview();
       } else {
         setNotifyMsg(`⚠ ${res.error || "保存失败"}`, "error");
@@ -2522,6 +2785,19 @@ async function bootstrap(): Promise<void> {
     showAppShell();
     await refreshOverview();
   }
+
+  // Refresh immediately when returning to a backgrounded tab after >= 15s
+  document.addEventListener("visibilitychange", () => {
+    if (
+      !document.hidden &&
+      !$("app-shell").hidden &&
+      !autoRefreshPaused &&
+      !isRefreshingOverview &&
+      Date.now() - lastOverviewFetchedAtMs >= 15_000
+    ) {
+      void refreshOverview();
+    }
+  });
 
   // 30-second gentle polling timer (paused when user pauses live mode, drags cards, or request in flight)
   setInterval(() => {

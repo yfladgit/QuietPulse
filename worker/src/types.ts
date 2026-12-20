@@ -56,6 +56,9 @@ export interface ServerRow {
   billing_mode: BillingMode;
   billing_reset_day: number;
   monthly_quota_gb: number;
+  traffic_unit_base?: number; // 1024 (GiB) | 1000 (decimal GB)
+  billing_tz_offset_min?: number; // e.g. 480 (UTC+8), 0 (UTC), -300 (EST)
+  exclude_from_total?: number; // 1 = exclude from top KPI total pool
   current_cycle_key: string;
   cycle_rx_bytes: number;
   cycle_tx_bytes: number;
@@ -80,6 +83,9 @@ export interface ServerRow {
   boot_id: string;
   uptime_sec: number;
   cpu_pct: number;
+  cpu_steal_pct?: number;
+  cpu_high_streak?: number;
+  resource_alert_mask?: number;
   load_1: number;
   load_5: number;
   load_15?: number;
@@ -110,6 +116,7 @@ export interface AgentSamplePoint {
   boot_id: string;
   uptime_sec: number;
   cpu_pct: number;
+  cpu_steal_pct?: number;
   load_1: number;
   load_5?: number;
   load_15?: number;

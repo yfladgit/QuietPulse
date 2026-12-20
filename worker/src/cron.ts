@@ -1,4 +1,9 @@
-import { computeBillingCycleKey, daysUntilExpiry, toShanghaiParts } from "./billing";
+import {
+  computeBillingCycleKey,
+  daysUntilExpiry,
+  normalizeTzOffsetMin,
+  toShanghaiParts,
+} from "./billing";
 import { dispatchAlert, loadRuntimeNotifySettings, type RuntimeNotifySettings } from "./notify";
 import type { Env, ServerRow } from "./types";
 
@@ -94,9 +99,10 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
   };
 
   for (const s of servers) {
-    // Keep cycle key fresh even on quiet/offline nodes when crossing billing reset day
-    // Optimistic lock `AND current_cycle_key = ?` prevents wiping new-cycle traffic already written at 00:00
-    const expectedCycle = computeBillingCycleKey(nowSec, s.billing_reset_day);
+    // Keep cycle key fresh even on quiet/offline nodes when crossing billing reset day (in vendor timezone)
+    // Optimistic lock `AND current_cycle_key = ?` prevents wiping new-cycle traffic already written at reset midnight
+    const tzOffsetMin = normalizeTzOffsetMin(s.billing_tz_offset_min);
+    const expectedCycle = computeBillingCycleKey(nowSec, s.billing_reset_day, tzOffsetMin);
     if (s.current_cycle_key && s.current_cycle_key !== expectedCycle) {
       await env.DB.prepare(
         `UPDATE servers
@@ -335,9 +341,13 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
   let dailyMaintained = false;
 
   if (lastDailyKey !== todayKey && sh.hour >= 9) {
-    // Expiry reminders (7 days and 1 day)
+    // Expiry reminders (7 days and 1 day, evaluated in vendor timezone)
     for (const s of servers) {
-      const daysLeft = daysUntilExpiry(s.expiry_date, nowSec);
+      const daysLeft = daysUntilExpiry(
+        s.expiry_date,
+        nowSec,
+        normalizeTzOffsetMin(s.billing_tz_offset_min)
+      );
       if (daysLeft === null) continue;
 
       let targetLevel = 0;

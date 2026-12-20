@@ -1,6 +1,47 @@
 import type { BillingMode } from "./types";
 
-const SHANGHAI_OFFSET_SEC = 8 * 3600;
+const DEFAULT_TZ_OFFSET_MIN = 480; // Asia/Shanghai (UTC+8)
+export const WORKER_VERSION = "1.3.0";
+
+export function normalizeTrafficUnitBase(raw?: number | null): 1000 | 1024 {
+  return Number(raw) === 1000 ? 1000 : 1024;
+}
+
+export function bytesPerTrafficGB(unitBase?: number | null): number {
+  return normalizeTrafficUnitBase(unitBase) === 1000 ? 1_000_000_000 : 1024 ** 3;
+}
+
+export function normalizeTzOffsetMin(raw?: number | null): number {
+  if (raw === undefined || raw === null) return DEFAULT_TZ_OFFSET_MIN;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_TZ_OFFSET_MIN;
+  return Math.max(-720, Math.min(840, Math.round(n)));
+}
+
+/**
+ * Converts a Unix timestamp (seconds) into calendar components at the given UTC offset (minutes).
+ * Defaults to Asia/Shanghai (UTC+8, +480 min).
+ */
+export function toOffsetParts(
+  epochSec: number,
+  tzOffsetMin = DEFAULT_TZ_OFFSET_MIN
+): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+} {
+  const offsetSec = normalizeTzOffsetMin(tzOffsetMin) * 60;
+  const d = new Date((epochSec + offsetSec) * 1000);
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+    hour: d.getUTCHours(),
+    minute: d.getUTCMinutes(),
+  };
+}
 
 /**
  * Converts a Unix timestamp (seconds) into Asia/Shanghai (UTC+8) calendar components.
@@ -12,14 +53,7 @@ export function toShanghaiParts(epochSec: number): {
   hour: number;
   minute: number;
 } {
-  const d = new Date((epochSec + SHANGHAI_OFFSET_SEC) * 1000);
-  return {
-    year: d.getUTCFullYear(),
-    month: d.getUTCMonth() + 1,
-    day: d.getUTCDate(),
-    hour: d.getUTCHours(),
-    minute: d.getUTCMinutes(),
-  };
+  return toOffsetParts(epochSec, DEFAULT_TZ_OFFSET_MIN);
 }
 
 export function daysInMonth(year: number, month1Based: number): number {
@@ -31,12 +65,16 @@ function pad2(n: number): string {
 }
 
 /**
- * Computes the active billing cycle start date key ("YYYY-MM-DD" in Asia/Shanghai)
+ * Computes the active billing cycle start date key ("YYYY-MM-DD" in vendor timezone)
  * for a server whose monthly quota resets on `resetDay` (1..31).
  */
-export function computeBillingCycleKey(epochSec: number, resetDay: number): string {
+export function computeBillingCycleKey(
+  epochSec: number,
+  resetDay: number,
+  tzOffsetMin = DEFAULT_TZ_OFFSET_MIN
+): string {
   const clampedReset = Math.max(1, Math.min(31, Math.floor(resetDay || 1)));
-  const { year, month, day } = toShanghaiParts(epochSec);
+  const { year, month, day } = toOffsetParts(epochSec, tzOffsetMin);
   const thisMonthMax = daysInMonth(year, month);
   const effectiveThisMonthReset = Math.min(clampedReset, thisMonthMax);
 
@@ -53,11 +91,15 @@ export function computeBillingCycleKey(epochSec: number, resetDay: number): stri
 }
 
 /**
- * Computes days remaining until next billing reset day in Asia/Shanghai.
+ * Computes days remaining until next billing reset day in the configured timezone.
  */
-export function daysUntilNextReset(epochSec: number, resetDay: number): number {
+export function daysUntilNextReset(
+  epochSec: number,
+  resetDay: number,
+  tzOffsetMin = DEFAULT_TZ_OFFSET_MIN
+): number {
   const clampedReset = Math.max(1, Math.min(31, Math.floor(resetDay || 1)));
-  const { year, month, day } = toShanghaiParts(epochSec);
+  const { year, month, day } = toOffsetParts(epochSec, tzOffsetMin);
   const todayUtc = Date.UTC(year, month - 1, day);
 
   const thisMonthReset = Math.min(clampedReset, daysInMonth(year, month));
@@ -96,6 +138,20 @@ export function computeMonotonicDelta(
   nicChanged: boolean;
   outOfOrder: boolean;
 } {
+  const rxInvalid = !Number.isFinite(sampleRawRx) || sampleRawRx < 0 || sampleRawRx > Number.MAX_SAFE_INTEGER;
+  const txInvalid = !Number.isFinite(sampleRawTx) || sampleRawTx < 0 || sampleRawTx > Number.MAX_SAFE_INTEGER;
+  if (rxInvalid || txInvalid) {
+    // Reject corrupted kernel uint64 wrap/overflow values (> 2^53-1 / ~8 PB) so they never produce TB/PB phantom spikes
+    return {
+      rxDelta: 0,
+      txDelta: 0,
+      rebooted: false,
+      firstBaseline: false,
+      nicChanged: false,
+      outOfOrder: true,
+    };
+  }
+
   const safeRx = Math.max(0, Math.floor(sampleRawRx || 0));
   const safeTx = Math.max(0, Math.floor(sampleRawTx || 0));
 
@@ -203,16 +259,52 @@ export function computeBillableBytes(
 }
 
 /**
- * Computes days remaining until `expiryDate` ("YYYY-MM-DD" in Asia/Shanghai).
+ * Computes days remaining until `expiryDate` ("YYYY-MM-DD" in vendor timezone).
  * Returns null if no expiry date is configured (e.g. permanent free server).
  */
-export function daysUntilExpiry(expiryDate: string, epochSec: number): number | null {
+export function daysUntilExpiry(
+  expiryDate: string,
+  epochSec: number,
+  tzOffsetMin = DEFAULT_TZ_OFFSET_MIN
+): number | null {
   const trimmed = (expiryDate || "").trim();
   if (!trimmed) return null;
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
   if (!m) return null;
   const expUtc = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-  const { year, month, day } = toShanghaiParts(epochSec);
+  const { year, month, day } = toOffsetParts(epochSec, tzOffsetMin);
   const todayUtc = Date.UTC(year, month - 1, day);
   return Math.round((expUtc - todayUtc) / 86400000);
+}
+
+/**
+ * Safely extends a YYYY-MM-DD expiry date by N calendar months with month-end clamping
+ * (e.g. 2026-01-31 + 1 month -> 2026-02-28 instead of overflowing into March).
+ */
+export function extendExpiryDateMonths(
+  currentExpiry: string,
+  addMonths: number,
+  epochSec = Math.floor(Date.now() / 1000),
+  tzOffsetMin = DEFAULT_TZ_OFFSET_MIN
+): string {
+  const safeMonths = Math.max(1, Math.min(120, Math.floor(addMonths || 1)));
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((currentExpiry || "").trim());
+  let y: number;
+  let mo: number;
+  let d: number;
+  if (m) {
+    y = Number(m[1]);
+    mo = Number(m[2]);
+    d = Number(m[3]);
+  } else {
+    const today = toOffsetParts(epochSec, tzOffsetMin);
+    y = today.year;
+    mo = today.month;
+    d = today.day;
+  }
+  const zeroBased = (mo - 1) + safeMonths;
+  const targetYear = y + Math.floor(zeroBased / 12);
+  const targetMonth = (zeroBased % 12) + 1;
+  const targetDay = Math.min(d, daysInMonth(targetYear, targetMonth));
+  return `${targetYear}-${pad2(targetMonth)}-${pad2(targetDay)}`;
 }

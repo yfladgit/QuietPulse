@@ -18,6 +18,7 @@ type SamplePoint struct {
 	BootID        string  `json:"boot_id"`
 	UptimeSec     uint64  `json:"uptime_sec"`
 	CPUPct         float64 `json:"cpu_pct"`
+	CPUStealPct    float64 `json:"cpu_steal_pct,omitempty"`
 	Load1          float64 `json:"load_1"`
 	Load5          float64 `json:"load_5"`
 	Load15         float64 `json:"load_15"`
@@ -45,17 +46,22 @@ type HostMeta struct {
 
 type cpuRaw struct {
 	idle  uint64
+	steal uint64
 	total uint64
 }
 
 type Collector struct {
-	diskPath     string
-	allowedNics  map[string]bool
-	prevCPU      cpuRaw
-	hasPrevCPU   bool
-	prevRx       uint64
-	prevTx       uint64
-	prevNetTime  time.Time
+	diskPath       string
+	allowedNics    map[string]bool
+	cgroupCPU      bool
+	prevCPU        cpuRaw
+	hasPrevCPU     bool
+	prevCgroupNS   uint64
+	prevCgroupTime time.Time
+	hasPrevCgroup  bool
+	prevRx         uint64
+	prevTx         uint64
+	prevNetTime    time.Time
 }
 
 var ignoredNicPrefixes = []string{
@@ -78,14 +84,30 @@ var ignoredSysfsDevTypes = map[string]bool{
 	"vlan":      true,
 }
 
-// sysNetClassDir, procCpuInfoPath, and dmiIdDir are overridden in unit tests.
+// Filesystem paths overridden in unit tests for deterministic isolation.
 var (
-	sysNetClassDir  = "/sys/class/net"
-	procCpuInfoPath = "/proc/cpuinfo"
-	dmiIdDir        = "/sys/class/dmi/id"
+	sysNetClassDir    = "/sys/class/net"
+	procCpuInfoPath   = "/proc/cpuinfo"
+	dmiIdDir          = "/sys/class/dmi/id"
+	dockerEnvPath     = "/.dockerenv"
+	podmanEnvPath     = "/run/.containerenv"
+	proc1EnvironPath  = "/proc/1/environ"
+	devLxcDir         = "/dev/lxc"
+	procBeancounters  = "/proc/user_beancounters"
+	procBcDir         = "/proc/bc"
+	sysHypervisorType = "/sys/hypervisor/type"
+	cgroupV2StatPath  = "/sys/fs/cgroup/cpu.stat"
+	cgroupV2MaxPath   = "/sys/fs/cgroup/cpu.max"
+	cgroupV1UsagePath = "/sys/fs/cgroup/cpu/cpuacct.usage"
+	cgroupV1QuotaPath = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"
+	cgroupV1PeriodPath = "/sys/fs/cgroup/cpu/cpu.cfs_period_us"
 )
 
 func New(diskPath string, explicitIfacesCSV string) *Collector {
+	return NewWithOptions(diskPath, explicitIfacesCSV, false)
+}
+
+func NewWithOptions(diskPath string, explicitIfacesCSV string, cgroupCPU bool) *Collector {
 	if diskPath == "" {
 		diskPath = "/"
 	}
@@ -99,6 +121,7 @@ func New(diskPath string, explicitIfacesCSV string) *Collector {
 	return &Collector{
 		diskPath:    diskPath,
 		allowedNics: allowed,
+		cgroupCPU:   cgroupCPU,
 	}
 }
 
@@ -243,12 +266,49 @@ func readCPUModel() string {
 	return cleanCPUModelName(hardware)
 }
 
+func readProcEnvironContainer(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) == 0 {
+		return ""
+	}
+	for _, entry := range strings.Split(string(b), "\x00") {
+		if strings.HasPrefix(entry, "container=") {
+			val := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(entry, "container=")))
+			switch {
+			case val == "lxc" || strings.HasPrefix(val, "lxc-"):
+				return "LXC"
+			case val == "podman":
+				return "Podman"
+			case val == "docker":
+				return "Docker"
+			case val == "openvz":
+				return "OpenVZ"
+			}
+		}
+	}
+	return ""
+}
+
 func readVirtType() string {
-	if _, err := os.Stat("/.dockerenv"); err == nil {
+	if _, err := os.Stat(dockerEnvPath); err == nil {
 		return "Docker"
 	}
-	if _, err := os.Stat("/run/.containerenv"); err == nil {
+	if _, err := os.Stat(podmanEnvPath); err == nil {
 		return "Podman"
+	}
+	if envVirt := readProcEnvironContainer(proc1EnvironPath); envVirt != "" {
+		return envVirt
+	}
+	if info, err := os.Stat(devLxcDir); err == nil && info.IsDir() {
+		return "LXC"
+	}
+	if _, err := os.Stat(procBeancounters); err == nil {
+		if _, bcErr := os.Stat(procBcDir); os.IsNotExist(bcErr) {
+			return "OpenVZ"
+		}
+	}
+	if strings.EqualFold(readFirstLine(sysHypervisorType), "xen") {
+		return "Xen"
 	}
 
 	product := readFirstLine(filepath.Join(dmiIdDir, "product_name"))
@@ -298,25 +358,60 @@ func readVirtType() string {
 }
 
 func (c *Collector) Collect() SamplePoint {
-	now := time.Now()
-
-	// Prime CPU baseline on first tick with a short 250ms window
+	// Prime CPU baseline(s) on first tick with a single short 250ms window
+	needSleep := false
 	if !c.hasPrevCPU {
 		if snap, ok := readCPURaw(); ok {
 			c.prevCPU = snap
 			c.hasPrevCPU = true
-			time.Sleep(250 * time.Millisecond)
+			needSleep = true
 		}
 	}
+	if c.cgroupCPU && !c.hasPrevCgroup {
+		if ns, ok := readCgroupCPUUsageNS(); ok {
+			c.prevCgroupNS = ns
+			c.prevCgroupTime = time.Now()
+			c.hasPrevCgroup = true
+			needSleep = true
+		}
+	}
+	if needSleep {
+		time.Sleep(250 * time.Millisecond)
+	}
 
+	now := time.Now()
 	cpuPct := 0.0
+	cpuStealPct := 0.0
 	if snap, ok := readCPURaw(); ok && c.hasPrevCPU {
 		dTotal := snap.total - c.prevCPU.total
 		dIdle := snap.idle - c.prevCPU.idle
 		if dTotal > 0 && dTotal >= dIdle {
 			cpuPct = math.Round((float64(dTotal-dIdle)/float64(dTotal))*1000) / 10
 		}
+		if dTotal > 0 && snap.steal >= c.prevCPU.steal {
+			dSteal := snap.steal - c.prevCPU.steal
+			if dSteal <= dTotal {
+				cpuStealPct = math.Round((float64(dSteal)/float64(dTotal))*1000) / 10
+				if cpuStealPct > 100 {
+					cpuStealPct = 100
+				}
+			}
+		}
 		c.prevCPU = snap
+	}
+
+	if c.cgroupCPU {
+		if ns, ok := readCgroupCPUUsageNS(); ok {
+			if c.hasPrevCgroup {
+				effCores := readCgroupEffectiveCores(runtime.NumCPU())
+				if cgPct, valid := computeCgroupCPUPct(c.prevCgroupNS, ns, now.Sub(c.prevCgroupTime), effCores); valid {
+					cpuPct = cgPct
+				}
+			}
+			c.prevCgroupNS = ns
+			c.prevCgroupTime = now
+			c.hasPrevCgroup = true
+		}
 	}
 
 	load1, load5, load15 := readLoadAvg()
@@ -347,6 +442,7 @@ func (c *Collector) Collect() SamplePoint {
 		BootID:         bootID,
 		UptimeSec:      uptimeSec,
 		CPUPct:         cpuPct,
+		CPUStealPct:    cpuStealPct,
 		Load1:          load1,
 		Load5:          load5,
 		Load15:         load15,
@@ -407,8 +503,11 @@ func readCPURaw() (cpuRaw, bool) {
 		return cpuRaw{}, false
 	}
 	defer f.Close()
+	return parseProcStatCPU(f)
+}
 
-	sc := bufio.NewScanner(f)
+func parseProcStatCPU(r io.Reader) (cpuRaw, bool) {
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		line := sc.Text()
 		if strings.HasPrefix(line, "cpu ") {
@@ -416,7 +515,7 @@ func readCPURaw() (cpuRaw, bool) {
 			if len(fields) < 5 {
 				return cpuRaw{}, false
 			}
-			var total, idle uint64
+			var total, idle, steal uint64
 			for i := 1; i < len(fields); i++ {
 				val, _ := strconv.ParseUint(fields[i], 10, 64)
 				total += val
@@ -424,11 +523,111 @@ func readCPURaw() (cpuRaw, bool) {
 				if i == 4 || i == 5 {
 					idle += val
 				}
+				// steal (index 8): hypervisor CPU contention time
+				if i == 8 {
+					steal = val
+				}
 			}
-			return cpuRaw{idle: idle, total: total}, true
+			return cpuRaw{idle: idle, steal: steal, total: total}, true
 		}
 	}
 	return cpuRaw{}, false
+}
+
+func parseCgroupV2CPUStat(r io.Reader) (uint64, bool) {
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) >= 2 && fields[0] == "usage_usec" {
+			usec, err := strconv.ParseUint(fields[1], 10, 64)
+			if err != nil {
+				return 0, false
+			}
+			return usec * 1000, true
+		}
+	}
+	return 0, false
+}
+
+func readCgroupCPUUsageNS() (uint64, bool) {
+	if f, err := os.Open(cgroupV2StatPath); err == nil {
+		defer f.Close()
+		if ns, ok := parseCgroupV2CPUStat(f); ok {
+			return ns, true
+		}
+	}
+	if raw := readFirstLine(cgroupV1UsagePath); raw != "" {
+		if ns, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			return ns, true
+		}
+	}
+	return 0, false
+}
+
+func parseCgroupV2CPUMax(raw string, hostCores int) (float64, bool) {
+	cores := float64(hostCores)
+	if cores < 1 {
+		cores = 1
+	}
+	fields := strings.Fields(raw)
+	if len(fields) < 2 {
+		return cores, false
+	}
+	if fields[0] == "max" {
+		return cores, true
+	}
+	quota, err1 := strconv.ParseFloat(fields[0], 64)
+	period, err2 := strconv.ParseFloat(fields[1], 64)
+	if err1 != nil || err2 != nil || quota <= 0 || period <= 0 {
+		return cores, true
+	}
+	limit := quota / period
+	if limit > 0 && limit < cores {
+		return limit, true
+	}
+	return cores, true
+}
+
+func readCgroupEffectiveCores(hostCores int) float64 {
+	cores := float64(hostCores)
+	if cores < 1 {
+		cores = 1
+	}
+	if raw := readFirstLine(cgroupV2MaxPath); raw != "" {
+		if eff, ok := parseCgroupV2CPUMax(raw, hostCores); ok {
+			return eff
+		}
+	}
+	qRaw := readFirstLine(cgroupV1QuotaPath)
+	pRaw := readFirstLine(cgroupV1PeriodPath)
+	if qRaw != "" && pRaw != "" {
+		quota, err1 := strconv.ParseFloat(qRaw, 64)
+		period, err2 := strconv.ParseFloat(pRaw, 64)
+		if err1 == nil && err2 == nil && quota > 0 && period > 0 {
+			limit := quota / period
+			if limit > 0 && limit < cores {
+				return limit
+			}
+		}
+	}
+	return cores
+}
+
+func computeCgroupCPUPct(prevNS, currNS uint64, elapsed time.Duration, effectiveCores float64) (float64, bool) {
+	if currNS < prevNS || elapsed <= 0 || effectiveCores <= 0 {
+		return 0, false
+	}
+	denom := float64(elapsed.Nanoseconds()) * effectiveCores
+	if denom <= 0 {
+		return 0, false
+	}
+	pct := (float64(currNS-prevNS) / denom) * 100.0
+	if pct < 0 {
+		pct = 0
+	} else if pct > 100 {
+		pct = 100
+	}
+	return math.Round(pct*10) / 10, true
 }
 
 func readMemInfo() (memUsed, memTotal, swapUsed, swapTotal uint64) {

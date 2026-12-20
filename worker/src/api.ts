@@ -10,15 +10,20 @@ import {
   isLocalRequest,
   isUsingDefaultDevPassword,
   randomHex,
+  readBoundedJson,
   recordLoginFailure,
   sha256Hex,
   verifyAdminPassword,
 } from "./auth";
 import {
+  WORKER_VERSION,
+  bytesPerTrafficGB,
   computeBillableBytes,
   computeBillingCycleKey,
   daysUntilExpiry,
   daysUntilNextReset,
+  normalizeTrafficUnitBase,
+  normalizeTzOffsetMin,
 } from "./billing";
 import {
   OFFICIAL_TELEGRAM_API_BASE,
@@ -28,6 +33,7 @@ import {
   loadResolvedNotifyState,
   resolveNotifyStateFromRaw,
   sanitizeEmailHeader,
+  validateCustomReportOrigin,
   validateTelegramApiBase,
   validateTelegramBotToken,
   validateTelegramChatId,
@@ -36,19 +42,18 @@ import {
 } from "./notify";
 import type { BillingMode, Env, ServerRow, SparkPoint } from "./types";
 
-const GB_BYTES = 1024 ** 3;
 const VALID_BILLING_MODES = new Set<BillingMode>(["bidirectional", "tx_only", "max_dir"]);
 
-async function readJsonObject(req: Request): Promise<Record<string, unknown> | null> {
-  try {
-    const parsed: unknown = await req.json();
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return null;
-    }
-    return parsed as Record<string, unknown>;
-  } catch {
+async function readJsonObject(
+  req: Request,
+  maxBytes = 64 * 1024
+): Promise<Record<string, unknown> | null> {
+  const res = await readBoundedJson(req, maxBytes);
+  if (!res.ok) return null;
+  if (!res.data || typeof res.data !== "object" || Array.isArray(res.data)) {
     return null;
   }
+  return res.data as Record<string, unknown>;
 }
 
 function parseValidatedNumber(
@@ -100,12 +105,14 @@ function slugifyId(input: string): string {
 }
 
 function serializeServerForClient(s: ServerRow, nowSec: number) {
-  const cycleKey = computeBillingCycleKey(nowSec, s.billing_reset_day);
+  const unitBase = normalizeTrafficUnitBase(s.traffic_unit_base);
+  const tzOffsetMin = normalizeTzOffsetMin(s.billing_tz_offset_min);
+  const cycleKey = computeBillingCycleKey(nowSec, s.billing_reset_day, tzOffsetMin);
   const sameCycle = !s.current_cycle_key || s.current_cycle_key === cycleKey;
   const rxBytes = sameCycle ? s.cycle_rx_bytes : 0;
   const txBytes = sameCycle ? s.cycle_tx_bytes : 0;
   const billableBytes = computeBillableBytes(rxBytes, txBytes, s.billing_mode);
-  const quotaBytes = Math.max(1, s.monthly_quota_gb * GB_BYTES);
+  const quotaBytes = Math.max(1, s.monthly_quota_gb * bytesPerTrafficGB(unitBase));
   const trafficPct = Math.min(100, Math.round((billableBytes / quotaBytes) * 1000) / 10);
 
   let sparkline: SparkPoint[] = [];
@@ -128,14 +135,17 @@ function serializeServerForClient(s: ServerRow, nowSec: number) {
     billing_mode: s.billing_mode,
     billing_reset_day: s.billing_reset_day,
     monthly_quota_gb: s.monthly_quota_gb,
+    traffic_unit_base: unitBase,
+    billing_tz_offset_min: tzOffsetMin,
+    exclude_from_total: Boolean(s.exclude_from_total),
     cycle_key: cycleKey,
     cycle_rx_bytes: rxBytes,
     cycle_tx_bytes: txBytes,
     cycle_billable_bytes: billableBytes,
     traffic_pct: trafficPct,
-    days_until_reset: daysUntilNextReset(nowSec, s.billing_reset_day),
+    days_until_reset: daysUntilNextReset(nowSec, s.billing_reset_day, tzOffsetMin),
     expiry_date: s.expiry_date,
-    days_until_expiry: daysUntilExpiry(s.expiry_date, nowSec),
+    days_until_expiry: daysUntilExpiry(s.expiry_date, nowSec, tzOffsetMin),
     price_label: s.price_label,
     offline_threshold_sec: s.offline_threshold_sec,
     report_interval_sec: s.report_interval_sec,
@@ -152,6 +162,8 @@ function serializeServerForClient(s: ServerRow, nowSec: number) {
     boot_id: s.boot_id,
     uptime_sec: s.uptime_sec,
     cpu_pct: s.cpu_pct,
+    cpu_steal_pct: Number(s.cpu_steal_pct || 0),
+    resource_alert_mask: Number(s.resource_alert_mask || 0),
     load_1: s.load_1,
     load_5: s.load_5,
     load_15: s.load_15 || 0,
@@ -269,6 +281,8 @@ export async function handleOverview(env: Env, req?: Request): Promise<Response>
 
   return Response.json({
     ok: true,
+    worker_version: WORKER_VERSION,
+    custom_report_origin: notifySettings.customReportOrigin || "",
     server_time: nowSec,
     default_dev_password: isUsingDefaultDevPassword(env, req),
     servers,
@@ -450,6 +464,9 @@ interface UpsertServerBody {
   billing_mode?: BillingMode;
   billing_reset_day?: number;
   monthly_quota_gb?: number;
+  traffic_unit_base?: number;
+  billing_tz_offset_min?: number;
+  exclude_from_total?: boolean;
   expiry_date?: string;
   price_label?: string;
   offline_threshold_sec?: number;
@@ -539,9 +556,21 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
   const tokenHash = await sha256Hex(rawToken);
   const tokenHint = `${rawToken.slice(0, 10)}...${rawToken.slice(-4)}`;
 
+  const tzRes = parseValidatedNumber(
+    body.billing_tz_offset_min,
+    480,
+    -720,
+    840,
+    "账单时区偏移",
+    true
+  );
+  if (!tzRes.ok) return Response.json({ ok: false, error: tzRes.error }, { status: 400 });
+  const trafficUnitBase = normalizeTrafficUnitBase(body.traffic_unit_base);
+  const excludeFromTotal = body.exclude_from_total ? 1 : 0;
+
   const nowSec = Math.floor(Date.now() / 1000);
   const resetDay = resetDayRes.value;
-  const cycleKey = computeBillingCycleKey(nowSec, resetDay);
+  const cycleKey = computeBillingCycleKey(nowSec, resetDay, tzRes.value);
 
   if (sortOrder === null) {
     const maxRow = await env.DB.prepare("SELECT MAX(sort_order) AS m FROM servers").first<{ m: number | null }>();
@@ -552,9 +581,10 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
     `INSERT INTO servers (
       id, name, region_code, region_label, is_domestic, token_hash, token_hint,
       sort_order, primary_nic, billing_mode, billing_reset_day, monthly_quota_gb,
+      traffic_unit_base, billing_tz_offset_min, exclude_from_total,
       current_cycle_key, expiry_date, price_label, offline_threshold_sec,
       report_interval_sec, notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       finalId,
@@ -569,6 +599,9 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
       billingMode,
       resetDay,
       quotaRes.value,
+      trafficUnitBase,
+      tzRes.value,
+      excludeFromTotal,
       cycleKey,
       expiryDate,
       (typeof body.price_label === "string" ? body.price_label : "").trim().slice(0, 48),
@@ -708,16 +741,38 @@ export async function handleUpdateServer(
     manualUsedGb = manualRes.value;
   }
 
+  const existingTzOffset = normalizeTzOffsetMin(existing.billing_tz_offset_min);
+  const tzRes = parseValidatedNumber(
+    body.billing_tz_offset_min,
+    existingTzOffset,
+    -720,
+    840,
+    "账单时区偏移",
+    true
+  );
+  if (!tzRes.ok) return Response.json({ ok: false, error: tzRes.error }, { status: 400 });
+  const nextTzOffset = tzRes.value;
+  const nextUnitBase =
+    body.traffic_unit_base !== undefined
+      ? normalizeTrafficUnitBase(body.traffic_unit_base)
+      : normalizeTrafficUnitBase(existing.traffic_unit_base);
+  const nextExcludeFromTotal =
+    body.exclude_from_total !== undefined
+      ? body.exclude_from_total
+        ? 1
+        : 0
+      : Number(existing.exclude_from_total || 0);
+
   const nowSec = Math.floor(Date.now() / 1000);
   const resetDay = resetDayRes.value;
   const nextQuotaGb = quotaRes.value;
   const expiryChanged = expiryDate !== existing.expiry_date;
 
-  const expectedCycleKey = computeBillingCycleKey(nowSec, resetDay);
-  const resetDayChanged = resetDay !== existing.billing_reset_day;
+  const expectedCycleKey = computeBillingCycleKey(nowSec, resetDay, nextTzOffset);
+  const resetDayChanged = resetDay !== existing.billing_reset_day || nextTzOffset !== existingTzOffset;
   const manualCalibrated = manualUsedGb !== null;
 
-  // Sync current_cycle_key whenever reset day changes or traffic is manually calibrated
+  // Sync current_cycle_key whenever reset day / timezone changes or traffic is manually calibrated
   // so the next minute's Cron/Ingest won't mistake the new cycle key for a cycle rollover and wipe traffic to 0.
   const currentCycleKey =
     resetDayChanged || manualCalibrated || !existing.current_cycle_key
@@ -727,9 +782,10 @@ export async function handleUpdateServer(
   let cycleRx = existing.cycle_rx_bytes;
   let cycleTx = existing.cycle_tx_bytes;
   let trafficAlertLevel = existing.traffic_alert_level;
+  const unitGbBytes = bytesPerTrafficGB(nextUnitBase);
 
   if (manualCalibrated && manualUsedGb !== null) {
-    const targetBytes = Math.max(0, Math.floor(manualUsedGb * GB_BYTES));
+    const targetBytes = Math.max(0, Math.floor(manualUsedGb * unitGbBytes));
     if (nextBillingMode === "bidirectional") {
       cycleRx = Math.floor(targetBytes / 2);
       cycleTx = targetBytes - cycleRx;
@@ -740,9 +796,9 @@ export async function handleUpdateServer(
     }
   }
 
-  // Keep traffic alert threshold aligned with the updated quota / billing mode / calibrated traffic
+  // Keep traffic alert threshold aligned with the updated quota / unit base / billing mode / calibrated traffic
   const updatedBillable = computeBillableBytes(cycleRx, cycleTx, nextBillingMode);
-  const updatedPct = (updatedBillable / Math.max(1, nextQuotaGb * GB_BYTES)) * 100;
+  const updatedPct = (updatedBillable / Math.max(1, nextQuotaGb * unitGbBytes)) * 100;
   if (manualCalibrated) {
     trafficAlertLevel = updatedPct >= 95 ? 95 : updatedPct >= 80 ? 80 : 0;
   } else if (updatedPct < 80) {
@@ -770,6 +826,9 @@ export async function handleUpdateServer(
       billing_mode = ?,
       billing_reset_day = ?,
       monthly_quota_gb = ?,
+      traffic_unit_base = ?,
+      billing_tz_offset_min = ?,
+      exclude_from_total = ?,
       current_cycle_key = ?,
       cycle_rx_bytes = ?,
       cycle_tx_bytes = ?,
@@ -795,6 +854,9 @@ export async function handleUpdateServer(
       nextBillingMode,
       resetDay,
       nextQuotaGb,
+      nextUnitBase,
+      nextTzOffset,
+      nextExcludeFromTotal,
       currentCycleKey,
       cycleRx,
       cycleTx,
@@ -906,6 +968,7 @@ export async function handleGetSettings(env: Env, req?: Request): Promise<Respon
 
   return Response.json({
     ok: true,
+    worker_version: WORKER_VERSION,
     notify: state.publicSettings,
     notify_status: notifyStatus,
     bindings: state.bindings,
@@ -937,6 +1000,12 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     tgChatId?: unknown;
     clearTgChatId?: unknown;
     tgApiBase?: unknown;
+    resourceAlertsEnabled?: unknown;
+    cpuAlertPct?: unknown;
+    cpuAlertMinutes?: unknown;
+    diskAlertPct?: unknown;
+    swapAlertPct?: unknown;
+    customReportOrigin?: unknown;
   };
   const allowDevKey = isLocalRequest(req);
   const curState = await loadResolvedNotifyState(env, allowDevKey);
@@ -1095,6 +1164,28 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     );
   }
 
+  // Sustained resource anomaly thresholds & optional custom Agent report origin
+  const cpuAlertRes = parseValidatedNumber(body.cpuAlertPct, cur.cpuAlertPct, 50, 100, "CPU 告警阈值", true);
+  if (!cpuAlertRes.ok) return Response.json({ ok: false, error: cpuAlertRes.error }, { status: 400 });
+  const cpuMinRes = parseValidatedNumber(body.cpuAlertMinutes, cur.cpuAlertMinutes, 2, 30, "CPU 持续分钟数", true);
+  if (!cpuMinRes.ok) return Response.json({ ok: false, error: cpuMinRes.error }, { status: 400 });
+  const diskAlertRes = parseValidatedNumber(body.diskAlertPct, cur.diskAlertPct, 60, 99, "磁盘告警阈值", true);
+  if (!diskAlertRes.ok) return Response.json({ ok: false, error: diskAlertRes.error }, { status: 400 });
+  const swapAlertRes = parseValidatedNumber(body.swapAlertPct, cur.swapAlertPct, 50, 99, "Swap 告警阈值", true);
+  if (!swapAlertRes.ok) return Response.json({ ok: false, error: swapAlertRes.error }, { status: 400 });
+
+  let nextCustomReportOrigin = cur.customReportOrigin || "";
+  if (body.customReportOrigin !== undefined) {
+    if (typeof body.customReportOrigin !== "string") {
+      return Response.json({ ok: false, error: "自定义 Agent 上报域名必须是字符串" }, { status: 400 });
+    }
+    const originRes = validateCustomReportOrigin(body.customReportOrigin);
+    if (!originRes.ok) {
+      return Response.json({ ok: false, error: originRes.error }, { status: 400 });
+    }
+    nextCustomReportOrigin = originRes.value;
+  }
+
   const nextStored: StoredNotifySettings = {
     provider: nextProvider,
     emailFrom: nextEmailFrom,
@@ -1105,6 +1196,15 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
       typeof body.telegramEnabled === "boolean" ? body.telegramEnabled : cur.telegramEnabled,
     tgChatId: nextTgChatId,
     tgApiBase: nextTgApiBase,
+    resourceAlertsEnabled:
+      typeof body.resourceAlertsEnabled === "boolean"
+        ? body.resourceAlertsEnabled
+        : Boolean(cur.resourceAlertsEnabled),
+    cpuAlertPct: cpuAlertRes.value,
+    cpuAlertMinutes: cpuMinRes.value,
+    diskAlertPct: diskAlertRes.value,
+    swapAlertPct: swapAlertRes.value,
+    customReportOrigin: nextCustomReportOrigin,
     ...(nextWecomEnc ? { wecomWebhookEnc: nextWecomEnc, wecomWebhookHint: nextWecomHint || "" } : {}),
     ...(nextTgTokenEnc ? { tgBotTokenEnc: nextTgTokenEnc, tgBotTokenHint: nextTgTokenHint || "" } : {}),
   };
@@ -1161,4 +1261,275 @@ export async function handleTestNotify(env: Env): Promise<Response> {
     .run();
 
   return Response.json({ ok: res.sent && !res.error, result: res });
+}
+
+/**
+ * Exports sanitized node metadata & non-secret notification settings as portable JSON.
+ * Intentionally excludes all node token hashes, raw tokens, and AES-GCM vault ciphertexts.
+ */
+export async function handleBackupExport(env: Env, req?: Request): Promise<Response> {
+  const allowDevKey = req ? isLocalRequest(req) : true;
+  const [srvRes, notifyState] = await Promise.all([
+    env.DB.prepare("SELECT * FROM servers ORDER BY sort_order ASC, created_at ASC").all<ServerRow>(),
+    loadResolvedNotifyState(env, allowDevKey),
+  ]);
+
+  const nodes = srvRes.results.map((s) => ({
+    id: s.id,
+    name: s.name,
+    region_code: s.region_code,
+    region_label: s.region_label,
+    is_domestic: Boolean(s.is_domestic),
+    sort_order: s.sort_order,
+    primary_nic: s.primary_nic,
+    billing_mode: s.billing_mode,
+    billing_reset_day: s.billing_reset_day,
+    monthly_quota_gb: s.monthly_quota_gb,
+    traffic_unit_base: normalizeTrafficUnitBase(s.traffic_unit_base),
+    billing_tz_offset_min: normalizeTzOffsetMin(s.billing_tz_offset_min),
+    exclude_from_total: Boolean(s.exclude_from_total),
+    expiry_date: s.expiry_date,
+    price_label: s.price_label,
+    offline_threshold_sec: s.offline_threshold_sec,
+    report_interval_sec: s.report_interval_sec,
+    notes: s.notes,
+  }));
+
+  const pub = notifyState.publicSettings;
+  // Never export panel custom tgApiBase (bound to write-only panel token) or any secret ciphertexts
+  const safeNotify = {
+    enabled: pub.enabled,
+    provider: pub.provider,
+    emailFrom: pub.emailFrom,
+    emailTo: pub.emailTo,
+    wecomEnabled: pub.wecomEnabled,
+    telegramEnabled: pub.telegramEnabled,
+    tgChatId: pub.tgChatId,
+    resourceAlertsEnabled: pub.resourceAlertsEnabled,
+    cpuAlertPct: pub.cpuAlertPct,
+    cpuAlertMinutes: pub.cpuAlertMinutes,
+    diskAlertPct: pub.diskAlertPct,
+    swapAlertPct: pub.swapAlertPct,
+    customReportOrigin: pub.customReportOrigin,
+  };
+
+  return Response.json({
+    ok: true,
+    format: "quietpulse-backup-v1",
+    worker_version: WORKER_VERSION,
+    exported_at: Math.floor(Date.now() / 1000),
+    servers: nodes,
+    notify: safeNotify,
+  });
+}
+
+/**
+ * Restores sanitized node metadata & non-secret notification settings from a quietpulse-backup-v1 JSON payload.
+ * Existing servers are updated in-place (preserving their tokens & live telemetry); new servers receive fresh tokens.
+ * Existing panel AES-GCM vault credentials are always preserved untouched.
+ */
+export async function handleBackupImport(req: Request, env: Env): Promise<Response> {
+  const parsed = await readBoundedJson(req, 256 * 1024);
+  if (!parsed.ok) {
+    return Response.json({ ok: false, error: parsed.error }, { status: parsed.status });
+  }
+  if (!parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) {
+    return Response.json({ ok: false, error: "备份文件不是合法的 JSON 对象" }, { status: 400 });
+  }
+  const payload = parsed.data as {
+    format?: unknown;
+    servers?: unknown;
+    notify?: unknown;
+  };
+  if (payload.format !== "quietpulse-backup-v1") {
+    return Response.json(
+      { ok: false, error: "不支持的备份格式（仅支持 quietpulse-backup-v1）" },
+      { status: 400 }
+    );
+  }
+  if (payload.servers !== undefined && !Array.isArray(payload.servers)) {
+    return Response.json({ ok: false, error: "备份中的 servers 字段必须是数组" }, { status: 400 });
+  }
+  const incomingServers = Array.isArray(payload.servers) ? payload.servers.slice(0, 200) : [];
+
+  const existingRes = await env.DB.prepare("SELECT id, current_cycle_key FROM servers").all<{
+    id: string;
+    current_cycle_key: string;
+  }>();
+  const existingIds = new Set(existingRes.results.map((r) => r.id));
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const stmts: D1PreparedStatement[] = [];
+  let updated = 0;
+  let created = 0;
+
+  for (let i = 0; i < incomingServers.length; i++) {
+    const raw = incomingServers[i];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const item = raw as UpsertServerBody;
+    const name = typeof item.name === "string" ? item.name.trim().slice(0, 64) : "";
+    if (!name) continue;
+
+    const id = slugifyId((typeof item.id === "string" ? item.id : "") || name);
+    const billingMode = (
+      typeof item.billing_mode === "string" && VALID_BILLING_MODES.has(item.billing_mode.trim() as BillingMode)
+        ? item.billing_mode.trim()
+        : "bidirectional"
+    ) as BillingMode;
+    const isDom = item.is_domestic ? 1 : 0;
+    const resetRes = parseValidatedNumber(item.billing_reset_day, 1, 1, 31, "重置日", true);
+    const quotaRes = parseValidatedNumber(item.monthly_quota_gb, 1000, 1, 1_000_000, "配额", false);
+    const thRes = parseValidatedNumber(item.offline_threshold_sec, isDom ? 720 : 180, 60, 7200, "阈值", true);
+    const intRes = parseValidatedNumber(item.report_interval_sec, 60, 30, 600, "间隔", true);
+    const sortRes = parseValidatedNumber(item.sort_order, i * 10, -100000, 100000, "排序", true);
+    const tzRes = parseValidatedNumber(item.billing_tz_offset_min, 480, -720, 840, "时区", true);
+    if (!resetRes.ok || !quotaRes.ok || !thRes.ok || !intRes.ok || !sortRes.ok || !tzRes.ok) {
+      continue;
+    }
+    const expiryDate =
+      typeof item.expiry_date === "string" && isValidExpiryDate(item.expiry_date.trim())
+        ? item.expiry_date.trim()
+        : "";
+    const unitBase = normalizeTrafficUnitBase(item.traffic_unit_base);
+    const excludeTotal = item.exclude_from_total ? 1 : 0;
+    const regionCode =
+      (typeof item.region_code === "string" ? item.region_code : "JP").trim().toUpperCase().slice(0, 8) || "JP";
+    const regionLabel = (typeof item.region_label === "string" ? item.region_label : "").trim().slice(0, 48);
+    const primaryNic = sanitizeNicList(typeof item.primary_nic === "string" ? item.primary_nic : "");
+    const priceLabel = (typeof item.price_label === "string" ? item.price_label : "").trim().slice(0, 48);
+    const notes = (typeof item.notes === "string" ? item.notes : "").trim().slice(0, 200);
+    const cycleKey = computeBillingCycleKey(nowSec, resetRes.value, tzRes.value);
+
+    if (existingIds.has(id)) {
+      stmts.push(
+        env.DB.prepare(
+          `UPDATE servers SET
+            name = ?, region_code = ?, region_label = ?, is_domestic = ?, sort_order = ?,
+            primary_nic = ?, billing_mode = ?, billing_reset_day = ?, monthly_quota_gb = ?,
+            traffic_unit_base = ?, billing_tz_offset_min = ?, exclude_from_total = ?,
+            expiry_date = ?, price_label = ?, offline_threshold_sec = ?, report_interval_sec = ?,
+            notes = ?, updated_at = ?
+           WHERE id = ?`
+        ).bind(
+          name,
+          regionCode,
+          regionLabel,
+          isDom,
+          sortRes.value,
+          primaryNic,
+          billingMode,
+          resetRes.value,
+          quotaRes.value,
+          unitBase,
+          tzRes.value,
+          excludeTotal,
+          expiryDate,
+          priceLabel,
+          thRes.value,
+          intRes.value,
+          notes,
+          nowSec,
+          id
+        )
+      );
+      updated += 1;
+    } else {
+      const rawToken = `qp_${id.replace(/-/g, "_")}_${randomHex(16)}`;
+      const tokenHash = await sha256Hex(rawToken);
+      const tokenHint = `${rawToken.slice(0, 10)}...${rawToken.slice(-4)}`;
+      existingIds.add(id);
+      stmts.push(
+        env.DB.prepare(
+          `INSERT INTO servers (
+            id, name, region_code, region_label, is_domestic, token_hash, token_hint,
+            sort_order, primary_nic, billing_mode, billing_reset_day, monthly_quota_gb,
+            traffic_unit_base, billing_tz_offset_min, exclude_from_total,
+            current_cycle_key, expiry_date, price_label, offline_threshold_sec,
+            report_interval_sec, notes, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).bind(
+          id,
+          name,
+          regionCode,
+          regionLabel,
+          isDom,
+          tokenHash,
+          tokenHint,
+          sortRes.value,
+          primaryNic,
+          billingMode,
+          resetRes.value,
+          quotaRes.value,
+          unitBase,
+          tzRes.value,
+          excludeTotal,
+          cycleKey,
+          expiryDate,
+          priceLabel,
+          thRes.value,
+          intRes.value,
+          notes,
+          nowSec,
+          nowSec
+        )
+      );
+      created += 1;
+    }
+  }
+
+  let notifyRestored = false;
+  if (payload.notify && typeof payload.notify === "object" && !Array.isArray(payload.notify)) {
+    const allowDevKey = isLocalRequest(req);
+    const curState = await loadResolvedNotifyState(env, allowDevKey);
+    const cur = curState.stored;
+    const n = payload.notify as Record<string, unknown>;
+    const nextProvider =
+      typeof n.provider === "string" && isValidNotifyProvider(n.provider.trim())
+        ? n.provider.trim()
+        : cur.provider;
+    const candFrom = typeof n.emailFrom === "string" ? sanitizeEmailHeader(n.emailFrom) : cur.emailFrom;
+    const candTo = typeof n.emailTo === "string" ? sanitizeEmailHeader(n.emailTo) : cur.emailTo;
+    const nextFrom = isValidEmailFormat(candFrom) ? candFrom : cur.emailFrom;
+    const nextTo = isValidEmailFormat(candTo) ? candTo : cur.emailTo;
+    const chatRes = typeof n.tgChatId === "string" ? validateTelegramChatId(n.tgChatId) : null;
+    const originRes =
+      typeof n.customReportOrigin === "string" ? validateCustomReportOrigin(n.customReportOrigin) : null;
+    const cpuP = parseValidatedNumber(n.cpuAlertPct, cur.cpuAlertPct, 50, 100, "CPU", true);
+    const cpuM = parseValidatedNumber(n.cpuAlertMinutes, cur.cpuAlertMinutes, 2, 30, "CPU分钟", true);
+    const diskP = parseValidatedNumber(n.diskAlertPct, cur.diskAlertPct, 60, 99, "磁盘", true);
+    const swapP = parseValidatedNumber(n.swapAlertPct, cur.swapAlertPct, 50, 99, "Swap", true);
+
+    const merged: StoredNotifySettings = {
+      ...cur,
+      provider: nextProvider,
+      emailFrom: nextFrom,
+      emailTo: nextTo,
+      enabled: typeof n.enabled === "boolean" ? n.enabled : cur.enabled,
+      wecomEnabled: typeof n.wecomEnabled === "boolean" ? n.wecomEnabled : cur.wecomEnabled,
+      telegramEnabled:
+        typeof n.telegramEnabled === "boolean" ? n.telegramEnabled : cur.telegramEnabled,
+      tgChatId: chatRes?.ok ? chatRes.value : cur.tgChatId,
+      resourceAlertsEnabled:
+        typeof n.resourceAlertsEnabled === "boolean"
+          ? n.resourceAlertsEnabled
+          : cur.resourceAlertsEnabled,
+      cpuAlertPct: cpuP.ok ? cpuP.value : cur.cpuAlertPct,
+      cpuAlertMinutes: cpuM.ok ? cpuM.value : cur.cpuAlertMinutes,
+      diskAlertPct: diskP.ok ? diskP.value : cur.diskAlertPct,
+      swapAlertPct: swapP.ok ? swapP.value : cur.swapAlertPct,
+      customReportOrigin: originRes?.ok ? originRes.value : cur.customReportOrigin,
+    };
+    stmts.push(
+      env.DB.prepare(
+        "INSERT OR REPLACE INTO kv_meta (key, value, updated_at) VALUES ('notify_settings', ?, ?)"
+      ).bind(JSON.stringify(merged), nowSec)
+    );
+    notifyRestored = true;
+  }
+
+  if (stmts.length > 0) {
+    await env.DB.batch(stmts);
+  }
+
+  return Response.json({ ok: true, updated, created, notify_restored: notifyRestored });
 }

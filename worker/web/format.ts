@@ -1,7 +1,16 @@
 import type { ClientServer } from "./types";
 
 export const GB = 1024 ** 3;
+export const GB_DECIMAL = 1_000_000_000;
 export const MB = 1024 ** 2;
+
+export function bytesPerTrafficGB(unitBase?: number): number {
+  return unitBase === 1000 ? GB_DECIMAL : GB;
+}
+
+export function trafficUnitLabel(unitBase?: number): string {
+  return unitBase === 1000 ? "GB" : "GiB";
+}
 
 export function esc(s: unknown): string {
   return String(s ?? "")
@@ -27,9 +36,67 @@ export function shortOsName(os: string): string {
     .replace(/\s+LTS$/i, "");
 }
 
-export function fmtGB(bytes: number): string {
-  const gb = (bytes || 0) / GB;
+export function fmtGB(bytes: number, unitBase = 1024): string {
+  const gb = (bytes || 0) / bytesPerTrafficGB(unitBase);
   return gb >= 100 ? gb.toFixed(1) : gb.toFixed(2);
+}
+
+export function fmtTzOffset(offsetMin?: number): string {
+  const m = typeof offsetMin === "number" && Number.isFinite(offsetMin) ? Math.trunc(offsetMin) : 480;
+  const sign = m >= 0 ? "+" : "-";
+  const abs = Math.abs(m);
+  const h = Math.floor(abs / 60);
+  const rem = abs % 60;
+  return rem === 0 ? `UTC${sign}${h}` : `UTC${sign}${h}:${String(rem).padStart(2, "0")}`;
+}
+
+export function extendDateMonths(currentDateStr: string, months: number): string {
+  let y: number;
+  let m: number;
+  let d: number;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec((currentDateStr || "").trim());
+  if (match) {
+    y = Number(match[1]);
+    m = Number(match[2]);
+    d = Number(match[3]);
+  } else {
+    const nowCn = new Date(Date.now() + 8 * 3600 * 1000);
+    y = nowCn.getUTCFullYear();
+    m = nowCn.getUTCMonth() + 1;
+    d = nowCn.getUTCDate();
+  }
+  const totalMonths = y * 12 + (m - 1) + Math.trunc(months);
+  const targetY = Math.floor(totalMonths / 12);
+  const targetM = (totalMonths % 12) + 1;
+  const maxDay = new Date(Date.UTC(targetY, targetM, 0)).getUTCDate();
+  const targetD = Math.min(d, maxDay);
+  return `${String(targetY).padStart(4, "0")}-${String(targetM).padStart(2, "0")}-${String(targetD).padStart(2, "0")}`;
+}
+
+export function compareSemver(a: string, b: string): number {
+  const parse = (v: string) =>
+    v
+      .replace(/^v/i, "")
+      .split(".")
+      .map((p) => Number.parseInt(p, 10) || 0);
+  const pa = parse(a || "0.0.0");
+  const pb = parse(b || "0.0.0");
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da < db ? -1 : 1;
+  }
+  return 0;
+}
+
+export function describeResourceAlertMask(mask?: number): string[] {
+  const m = mask || 0;
+  const out: string[] = [];
+  if (m & 1) out.push("CPU 持续高载");
+  if (m & 2) out.push("磁盘空间预警");
+  if (m & 4) out.push("Swap 内存压力");
+  return out;
 }
 
 export function fmtRate(bps: number): string {
@@ -88,6 +155,7 @@ export function needsAttention(s: ClientServer): boolean {
   return (
     s.status === "offline" ||
     s.traffic_pct >= 80 ||
+    (s.resource_alert_mask || 0) !== 0 ||
     (s.days_until_expiry !== null && s.days_until_expiry <= 7)
   );
 }

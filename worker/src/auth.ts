@@ -60,12 +60,26 @@ function expandIpv6Hextets(ip: string): string[] | null {
 }
 
 export function normalizeRateLimitIp(rawIp: string): string {
-  const cleaned = (rawIp || "")
-    .trim()
-    .replace(/^\[|\]$/g, "")
-    .split("%")[0]
-    .trim()
-    .toLowerCase();
+  let cleaned = (rawIp || "").trim().toLowerCase();
+  if (!cleaned) return "local";
+
+  // Strip bracketed IPv6 with optional trailing port: "[2001:db8::1]:443" -> "2001:db8::1"
+  if (cleaned.startsWith("[")) {
+    const closeIdx = cleaned.indexOf("]");
+    if (closeIdx > 1) {
+      cleaned = cleaned.slice(1, closeIdx);
+    } else {
+      cleaned = cleaned.replace(/^\[|\]$/g, "");
+    }
+  } else {
+    // Strip trailing port from IPv4:port (e.g. "1.2.3.4:5678" -> "1.2.3.4")
+    const ipv4Port = /^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/.exec(cleaned);
+    if (ipv4Port) {
+      cleaned = ipv4Port[1];
+    }
+  }
+
+  cleaned = cleaned.split("%")[0].trim();
   if (!cleaned) return "local";
   if (!cleaned.includes(":")) return cleaned;
 
@@ -88,6 +102,33 @@ export function normalizeRateLimitIp(rawIp: string): string {
 
   // Group IPv6 clients by /64 prefix so host-ID rotation within a /64 cannot flood or bypass rate limits
   return `${hextets.slice(0, 4).join(":")}::/64`;
+}
+
+export async function readBoundedJson(
+  req: Request,
+  maxBytes = 256 * 1024
+): Promise<{ ok: true; data: unknown } | { ok: false; status: 400 | 413; error: string }> {
+  const clHdr = req.headers.get("Content-Length");
+  if (clHdr) {
+    const cl = Number(clHdr);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      return { ok: false, status: 413, error: "请求体过大，超出安全限制" };
+    }
+  }
+  let text: string;
+  try {
+    text = await req.text();
+  } catch {
+    return { ok: false, status: 400, error: "读取请求体失败" };
+  }
+  if (encoder.encode(text).byteLength > maxBytes) {
+    return { ok: false, status: 413, error: "请求体过大，超出安全限制" };
+  }
+  try {
+    return { ok: true, data: JSON.parse(text) as unknown };
+  } catch {
+    return { ok: false, status: 400, error: "请求体不是合法的 JSON" };
+  }
 }
 
 export function getClientIp(req: Request): string {
