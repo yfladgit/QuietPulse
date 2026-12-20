@@ -1,6 +1,6 @@
 /* =========================================================================
    QuietPulse Zero-Backend Interactive Static Demo Shim
-   Intercepts /api/v1/* in browser memory so the authentic v1.3.0 QuietPulse
+   Intercepts /api/v1/* in browser memory so the authentic v1.4.0 QuietPulse
    dashboard runs with zero servers, zero secrets, and zero external requests.
    ========================================================================= */
 (function initQuietPulseDemo() {

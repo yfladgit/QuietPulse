@@ -1,6 +1,6 @@
 # QuietPulse 部署与运维排障手册（小白 & AI 实施版）
 
-> **适用版本**：QuietPulse Worker `v1.3.0`（D1 Migrations `0001`–`0006`） / Go Agent `v1.3.0`  
+> **适用版本**：QuietPulse Worker `v1.4.0`（D1 Migrations `0001`–`0007`） / Go Agent `v1.4.0`  
 > **适用对象**：零基础运维小白（按步骤复制执行即可） & 接手本项目的 AI Coding Agent（附机器可执行规范、约束红线与验收断言）  
 > **文档范围**：覆盖从 0 到 1 部署、节点接入/升级/轮换/卸载、日常发版与备份回滚、12 类高频故障排查与速查命令。  
 > **安全声明**：本文档不含任何密码、Token、私钥、真实域名或个人邮箱；首次部署前请先执行 `cp worker/wrangler.example.jsonc worker/wrangler.jsonc` 并按实际环境替换其中的 `<YOUR_DOMAIN>` / `<YOUR_D1_DATABASE_ID>`（`worker/wrangler.jsonc` 已被 `.gitignore` 忽略，切勿提交个人生产配置）。
@@ -55,6 +55,7 @@
 | `worker/migrations/0004_optimize_d1_indexes.sql` | 移除 `metrics_raw`/`metrics_hourly` 冗余时间戳二级索引，D1 稳态日写入直降 ~40% |
 | `worker/migrations/0005_drop_unused_events_index.sql` | 移除 `events` 表闲置的 `idx_events_srv_ts` 二级索引，消除事件写入额外写放大 |
 | `worker/migrations/0006_v130_precision_and_alerts.sql` | 新增单节点进制基准、账单时区、独立流量池开关、`cpu_steal_pct` 与持续资源异常状态位 |
+| `worker/migrations/0007_v140_telemetry_mute_and_channels.sql` | 新增 OOM 累计计数、双栈 TCP 计数、多挂载点磁盘、维护静音窗与多通道通知状态 |
 | `worker/src/index.ts` | Worker 路由入口、同源 CSRF 防护、`Cache-Control: no-store` 安全响应头与 `scheduled` Cron 入口 |
 | `worker/src/auth.ts` | HMAC-SHA256 签名 Cookie 鉴权、内存态 IP 登录防爆破限流、生产 fail-closed 保护 |
 | `worker/src/api.ts` | 管理端 REST API（总览、历史曲线、节点增删改排序、Token 轮换、多通道通知配置、Cron 健康度） |
@@ -67,7 +68,7 @@
 | `worker/web/*` | 模块化前端源码（`index.html`、`styles.css`、`types.ts`、`format.ts`、`charts.ts`、`reorder.ts`、`app.ts`、`tsconfig.json`、`_headers`） |
 | `worker/scripts/build-web.mjs` | 使用 esbuild 将 `worker/web/*` 构建并复制到 `worker/public/` |
 | `worker/public/releases/` | 同源托管的静态 Agent 二进制（`qp-agent-linux-amd64`/`arm64`、`SHA256SUMS.txt`，已被 `.gitignore` 忽略） |
-| `worker/test/core.test.mjs` | 28 项核心单测与 `node:sqlite` 集成测试（加载全部 6 份迁移 SQL，含 DOM 选择器完整性校验） |
+| `worker/test/core.test.mjs` | 35 项核心单测与 `node:sqlite` 集成测试（加载全部 7 份迁移 SQL，含 Passkey/i18n/POSIX 脚本/DOM 完整性校验） |
 | `agent/cmd/qp-agent/main.go` | Go Agent 主程序（无 Keep-Alive 短连接、多优选 IP 故障切换与 DNS 回退、120–180 点内存缓冲） |
 | `agent/internal/collector/collector.go` | Linux 只读采集器（sysfs 网桥/TUN/`uevent` WireGuard/VXLAN 过滤、对齐 `df` 的磁盘口径、硬件规格） |
 | `agent/deploy/qp-agent.service` | 参考 systemd 最小权限沙箱服务单元文件 |
@@ -158,7 +159,7 @@ npx wrangler d1 create quietpulse-db --location apac
 
 > 将终端输出的 `database_id` 填入 `worker/wrangler.jsonc` 的 `d1_databases[0].database_id`。
 
-3. **对远程与本地 D1 执行全部表结构迁移**（当前包含 `0001_init.sql`–`0006_v130_precision_and_alerts.sql` 共 6 份）：
+3. **对远程与本地 D1 执行全部表结构迁移**（当前包含 `0001_init.sql`–`0007_v140_telemetry_mute_and_channels.sql` 共 7 份）：
 
 ```powershell
 Set-Location "<PROJECT_DIR>\worker"
@@ -167,7 +168,7 @@ pnpm run db:migrate:remote
 pnpm run db:migrate:local
 ```
 
-> **预期结果**：6 份迁移文件状态全部显示 `✅`。
+> **预期结果**：7 份迁移文件状态全部显示 `✅`。
 
 ### 2.4 配置域名、变量与生产 Secret
 

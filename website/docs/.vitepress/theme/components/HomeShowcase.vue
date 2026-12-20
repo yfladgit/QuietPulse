@@ -36,7 +36,7 @@ function setDemoTheme(mode: "dark" | "light") {
     <section aria-labelledby="sec-demo-title">
       <div class="qp-sec-head">
         <span class="qp-sec-eyebrow">ZERO-BACKEND LIVE SANDBOX</span>
-        <h2 id="sec-demo-title">免部署，即刻上手真实 v1.3.0 监控看板</h2>
+        <h2 id="sec-demo-title">免部署，即刻上手真实 v1.4.0 监控看板</h2>
         <p>
           直接复用生产版纯静态前端并在浏览器内存模拟 6 节点 90 天时序数据：
           可自由切换浅/深色、点击卡片体验 24h–90d 交互式 SVG 双曲线、拖拽排序卡片、测试告警流与脱敏 JSON 备份。

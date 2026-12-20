@@ -8,4 +8,4 @@ contact_links:
     about: "覆盖 12 类高频排障（邮件验证、国内优选 IP、流量校准、LXC/Alpine 容器等）。"
   - name: "⚡ 免部署体验零后端交互式在线 Demo"
     url: "https://yfladgit.github.io/QuietPulse/demo/index.html"
-    about: "直接在浏览器内实测 QuietPulse v1.3.0 完整监控看板与 90 天历史双曲线。"
+    about: "直接在浏览器内实测 QuietPulse v1.4.0 完整监控看板与 90 天历史双曲线。"
