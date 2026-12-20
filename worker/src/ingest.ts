@@ -12,6 +12,7 @@ import { dispatchAlert, loadRuntimeNotifySettings } from "./notify";
 import type {
   AgentReportPayload,
   AgentSamplePoint,
+  DiskMountItem,
   Env,
   ServerRow,
   SparkPoint,
@@ -24,6 +25,21 @@ const RES_ALERT_CPU_BIT = 1;
 const RES_ALERT_DISK_BIT = 2;
 const RES_ALERT_SWAP_BIT = 4;
 const MIN_SWAP_BYTES_FOR_ALERT = 128 * 1024 * 1024;
+const CLOCK_SKEW_ALIGN_THRESHOLD_SEC = 300; // Only shift timestamps when host clock deviates >5m from UTC
+
+function sanitizeDiskMounts(raw?: DiskMountItem[]): DiskMountItem[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: DiskMountItem[] = [];
+  for (const item of raw.slice(0, 12)) {
+    if (!item || typeof item !== "object") continue;
+    const p = typeof item.path === "string" ? item.path.trim().slice(0, 64) : "";
+    const total = Math.floor(Number(item.total_bytes) || 0);
+    const used = Math.max(0, Math.min(total, Math.floor(Number(item.used_bytes) || 0)));
+    if (!p || total <= 0) continue;
+    out.push({ path: p, used_bytes: used, total_bytes: total });
+  }
+  return out;
+}
 
 function clampPct(v: number): number {
   if (!Number.isFinite(v)) return 0;
@@ -34,12 +50,13 @@ function formatBytesGB(bytes: number, unitBase?: number | null): string {
   return (bytes / bytesPerTrafficGB(unitBase)).toFixed(2);
 }
 
-function formatDurationSec(sec: number): string {
-  if (sec < 60) return `${sec}秒`;
+function formatDurationSec(sec: number, loc: "zh" | "en" = "zh"): string {
+  if (sec < 60) return loc === "en" ? `${sec}s` : `${sec}秒`;
   const mins = Math.round(sec / 60);
-  if (mins < 60) return `${mins}分钟`;
+  if (mins < 60) return loc === "en" ? `${mins}m` : `${mins}分钟`;
   const h = Math.floor(mins / 60);
   const m = mins % 60;
+  if (loc === "en") return m > 0 ? `${h}h ${m}m` : `${h}h`;
   return m > 0 ? `${h}小时${m}分钟` : `${h}小时`;
 }
 
@@ -165,7 +182,8 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
             ? Math.max(0, nowSec - server.last_seen_at)
             : 0;
       const durText = formatDurationSec(offlineDurationSec);
-      const shouldNotifyRecovery = Number(server.offline_notified || 0) === 1;
+      const isMuted = Number(server.muted_until || 0) > nowSec;
+      const shouldNotifyRecovery = Number(server.offline_notified || 0) === 1 && !isMuted;
 
       await env.DB.prepare(
         `UPDATE servers
@@ -179,13 +197,23 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       let notifyChannel = "";
       let detailMsg = "收到有效重复心跳，状态跃迁 offline → online（节点已恢复可达）。";
       if (shouldNotifyRecovery) {
+        const cfgLoc = (await loadRuntimeNotifySettings(env)).alertLocale === "en" ? "en" : "zh";
+        const locDur = formatDurationSec(offlineDurationSec, cfgLoc);
         const alertRes = await dispatchAlert(env, {
           serverId: server.id,
           serverName: server.name,
           severity: "ok",
-          subject: `[恢复] ${server.name} 已恢复在线 (历时 ${durText})`,
-          summary: "节点已恢复正常心跳通信",
-          details: [`离线持续时长: ${durText}`],
+          subject:
+            cfgLoc === "en"
+              ? `[Recovered] ${server.name} is back online (after ${locDur})`
+              : `[恢复] ${server.name} 已恢复在线 (历时 ${durText})`,
+          summary:
+            cfgLoc === "en"
+              ? "Heartbeat reporting has recovered to normal"
+              : "节点已恢复正常心跳通信",
+          details: [
+            cfgLoc === "en" ? `Offline duration: ${locDur}` : `离线持续时长: ${durText}`,
+          ],
           occurredAtSec: nowSec,
         });
         notifyChannel = alertRes.channel;
@@ -202,6 +230,8 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
           console.error(`[QuietPulse Alert Error][recovery][${server.id}]`, alertRes.error);
           detailMsg += `（投递失败原因: ${alertRes.error || "未知错误"}）`;
         }
+      } else if (isMuted) {
+        detailMsg += "（处于节点维护静音期，恢复事件静默归档）";
       } else {
         detailMsg += "（离线告警未发出或处于冷却期，恢复事件静默归档）";
       }
@@ -236,9 +266,10 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     });
   }
 
-  // Normalize skewed VPS clocks onto Worker UTC for charts/billing while keeping raw `last_sample_ts` for dedup
+  // Normalize skewed VPS clocks (>5m off UTC) onto Worker UTC for charts/billing while keeping raw `last_sample_ts` for dedup
   const latestRawTs = fresh[fresh.length - 1].ts;
-  const clockShiftSec = Math.abs(nowSec - latestRawTs) > 90 ? nowSec - latestRawTs : 0;
+  const clockShiftSec =
+    Math.abs(nowSec - latestRawTs) > CLOCK_SKEW_ALIGN_THRESHOLD_SEC ? nowSec - latestRawTs : 0;
 
   let curBootId = server.boot_id;
   let curRawRx = server.last_raw_rx_bytes;
@@ -246,6 +277,11 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   let curLastSampleTs = dedupCursor;
   let curUptimeSec = serverUptime;
   let curDetectedNic = (server.detected_nic || "").trim();
+  let curOomKills =
+    typeof server.oom_kills === "number" && Number.isFinite(server.oom_kills)
+      ? Math.floor(server.oom_kills)
+      : -1;
+  let oomDeltaCount = 0;
 
   let cycleKey = server.current_cycle_key;
   let cycleRx = server.cycle_rx_bytes;
@@ -348,6 +384,16 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       curRawTx = Math.max(0, Math.floor(pt.tx_total_bytes || 0));
       curLastSampleTs = sampleRawTs;
       if (sampleUptimeSec > 0) curUptimeSec = sampleUptimeSec;
+
+      if (pt.oom_kills !== undefined && Number.isFinite(pt.oom_kills) && pt.oom_kills >= 0) {
+        const sampleOom = Math.floor(pt.oom_kills);
+        if (delta.rebooted || delta.firstBaseline || curOomKills < 0 || sampleOom < curOomKills) {
+          curOomKills = sampleOom;
+        } else if (sampleOom > curOomKills) {
+          oomDeltaCount += sampleOom - curOomKills;
+          curOomKills = sampleOom;
+        }
+      }
     }
 
     const cpuPct = clampPct(pt.cpu_pct);
@@ -361,7 +407,12 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
 
     const diskTotal = Math.max(1, Math.floor(pt.disk_total_bytes || 1));
     const diskUsed = Math.max(0, Math.min(diskTotal, Math.floor(pt.disk_used_bytes || 0)));
-    const diskPct = clampPct((diskUsed / diskTotal) * 100);
+    let diskPct = clampPct((diskUsed / diskTotal) * 100);
+    const ptMounts = sanitizeDiskMounts(pt.disk_mounts);
+    for (const m of ptMounts) {
+      const mPct = clampPct((m.used_bytes / m.total_bytes) * 100);
+      if (mPct > diskPct) diskPct = mPct;
+    }
 
     const load1Val = Math.max(0, Math.round((pt.load_1 || 0) * 100) / 100);
     const existingRaw = rawRowByTs.get(alignedTs);
@@ -458,11 +509,12 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     60,
     (Number.isFinite(parsedCooldownMin) && parsedCooldownMin > 0 ? parsedCooldownMin : 30) * 60
   );
-  const inRetryCooldown =
-    (server.last_alert_at || 0) > 0 && nowSec - server.last_alert_at < cooldownSec;
+  const isMuted = Number(server.muted_until || 0) > nowSec;
+  // Decoupled channel failure retry backoff (`notify_retry_at`): offline flapping (`last_alert_at`) never blinds Traffic/Resource alerts
+  const inRetryCooldown = Number(server.notify_retry_at || 0) > nowSec;
   let triggeredTrafficThreshold: 80 | 95 | null = null;
 
-  if (!inRetryCooldown) {
+  if (!isMuted && !inRetryCooldown) {
     if (quotaPct >= 95 && trafficAlertLevel < 95) {
       triggeredTrafficThreshold = 95;
     } else if (quotaPct >= 80 && trafficAlertLevel < 80) {
@@ -473,11 +525,32 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   // Evaluate sustained resource anomaly candidates (zero extra D1 reads on healthy heartbeats!)
   const latestSwapTotal = Math.max(0, Math.floor(latest.swap_total_bytes || 0));
   const latestCpuStealPct = clampPct(latest.cpu_steal_pct ?? 0);
+  const latestMounts = sanitizeDiskMounts(latest.disk_mounts);
+  let hottestMount: { path: string; pct: number; used: number; total: number } | null = null;
+  for (const m of latestMounts) {
+    const mPct = clampPct((m.used_bytes / m.total_bytes) * 100);
+    if (!hottestMount || mPct > hottestMount.pct) {
+      hottestMount = { path: m.path, pct: mPct, used: m.used_bytes, total: m.total_bytes };
+    }
+  }
+  const latestTcpInuse =
+    latest.tcp_inuse !== undefined && Number.isFinite(latest.tcp_inuse) && latest.tcp_inuse >= 0
+      ? Math.floor(latest.tcp_inuse)
+      : Math.max(0, Math.floor(server.tcp_inuse || 0));
+  const latestTcpTw =
+    latest.tcp_tw !== undefined && Number.isFinite(latest.tcp_tw) && latest.tcp_tw >= 0
+      ? Math.floor(latest.tcp_tw)
+      : Math.max(0, Math.floor(server.tcp_tw || 0));
+  const latestTcpOrphan =
+    latest.tcp_orphan !== undefined && Number.isFinite(latest.tcp_orphan) && latest.tcp_orphan >= 0
+      ? Math.floor(latest.tcp_orphan)
+      : Math.max(0, Math.floor(server.tcp_orphan || 0));
+
   let nextCpuHighStreak = Math.max(0, Math.floor(server.cpu_high_streak || 0));
-  let curResourceMask = Math.max(0, Math.floor(server.resource_alert_mask || 0));
+  const curResourceMask = Math.max(0, Math.floor(server.resource_alert_mask || 0));
 
   interface PendingResourceAlert {
-    bit: number;
+    bit: number; // 0 for stateless edge events like OOM kill
     isRecovery: boolean;
     severity: "warn" | "critical" | "ok";
     subject: string;
@@ -489,6 +562,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   const pendingResourceAlerts: PendingResourceAlert[] = [];
 
   const needsResourceCheck =
+    oomDeltaCount > 0 ||
     latestRaw.cpuPct >= 50 ||
     latestRaw.diskPct >= 60 ||
     (latestSwapTotal >= MIN_SWAP_BYTES_FOR_ALERT && latestRaw.swapPct >= 50) ||
@@ -497,6 +571,35 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
 
   if (needsResourceCheck) {
     const notifyCfg = await loadRuntimeNotifySettings(env);
+    const isEn = notifyCfg.alertLocale === "en";
+    // Always record kernel/cgroup OOM kill events; external push honors resourceAlertsEnabled & maintenance mute
+    if (oomDeltaCount > 0) {
+      pendingResourceAlerts.push({
+        bit: 0,
+        isRecovery: false,
+        severity: "critical",
+        subject: isEn
+          ? `[OOM Kill] ${server.name} recorded ${oomDeltaCount} kernel OOM kill(s)`
+          : `[OOM 杀进程告警] ${server.name} 发生 ${oomDeltaCount} 次内核 OOM Kill`,
+        summary: isEn
+          ? `Host or container kernel OOM Killer terminated process(es) (+${oomDeltaCount} new, ${curOomKills} total)`
+          : `宿主机或容器内核 OOM Killer 刚刚强制终止了进程（新增 ${oomDeltaCount} 次，累计 ${curOomKills} 次）`,
+        title: `检测到内核 OOM Kill (+${oomDeltaCount} 次)`,
+        detail: `同一次启动周期内 oom_kill 计数器新增 ${oomDeltaCount} 次（当前累计 ${curOomKills} 次，上报时内存 ${latestRaw.memPct}% / Swap ${latestRaw.swapPct}%）。`,
+        details: isEn
+          ? [
+              `New OOM kills: +${oomDeltaCount} (${curOomKills} total this boot)`,
+              `Current RAM / Swap: ${latestRaw.memPct}% / ${latestRaw.swapPct}%`,
+              `Inspect command: dmesg -T | grep -i -E 'killed process|out of memory'`,
+            ]
+          : [
+              `本次新增 OOM Kill: ${oomDeltaCount} 次 (累计 ${curOomKills} 次)`,
+              `当前内存 / Swap: ${latestRaw.memPct}% / ${latestRaw.swapPct}%`,
+              `排查命令: dmesg -T | grep -i -E 'killed process|out of memory'`,
+            ],
+      });
+    }
+
     if (notifyCfg.resourceAlertsEnabled) {
       const cpuThresh = notifyCfg.cpuAlertPct;
       const diskThresh = notifyCfg.diskAlertPct;
@@ -517,20 +620,30 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
 
       // 1. Sustained high CPU (anti-cryptominer / runaway process)
       const cpuActive = (curResourceMask & RES_ALERT_CPU_BIT) !== 0;
-      if (!cpuActive && nextCpuHighStreak >= reqCpuTicks && !inRetryCooldown) {
+      if (!cpuActive && nextCpuHighStreak >= reqCpuTicks && !isMuted && !inRetryCooldown) {
         pendingResourceAlerts.push({
           bit: RES_ALERT_CPU_BIT,
           isRecovery: false,
           severity: "critical",
-          subject: `[高负载预警] ${server.name} CPU 持续 ≥ ${cpuThresh}% (${latestRaw.cpuPct}%)`,
-          summary: `CPU 已连续 ${nextCpuHighStreak} 次采样处于高负载状态（阈值 ${cpuThresh}% / ${notifyCfg.cpuAlertMinutes} 分钟），请排查异常进程或挖矿风险`,
+          subject: isEn
+            ? `[High CPU] ${server.name} sustained CPU >= ${cpuThresh}% (${latestRaw.cpuPct}%)`
+            : `[高负载预警] ${server.name} CPU 持续 ≥ ${cpuThresh}% (${latestRaw.cpuPct}%)`,
+          summary: isEn
+            ? `CPU exceeded ${cpuThresh}% for ${nextCpuHighStreak} consecutive samples (${notifyCfg.cpuAlertMinutes}m threshold)`
+            : `CPU 已连续 ${nextCpuHighStreak} 次采样处于高负载状态（阈值 ${cpuThresh}% / ${notifyCfg.cpuAlertMinutes} 分钟），请排查异常进程或挖矿风险`,
           title: `CPU 持续高负载预警 (${latestRaw.cpuPct}%)`,
           detail: `CPU 连续 ${nextCpuHighStreak} 次采样 ≥ ${cpuThresh}%（当前 ${latestRaw.cpuPct}%，Load1 ${latestRaw.load1}${latestCpuStealPct > 0 ? `，Steal ${latestCpuStealPct}%` : ""}）。`,
-          details: [
-            `当前 CPU: ${latestRaw.cpuPct}%${latestCpuStealPct > 0 ? ` (Steal ${latestCpuStealPct}%)` : ""}`,
-            `平均负载: Load1 ${latestRaw.load1} / Load5 ${Math.round((latest.load_5 || 0) * 100) / 100}`,
-            `持续次数: 连续 ${nextCpuHighStreak} 次上报超过 ${cpuThresh}% 阈值`,
-          ],
+          details: isEn
+            ? [
+                `Current CPU: ${latestRaw.cpuPct}%${latestCpuStealPct > 0 ? ` (Steal ${latestCpuStealPct}%)` : ""}`,
+                `Load Avg: Load1 ${latestRaw.load1} / Load5 ${Math.round((latest.load_5 || 0) * 100) / 100}`,
+                `Sustained samples: ${nextCpuHighStreak} consecutive reports >= ${cpuThresh}%`,
+              ]
+            : [
+                `当前 CPU: ${latestRaw.cpuPct}%${latestCpuStealPct > 0 ? ` (Steal ${latestCpuStealPct}%)` : ""}`,
+                `平均负载: Load1 ${latestRaw.load1} / Load5 ${Math.round((latest.load_5 || 0) * 100) / 100}`,
+                `持续次数: 连续 ${nextCpuHighStreak} 次上报超过 ${cpuThresh}% 阈值`,
+              ],
         });
       } else if (cpuActive && latestRaw.cpuPct <= Math.max(0, cpuThresh - 15)) {
         nextCpuHighStreak = 0;
@@ -538,40 +651,65 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
           bit: RES_ALERT_CPU_BIT,
           isRecovery: true,
           severity: "ok",
-          subject: `[负载恢复] ${server.name} CPU 占用已回落至 ${latestRaw.cpuPct}%`,
-          summary: `CPU 已回落至安全水位以下（当前 ${latestRaw.cpuPct}%）`,
+          subject: isEn
+            ? `[CPU Recovered] ${server.name} CPU dropped back to ${latestRaw.cpuPct}%`
+            : `[负载恢复] ${server.name} CPU 占用已回落至 ${latestRaw.cpuPct}%`,
+          summary: isEn
+            ? `CPU returned below safe threshold (current ${latestRaw.cpuPct}%)`
+            : `CPU 已回落至安全水位以下（当前 ${latestRaw.cpuPct}%）`,
           title: `CPU 负载恢复正常 (${latestRaw.cpuPct}%)`,
           detail: `CPU 占用率已回落至 ${latestRaw.cpuPct}%（Load1 ${latestRaw.load1}），高负载状态解除。`,
-          details: [`当前 CPU: ${latestRaw.cpuPct}%`, `平均负载: Load1 ${latestRaw.load1}`],
+          details: isEn
+            ? [`Current CPU: ${latestRaw.cpuPct}%`, `Load1: ${latestRaw.load1}`]
+            : [`当前 CPU: ${latestRaw.cpuPct}%`, `平均负载: Load1 ${latestRaw.load1}`],
         });
       }
 
-      // 2. Disk near-full warning
+      // 2. Disk near-full warning (tracks tightest mount when multi-mount QP_DISK_PATH is configured)
       const diskActive = (curResourceMask & RES_ALERT_DISK_BIT) !== 0;
-      if (!diskActive && latestRaw.diskPct >= diskThresh && !inRetryCooldown) {
+      const mountLabel = hottestMount ? `挂载点 ${hottestMount.path} ` : "文件系统";
+      const mountLabelEn = hottestMount ? `Mount ${hottestMount.path}` : "Filesystem";
+      const mountUsedBytes = hottestMount ? hottestMount.used : latest.disk_used_bytes || 0;
+      const mountTotalBytes = hottestMount ? hottestMount.total : latest.disk_total_bytes || 0;
+      if (!diskActive && latestRaw.diskPct >= diskThresh && !isMuted && !inRetryCooldown) {
         pendingResourceAlerts.push({
           bit: RES_ALERT_DISK_BIT,
           isRecovery: false,
           severity: latestRaw.diskPct >= 95 ? "critical" : "warn",
-          subject: `[磁盘预警] ${server.name} 磁盘使用率已达 ${latestRaw.diskPct}%`,
-          summary: `根文件系统占用跨过 ${diskThresh}% 预警线（防日志写满致服务异常）`,
-          title: `磁盘空间预警 (${latestRaw.diskPct}%)`,
-          detail: `磁盘使用率达到 ${latestRaw.diskPct}%（阈值 ${diskThresh}%），建议及时清理日志或无用镜像。`,
-          details: [
-            `磁盘使用率: ${latestRaw.diskPct}% (阈值 ${diskThresh}%)`,
-            `已用/可用池: ${formatBytesGB(latest.disk_used_bytes || 0, 1024)} / ${formatBytesGB(latest.disk_total_bytes || 0, 1024)} GiB`,
-          ],
+          subject: isEn
+            ? `[Disk Alert] ${server.name} ${mountLabelEn} usage reached ${latestRaw.diskPct}%`
+            : `[磁盘预警] ${server.name} ${mountLabel}使用率已达 ${latestRaw.diskPct}%`,
+          summary: isEn
+            ? `${mountLabelEn} crossed ${diskThresh}% warning threshold`
+            : `${mountLabel}占用跨过 ${diskThresh}% 预警线（防日志写满致服务异常）`,
+          title: `磁盘空间预警 (${hottestMount ? `${hottestMount.path} ` : ""}${latestRaw.diskPct}%)`,
+          detail: `${mountLabel}使用率达到 ${latestRaw.diskPct}%（阈值 ${diskThresh}%），建议及时清理日志或无用镜像。`,
+          details: isEn
+            ? [
+                `${mountLabelEn} usage: ${latestRaw.diskPct}% (threshold ${diskThresh}%)`,
+                `Used / Usable pool: ${formatBytesGB(mountUsedBytes, 1024)} / ${formatBytesGB(mountTotalBytes, 1024)} GiB`,
+              ]
+            : [
+                `${mountLabel}使用率: ${latestRaw.diskPct}% (阈值 ${diskThresh}%)`,
+                `已用/可用池: ${formatBytesGB(mountUsedBytes, 1024)} / ${formatBytesGB(mountTotalBytes, 1024)} GiB`,
+              ],
         });
       } else if (diskActive && latestRaw.diskPct <= Math.max(0, diskThresh - 8)) {
         pendingResourceAlerts.push({
           bit: RES_ALERT_DISK_BIT,
           isRecovery: true,
           severity: "ok",
-          subject: `[磁盘恢复] ${server.name} 磁盘使用率已回落至 ${latestRaw.diskPct}%`,
-          summary: `磁盘空间已释放回安全水位（当前 ${latestRaw.diskPct}%）`,
+          subject: isEn
+            ? `[Disk Recovered] ${server.name} disk usage dropped to ${latestRaw.diskPct}%`
+            : `[磁盘恢复] ${server.name} 磁盘使用率已回落至 ${latestRaw.diskPct}%`,
+          summary: isEn
+            ? `Disk space recovered below safe threshold (${latestRaw.diskPct}%)`
+            : `磁盘空间已释放回安全水位（当前 ${latestRaw.diskPct}%）`,
           title: `磁盘空间恢复正常 (${latestRaw.diskPct}%)`,
-          detail: `磁盘使用率已降至 ${latestRaw.diskPct}%，磁盘预警状态解除。`,
-          details: [`当前磁盘使用率: ${latestRaw.diskPct}%`],
+          detail: `磁盘最高使用率已降至 ${latestRaw.diskPct}%，磁盘预警状态解除。`,
+          details: isEn
+            ? [`Current disk usage: ${latestRaw.diskPct}%`]
+            : [`当前磁盘使用率: ${latestRaw.diskPct}%`],
         });
       }
 
@@ -582,21 +720,32 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         latestSwapTotal >= MIN_SWAP_BYTES_FOR_ALERT &&
         latestRaw.memPct >= 80 &&
         latestRaw.swapPct >= swapThresh &&
+        !isMuted &&
         !inRetryCooldown
       ) {
         pendingResourceAlerts.push({
           bit: RES_ALERT_SWAP_BIT,
           isRecovery: false,
           severity: "warn",
-          subject: `[内存/Swap 预警] ${server.name} 内存 ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`,
-          summary: `物理内存与 Swap 同时处于高占用状态（OOM 风险）`,
+          subject: isEn
+            ? `[RAM/Swap Pressure] ${server.name} RAM ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`
+            : `[内存/Swap 预警] ${server.name} 内存 ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`,
+          summary: isEn
+            ? `Both physical RAM and Swap are under heavy pressure (OOM risk)`
+            : `物理内存与 Swap 同时处于高占用状态（OOM 风险）`,
           title: `内存与 Swap 高压预警 (Swap ${latestRaw.swapPct}%)`,
           detail: `物理内存已用 ${latestRaw.memPct}% 且 Swap 已用 ${latestRaw.swapPct}%（阈值 ${swapThresh}%），存在 OOM Killer 杀进程风险。`,
-          details: [
-            `物理内存: ${latestRaw.memPct}%`,
-            `Swap 占用: ${latestRaw.swapPct}% (阈值 ${swapThresh}%)`,
-            `平均负载: Load1 ${latestRaw.load1}`,
-          ],
+          details: isEn
+            ? [
+                `Physical RAM: ${latestRaw.memPct}%`,
+                `Swap usage: ${latestRaw.swapPct}% (threshold ${swapThresh}%)`,
+                `Load1: ${latestRaw.load1}`,
+              ]
+            : [
+                `物理内存: ${latestRaw.memPct}%`,
+                `Swap 占用: ${latestRaw.swapPct}% (阈值 ${swapThresh}%)`,
+                `平均负载: Load1 ${latestRaw.load1}`,
+              ],
         });
       } else if (
         swapActive &&
@@ -606,11 +755,17 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
           bit: RES_ALERT_SWAP_BIT,
           isRecovery: true,
           severity: "ok",
-          subject: `[内存/Swap 恢复] ${server.name} 内存与 Swap 压力已缓解`,
-          summary: `内存 ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`,
+          subject: isEn
+            ? `[RAM/Swap Recovered] ${server.name} memory pressure relieved`
+            : `[内存/Swap 恢复] ${server.name} 内存与 Swap 压力已缓解`,
+          summary: isEn
+            ? `RAM ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`
+            : `内存 ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`,
           title: `内存与 Swap 压力缓解`,
           detail: `当前物理内存 ${latestRaw.memPct}%、Swap ${latestRaw.swapPct}%，高压预警解除。`,
-          details: [`物理内存: ${latestRaw.memPct}%`, `Swap 占用: ${latestRaw.swapPct}%`],
+          details: isEn
+            ? [`Physical RAM: ${latestRaw.memPct}%`, `Swap usage: ${latestRaw.swapPct}%`]
+            : [`物理内存: ${latestRaw.memPct}%`, `Swap 占用: ${latestRaw.swapPct}%`],
         });
       }
     } else {
@@ -648,6 +803,11 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         swap_total_bytes = ?,
         disk_used_bytes = ?,
         disk_total_bytes = ?,
+        disk_mounts_json = ?,
+        oom_kills = ?,
+        tcp_inuse = ?,
+        tcp_tw = ?,
+        tcp_orphan = ?,
         rx_rate_bps = ?,
         tx_rate_bps = ?,
         last_raw_rx_bytes = ?,
@@ -693,6 +853,11 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       Math.max(0, Math.floor(latest.swap_total_bytes || 0)),
       Math.max(0, Math.floor(latest.disk_used_bytes || 0)),
       Math.max(0, Math.floor(latest.disk_total_bytes || 0)),
+      JSON.stringify(latestMounts),
+      curOomKills,
+      latestTcpInuse,
+      latestTcpTw,
+      latestTcpOrphan,
       latestRaw.rxRate,
       latestRaw.txRate,
       curRawRx,
@@ -764,24 +929,39 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   // Edge-triggered external notifications (Recovery & Monthly Quota Thresholds)
   if (wasOffline) {
     const durText = formatDurationSec(offlineDurationSec);
-    // Only dispatch recovery email if an offline alert was actually delivered (prevents recovery spam during cooldown/flapping)
-    const shouldNotifyRecovery = Number(server.offline_notified || 0) === 1;
+    // Only dispatch recovery alert if an offline alert was actually delivered AND node is not muted
+    const shouldNotifyRecovery = Number(server.offline_notified || 0) === 1 && !isMuted;
     let notifiedFlag = 0;
     let notifyChannel = "";
     let detailMsg = `状态跃迁 offline → online，批量补传缓存采样 ${fresh.length} 条，流量已连续累加。`;
 
     if (shouldNotifyRecovery) {
+      const cfgLoc = (await loadRuntimeNotifySettings(env)).alertLocale === "en" ? "en" : "zh";
+      const locDur = formatDurationSec(offlineDurationSec, cfgLoc);
       const alertRes = await dispatchAlert(env, {
         serverId: server.id,
         serverName: server.name,
         severity: "ok",
-        subject: `[恢复] ${server.name} 已恢复在线 (历时 ${durText})`,
-        summary: `节点已恢复正常心跳，期间缓存补传 ${fresh.length} 条采样`,
-        details: [
-          `离线持续时长: ${durText}`,
-          `本次补传采样: ${fresh.length} 条`,
-          `当前负载: CPU ${latestRaw.cpuPct}% / 内存 ${latestRaw.memPct}%`,
-        ],
+        subject:
+          cfgLoc === "en"
+            ? `[Recovered] ${server.name} is back online (after ${locDur})`
+            : `[恢复] ${server.name} 已恢复在线 (历时 ${durText})`,
+        summary:
+          cfgLoc === "en"
+            ? `Heartbeat recovered; backfilled ${fresh.length} buffered sample(s)`
+            : `节点已恢复正常心跳，期间缓存补传 ${fresh.length} 条采样`,
+        details:
+          cfgLoc === "en"
+            ? [
+                `Offline duration: ${locDur}`,
+                `Backfilled samples: ${fresh.length}`,
+                `Current load: CPU ${latestRaw.cpuPct}% / RAM ${latestRaw.memPct}%`,
+              ]
+            : [
+                `离线持续时长: ${durText}`,
+                `本次补传采样: ${fresh.length} 条`,
+                `当前负载: CPU ${latestRaw.cpuPct}% / 内存 ${latestRaw.memPct}%`,
+              ],
         occurredAtSec: nowSec,
       });
       notifyChannel = alertRes.channel;
@@ -798,6 +978,8 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         console.error(`[QuietPulse Alert Error][recovery][${server.id}]`, alertRes.error);
         detailMsg += `（投递失败原因: ${alertRes.error || "未知错误"}）`;
       }
+    } else if (isMuted) {
+      detailMsg += "（处于节点维护静音期，恢复事件静默归档）";
     } else {
       detailMsg += "（离线告警未发出或处于冷却期，恢复事件静默归档）";
     }
@@ -823,18 +1005,32 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     const pctStr = quotaPct.toFixed(1);
     const leftDays = daysUntilNextReset(nowSec, server.billing_reset_day, tzOffsetMin);
     const sev = triggeredTrafficThreshold >= 95 ? "critical" : "warn";
+    const cfgLoc = (await loadRuntimeNotifySettings(env)).alertLocale === "en" ? "en" : "zh";
 
     const alertRes = await dispatchAlert(env, {
       serverId: server.id,
       serverName: server.name,
       severity: sev,
-      subject: `[流量预警 ${triggeredTrafficThreshold}%] ${server.name} 本月已用 ${usedGB}/${server.monthly_quota_gb} ${unitGbLabel}`,
-      summary: `当月计费流量已达 ${pctStr}%（跨过 ${triggeredTrafficThreshold}% 预警线）`,
-      details: [
-        `已用计费流量: ${usedGB} ${unitGbLabel} / ${server.monthly_quota_gb} ${unitGbLabel} (${pctStr}%)`,
-        `下行 RX: ${formatBytesGB(cycleRx, unitBase)} ${unitGbLabel} | 上行 TX: ${formatBytesGB(cycleTx, unitBase)} ${unitGbLabel}`,
-        `计费口径: ${server.billing_mode} | 距离下次重置 (${server.billing_reset_day}日): ${leftDays} 天`,
-      ],
+      subject:
+        cfgLoc === "en"
+          ? `[Traffic ${triggeredTrafficThreshold}%] ${server.name} used ${usedGB}/${server.monthly_quota_gb} ${unitGbLabel}`
+          : `[流量预警 ${triggeredTrafficThreshold}%] ${server.name} 本月已用 ${usedGB}/${server.monthly_quota_gb} ${unitGbLabel}`,
+      summary:
+        cfgLoc === "en"
+          ? `Monthly billable traffic reached ${pctStr}% (crossed ${triggeredTrafficThreshold}% threshold)`
+          : `当月计费流量已达 ${pctStr}%（跨过 ${triggeredTrafficThreshold}% 预警线）`,
+      details:
+        cfgLoc === "en"
+          ? [
+              `Billable used: ${usedGB} ${unitGbLabel} / ${server.monthly_quota_gb} ${unitGbLabel} (${pctStr}%)`,
+              `Inbound RX: ${formatBytesGB(cycleRx, unitBase)} ${unitGbLabel} | Outbound TX: ${formatBytesGB(cycleTx, unitBase)} ${unitGbLabel}`,
+              `Billing mode: ${server.billing_mode} | Next reset (day ${server.billing_reset_day}): in ${leftDays}d`,
+            ]
+          : [
+              `已用计费流量: ${usedGB} ${unitGbLabel} / ${server.monthly_quota_gb} ${unitGbLabel} (${pctStr}%)`,
+              `下行 RX: ${formatBytesGB(cycleRx, unitBase)} ${unitGbLabel} | 上行 TX: ${formatBytesGB(cycleTx, unitBase)} ${unitGbLabel}`,
+              `计费口径: ${server.billing_mode} | 距离下次重置 (${server.billing_reset_day}日): ${leftDays} 天`,
+            ],
       occurredAtSec: nowSec,
     });
 
@@ -871,55 +1067,74 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     if (alertRes.sent || isDisabled) {
       postTrafficStmts.push(
         env.DB.prepare(
-          `UPDATE servers SET traffic_alert_level = ?, updated_at = ? WHERE id = ? AND current_cycle_key = ?`
+          `UPDATE servers SET traffic_alert_level = ?, notify_retry_at = 0, updated_at = ? WHERE id = ? AND current_cycle_key = ?`
         ).bind(triggeredTrafficThreshold, nowSec, server.id, cycleKey)
       );
     } else {
-      // Hold off retry for `cooldownSec` to prevent per-minute provider spam while guaranteeing retry on recovery
+      // Hold off channel retry via `notify_retry_at` without touching `last_alert_at` (offline flapping cooldown)
       postTrafficStmts.push(
         env.DB.prepare(
-          `UPDATE servers SET last_alert_at = ?, updated_at = ? WHERE id = ?`
-        ).bind(nowSec, nowSec, server.id)
+          `UPDATE servers SET notify_retry_at = ?, updated_at = ? WHERE id = ?`
+        ).bind(nowSec + cooldownSec, nowSec, server.id)
       );
     }
 
     await env.DB.batch(postTrafficStmts);
   }
 
-  // Dispatch edge-triggered sustained resource anomaly alerts / recoveries
+  // Dispatch edge-triggered sustained resource anomaly & OOM alerts / recoveries
   if (pendingResourceAlerts.length > 0) {
     const resStmts: D1PreparedStatement[] = [];
     let updatedMask = curResourceMask;
     let anyDeliveryFailed = false;
+    const notifyCfgForOom = await loadRuntimeNotifySettings(env);
 
     for (const item of pendingResourceAlerts) {
-      const alertRes = await dispatchAlert(env, {
-        serverId: server.id,
-        serverName: server.name,
-        severity: item.severity,
-        subject: item.subject,
-        summary: item.summary,
-        details: item.details,
-        occurredAtSec: nowSec,
-      });
-
-      const isDisabled = alertRes.channel === "disabled";
-      const notifiedFlag = alertRes.sent ? 1 : isDisabled ? 0 : -1;
+      const shouldPush = !isMuted && (item.bit !== 0 || notifyCfgForOom.resourceAlertsEnabled);
+      let notifiedFlag = 0;
+      let notifyChannel = "";
       let detailMsg = item.detail;
-      if (isDisabled) {
-        detailMsg += "（全局告警推送已关闭，静默归档）";
-      } else if (alertRes.sent) {
-        if (alertRes.error) {
-          detailMsg += `（${alertRes.error}）`;
+
+      if (!shouldPush) {
+        if (isMuted) {
+          detailMsg += "（处于节点维护静音期，事件已静默归档）";
+          if (item.isRecovery && item.bit !== 0) {
+            updatedMask = updatedMask & ~item.bit;
+          }
+        } else {
+          detailMsg += "（资源异常推送未启用，事件已静默记录）";
         }
       } else {
-        anyDeliveryFailed = true;
-        console.error(`[QuietPulse Alert Error][resource][${server.id}]`, alertRes.error);
-        detailMsg += `（投递失败原因: ${alertRes.error || "未知错误"}；将在冷却后自动重试）`;
-      }
+        const alertRes = await dispatchAlert(env, {
+          serverId: server.id,
+          serverName: server.name,
+          severity: item.severity,
+          subject: item.subject,
+          summary: item.summary,
+          details: item.details,
+          occurredAtSec: nowSec,
+        });
 
-      if (alertRes.sent || isDisabled) {
-        updatedMask = item.isRecovery ? updatedMask & ~item.bit : updatedMask | item.bit;
+        notifyChannel = alertRes.channel;
+        const isDisabled = alertRes.channel === "disabled";
+        notifiedFlag = alertRes.sent ? 1 : isDisabled ? 0 : -1;
+        if (isDisabled) {
+          detailMsg += "（全局告警推送已关闭，静默归档）";
+        } else if (alertRes.sent) {
+          if (alertRes.error) {
+            detailMsg += `（${alertRes.error}）`;
+          }
+        } else {
+          if (item.bit !== 0) {
+            anyDeliveryFailed = true;
+          }
+          console.error(`[QuietPulse Alert Error][resource][${server.id}]`, alertRes.error);
+          detailMsg += `（投递失败原因: ${alertRes.error || "未知错误"}${item.bit !== 0 ? "；将在冷却后自动重试" : ""}）`;
+        }
+
+        if (item.bit !== 0 && (alertRes.sent || isDisabled)) {
+          updatedMask = item.isRecovery ? updatedMask & ~item.bit : updatedMask | item.bit;
+        }
       }
 
       resStmts.push(
@@ -934,7 +1149,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
           item.title,
           detailMsg,
           notifiedFlag,
-          alertRes.channel
+          notifyChannel
         )
       );
     }
@@ -949,8 +1164,14 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     if (anyDeliveryFailed) {
       resStmts.push(
         env.DB.prepare(
-          `UPDATE servers SET last_alert_at = ?, updated_at = ? WHERE id = ?`
-        ).bind(nowSec, nowSec, server.id)
+          `UPDATE servers SET notify_retry_at = ?, updated_at = ? WHERE id = ?`
+        ).bind(nowSec + cooldownSec, nowSec, server.id)
+      );
+    } else if (!isMuted && Number(server.notify_retry_at || 0) > 0) {
+      resStmts.push(
+        env.DB.prepare(
+          `UPDATE servers SET notify_retry_at = 0, updated_at = ? WHERE id = ?`
+        ).bind(nowSec, server.id)
       );
     }
     await env.DB.batch(resStmts);

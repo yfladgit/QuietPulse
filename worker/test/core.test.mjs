@@ -17,12 +17,15 @@ await build({
     resolve(root, "src/index.ts"),
     resolve(root, "src/billing.ts"),
     resolve(root, "src/auth.ts"),
+    resolve(root, "src/passkey.ts"),
     resolve(root, "src/notify.ts"),
     resolve(root, "src/enroll.ts"),
     resolve(root, "src/api.ts"),
     resolve(root, "src/ingest.ts"),
     resolve(root, "src/cron.ts"),
     resolve(root, "src/installer.ts"),
+    resolve(root, "web/format.ts"),
+    resolve(root, "web/i18n.ts"),
   ],
   outdir: tmp,
   bundle: true,
@@ -32,15 +35,18 @@ await build({
   external: ["cloudflare:email"],
 });
 
-const workerEntry = (await import(pathToFileURL(join(tmp, "index.js")).href)).default;
-const billing = await import(pathToFileURL(join(tmp, "billing.js")).href);
-const auth = await import(pathToFileURL(join(tmp, "auth.js")).href);
-const notify = await import(pathToFileURL(join(tmp, "notify.js")).href);
-const enroll = await import(pathToFileURL(join(tmp, "enroll.js")).href);
-const api = await import(pathToFileURL(join(tmp, "api.js")).href);
-const ingest = await import(pathToFileURL(join(tmp, "ingest.js")).href);
-const cron = await import(pathToFileURL(join(tmp, "cron.js")).href);
-const installer = await import(pathToFileURL(join(tmp, "installer.js")).href);
+const workerEntry = (await import(pathToFileURL(join(tmp, "src/index.js")).href)).default;
+const billing = await import(pathToFileURL(join(tmp, "src/billing.js")).href);
+const auth = await import(pathToFileURL(join(tmp, "src/auth.js")).href);
+const passkey = await import(pathToFileURL(join(tmp, "src/passkey.js")).href);
+const notify = await import(pathToFileURL(join(tmp, "src/notify.js")).href);
+const enroll = await import(pathToFileURL(join(tmp, "src/enroll.js")).href);
+const api = await import(pathToFileURL(join(tmp, "src/api.js")).href);
+const ingest = await import(pathToFileURL(join(tmp, "src/ingest.js")).href);
+const cron = await import(pathToFileURL(join(tmp, "src/cron.js")).href);
+const installer = await import(pathToFileURL(join(tmp, "src/installer.js")).href);
+const webFormat = await import(pathToFileURL(join(tmp, "web/format.js")).href);
+const upgradeHelper = await import(pathToFileURL(resolve(root, "scripts/upgrade.mjs")).href);
 
 const MIGRATION_0001 = readFileSync(resolve(root, "migrations/0001_init.sql"), "utf-8");
 const MIGRATION_0002 = readFileSync(resolve(root, "migrations/0002_reliability.sql"), "utf-8");
@@ -48,6 +54,7 @@ const MIGRATION_0003 = readFileSync(resolve(root, "migrations/0003_host_specs.sq
 const MIGRATION_0004 = readFileSync(resolve(root, "migrations/0004_optimize_d1_indexes.sql"), "utf-8");
 const MIGRATION_0005 = readFileSync(resolve(root, "migrations/0005_drop_unused_events_index.sql"), "utf-8");
 const MIGRATION_0006 = readFileSync(resolve(root, "migrations/0006_v130_precision_and_alerts.sql"), "utf-8");
+const MIGRATION_0007 = readFileSync(resolve(root, "migrations/0007_v140_telemetry_mute_and_channels.sql"), "utf-8");
 
 /**
  * Lightweight D1-compatible adapter over Node's built-in SQLite (`node:sqlite`)
@@ -61,6 +68,7 @@ function createTestD1(queryLog = null) {
   db.exec(MIGRATION_0004);
   db.exec(MIGRATION_0005);
   db.exec(MIGRATION_0006);
+  db.exec(MIGRATION_0007);
 
   function makeStatement(sql, params = []) {
     return {
@@ -1158,9 +1166,13 @@ test("P1-3, P1-6, P2-4 & P2-5: API input validation, alert failure error persist
     }),
     env
   );
-  const failedSrv = await db.prepare("SELECT traffic_alert_level, last_alert_at FROM servers WHERE id=?").bind(cr.id).first();
+  const failedSrv = await db
+    .prepare("SELECT traffic_alert_level, notify_retry_at, last_alert_at FROM servers WHERE id=?")
+    .bind(cr.id)
+    .first();
   assert.equal(failedSrv.traffic_alert_level, 0); // Not advanced on failure!
-  assert.ok(failedSrv.last_alert_at > 0);
+  assert.ok(failedSrv.notify_retry_at > nowSec); // Decoupled channel retry backoff set cleanly!
+  assert.equal(failedSrv.last_alert_at, 0); // Offline flapping cooldown left untouched!
   const failedEv = await db.prepare("SELECT detail, notified FROM events WHERE server_id=? AND category='traffic'").bind(cr.id).first();
   assert.equal(failedEv.notified, -1);
   assert.ok(failedEv.detail.includes("SEND_EMAIL")); // Underlying error preserved!
@@ -2638,3 +2650,943 @@ test("v1.3.0 Sanitized Config Backup Export & Import preserves tokens, telemetry
   assert.equal(settingsAfter.notify.tgApiBase, "https://tg-relay.example.com");
   assert.equal(settingsAfter.notify.cpuAlertPct, 92);
 });
+
+test("v1.4.0 Statistical Precision: 30d/90d live current-hour tail, sample-weighted averaging, retroactive cycle byte reconstruction, and decoupled alert cooldown", async () => {
+  const db = createTestD1();
+  const env = { DB: db, ALERT_EMAIL_PROVIDER: "console" };
+  const GB = 1024 ** 3;
+  const MB = 1024 ** 2;
+
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Precision-Node",
+          billing_mode: "bidirectional",
+          billing_reset_day: 1,
+          monthly_quota_gb: 100,
+          offline_threshold_sec: 180,
+        }),
+      }),
+      env
+    )
+  ).json();
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const currentHourFloor = Math.floor(nowSec / 3600) * 3600;
+
+  // 1. Seed a completed hour with 2 samples (cpu=90%) and another in the SAME 6h bucket with 58 samples (cpu=10%)
+  // Unweighted AVG(90, 10) would falsely report 50.0%; sample-weighted average reports (2*90 + 58*10)/60 = 12.7%!
+  const sixHourFloor = Math.floor((currentHourFloor - 6 * 3600) / (6 * 3600)) * (6 * 3600);
+  await db
+    .prepare(
+      `INSERT INTO metrics_hourly (server_id, hour_ts, samples, cpu_avg, cpu_max, mem_avg, mem_max, disk_max, rx_rate_max, tx_rate_max, rx_bytes, tx_bytes)
+       VALUES (?, ?, 2, 90.0, 95.0, 50.0, 52.0, 30.0, 1000, 1000, ?, ?),
+              (?, ?, 58, 10.0, 20.0, 50.0, 55.0, 30.0, 2000, 2000, ?, ?)`
+    )
+    .bind(
+      cr.id,
+      sixHourFloor,
+      1 * GB,
+      1 * GB,
+      cr.id,
+      sixHourFloor + 3600,
+      2 * GB,
+      2 * GB
+    )
+    .run();
+
+  // Also insert live current-hour raw points (not yet rolled up into metrics_hourly!)
+  const liveSampleTs = Math.min(nowSec, currentHourFloor + 5);
+  await db
+    .prepare(
+      `INSERT INTO metrics_raw (server_id, ts, cpu_pct, load_1, mem_pct, swap_pct, disk_pct, rx_rate_bps, tx_rate_bps, rx_delta_bytes, tx_delta_bytes)
+       VALUES (?, ?, 24.0, 0.5, 42.0, 0, 25.0, 5000, 5000, ?, ?)`
+    )
+    .bind(cr.id, liveSampleTs, 500 * MB, 500 * MB)
+    .run();
+
+  // 30d history MUST include the live current hour immediately (zero 59-minute blind spot!)
+  const h30 = await (
+    await api.handleServerHistory(
+      cr.id,
+      new URL(`https://pulse.example.com/api/v1/servers/${cr.id}/history?range=30d`),
+      env
+    )
+  ).json();
+  assert.equal(h30.ok, true);
+  const liveBucket = h30.points.find((p) => p.bucket_ts === currentHourFloor);
+  assert.ok(liveBucket, "30d history must include live un-rolled-up current hour from metrics_raw");
+  assert.equal(liveBucket.rx_bytes, 500 * MB);
+
+  // 90d history MUST apply sample-weighted averaging on 6h buckets (12.7%, NOT 50.0%!)
+  const h90 = await (
+    await api.handleServerHistory(
+      cr.id,
+      new URL(`https://pulse.example.com/api/v1/servers/${cr.id}/history?range=90d`),
+      env
+    )
+  ).json();
+  const weightedBucket = h90.points.find((p) => p.bucket_ts === sixHourFloor);
+  assert.ok(weightedBucket);
+  assert.equal(weightedBucket.cpu_avg, 12.7);
+
+  // 2. Retroactive cycle byte reconstruction when user adjusts billing_reset_day mid-month!
+  // Suppose server has 90 GB accumulated since old reset_day=1, and user changes reset_day to TODAY's Shanghai day:
+  // only deltas recorded since today 00:00 UTC+8 (`liveSampleTs` = 500MB + 500MB) should remain in the new cycle!
+  const shToday = billing.toShanghaiParts(nowSec);
+  await db
+    .prepare("UPDATE servers SET last_seen_at = ?, cycle_rx_bytes = ?, cycle_tx_bytes = ? WHERE id = ?")
+    .bind(nowSec, 45 * GB, 45 * GB, cr.id)
+    .run();
+  // Ensure `sixHourFloor` is placed 2 days ago if it fell inside today
+  const twoDaysAgoSec = nowSec - 2 * 86400;
+  await db
+    .prepare("DELETE FROM metrics_raw WHERE server_id = ? AND ts < ?")
+    .bind(cr.id, liveSampleTs)
+    .run();
+  await db
+    .prepare("INSERT INTO metrics_raw (server_id, ts, cpu_pct, load_1, mem_pct, swap_pct, disk_pct, rx_rate_bps, tx_rate_bps, rx_delta_bytes, tx_delta_bytes) VALUES (?, ?, 10, 0.1, 30, 0, 20, 100, 100, ?, ?)")
+    .bind(cr.id, twoDaysAgoSec, 20 * GB, 20 * GB)
+    .run();
+
+  if (shToday.day !== 1) {
+    await api.handleUpdateServer(
+      cr.id,
+      new Request(`https://pulse.example.com/api/v1/servers/${cr.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ billing_reset_day: shToday.day }),
+      }),
+      env
+    );
+    const afterRecalc = await db
+      .prepare("SELECT cycle_rx_bytes, cycle_tx_bytes FROM servers WHERE id = ?")
+      .bind(cr.id)
+      .first();
+    assert.equal(afterRecalc.cycle_rx_bytes, 500 * MB);
+    assert.equal(afterRecalc.cycle_tx_bytes, 500 * MB);
+  }
+
+  // 3. Decoupled offline flapping cooldown (`last_alert_at`) MUST NOT blind an immediate 85% traffic alert!
+  await db
+    .prepare(
+      "UPDATE servers SET last_alert_at = ?, notify_retry_at = 0, traffic_alert_level = 0, last_seen_at = ?, last_sample_ts = ?, last_raw_rx_bytes = 0, last_raw_tx_bytes = 0, cycle_rx_bytes = 0, cycle_tx_bytes = 0, boot_id = 'b-prec', detected_nic = 'eth0' WHERE id = ?"
+    )
+    .bind(nowSec - 60, nowSec - 60, nowSec - 60, cr.id)
+    .run();
+  await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cr.token}` },
+      body: JSON.stringify({
+        samples: [
+          {
+            ts: nowSec,
+            boot_id: "b-prec",
+            uptime_sec: 600,
+            cpu_pct: 12,
+            load_1: 0.2,
+            mem_used_bytes: 200 * MB,
+            mem_total_bytes: 1024 * MB,
+            disk_used_bytes: 2 * GB,
+            disk_total_bytes: 20 * GB,
+            rx_total_bytes: 45 * GB,
+            tx_total_bytes: 40 * GB, // 85 GB / 100 GB = 85% >= 80%!
+            nic: "eth0",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  const srvAfterTraffic = await db
+    .prepare("SELECT traffic_alert_level FROM servers WHERE id = ?")
+    .bind(cr.id)
+    .first();
+  assert.equal(
+    srvAfterTraffic.traffic_alert_level,
+    80,
+    "recent offline last_alert_at must NOT block independent 80% traffic alert"
+  );
+});
+
+test("v1.4.0 Kernel OOM edge detection, dual-stack TCP counters, multi-mount tightest disk alert, and Maintenance Mute window", async () => {
+  const db = createTestD1();
+  const env = { DB: db, ALERT_EMAIL_PROVIDER: "console" };
+  const GB = 1024 ** 3;
+
+  await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: true,
+        provider: "console",
+        resourceAlertsEnabled: true,
+        diskAlertPct: 90,
+      }),
+    }),
+    env
+  );
+
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({ name: "OOM-And-Mute-Node", offline_threshold_sec: 180 }),
+      }),
+      env
+    )
+  ).json();
+
+  const t0 = Math.floor(Date.now() / 1000) - 300;
+  // 1. Baseline report with oom_kills=0, tcp_inuse=180, tcp_tw=42 -> records oom_kills=0 without alerting
+  await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cr.token}` },
+      body: JSON.stringify({
+        samples: [
+          {
+            ts: t0,
+            boot_id: "boot-oom-1",
+            uptime_sec: 600,
+            cpu_pct: 10,
+            load_1: 0.2,
+            mem_used_bytes: 256 * 1024 * 1024,
+            mem_total_bytes: 1024 * 1024 * 1024,
+            disk_used_bytes: 2 * GB,
+            disk_total_bytes: 20 * GB,
+            rx_total_bytes: 1000,
+            tx_total_bytes: 1000,
+            nic: "eth0",
+            oom_kills: 0,
+            tcp_inuse: 180,
+            tcp_tw: 42,
+            tcp_orphan: 1,
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  let resEvs = (await db.prepare("SELECT * FROM events WHERE server_id = ? AND category = 'resource'").bind(cr.id).all()).results;
+  assert.equal(resEvs.length, 0);
+
+  // 2. OOM kill happens (oom_kills: 0 -> 1 even though RAM already dropped back to 25%!) + multi-mount /data hits 94% while total disk is only 49%!
+  await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cr.token}` },
+      body: JSON.stringify({
+        samples: [
+          {
+            ts: t0 + 60,
+            boot_id: "boot-oom-1",
+            uptime_sec: 660,
+            cpu_pct: 12,
+            load_1: 0.3,
+            mem_used_bytes: 256 * 1024 * 1024,
+            mem_total_bytes: 1024 * 1024 * 1024,
+            disk_used_bytes: 99 * GB, // 99 / 220 = 45% overall!
+            disk_total_bytes: 220 * GB,
+            disk_mounts: [
+              { path: "/", used_bytes: 5 * GB, total_bytes: 120 * GB },
+              { path: "/data", used_bytes: 94 * GB, total_bytes: 100 * GB }, // 94% >= 90%!
+            ],
+            rx_total_bytes: 2000,
+            tx_total_bytes: 2000,
+            nic: "eth0",
+            oom_kills: 1,
+            tcp_inuse: 215,
+            tcp_tw: 50,
+          },
+        ],
+      }),
+    }),
+    env
+  );
+
+  resEvs = (await db.prepare("SELECT * FROM events WHERE server_id = ? AND category = 'resource' ORDER BY id ASC").bind(cr.id).all()).results;
+  assert.equal(resEvs.length, 2, "both OOM edge alert and /data multi-mount disk alert must fire");
+  assert.ok(resEvs[0].title.includes("OOM Kill"));
+  assert.equal(resEvs[0].notified, 1);
+  assert.ok(resEvs[1].title.includes("/data"));
+  assert.equal(resEvs[1].notified, 1);
+
+  const ovAfter = await (await api.handleOverview(env)).json();
+  const clientSrv = ovAfter.servers.find((s) => s.id === cr.id);
+  assert.equal(clientSrv.oom_kills, 1);
+  assert.equal(clientSrv.tcp_inuse, 215);
+  assert.equal(clientSrv.tcp_tw, 50);
+  assert.equal(clientSrv.disk_mounts.length, 2);
+
+  // 3. Maintenance Mute Window: mute for 60m -> server goes offline -> status becomes 'offline' & silent event logged,
+  //    offline_notified stays 0; when mute expires while STILL offline, Cron automatically dispatches overdue offline alert!
+  const muteResp = await api.handleMuteServer(
+    cr.id,
+    new Request(`https://pulse.example.com/api/v1/servers/${cr.id}/mute`, {
+      method: "POST",
+      body: JSON.stringify({ minutes: 60 }),
+    }),
+    env
+  );
+  assert.equal(muteResp.status, 200);
+  const muteData = await muteResp.json();
+  assert.ok(muteData.muted_until > Math.floor(Date.now() / 1000));
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  await db
+    .prepare("UPDATE servers SET status = 'online', last_seen_at = ?, last_alert_at = 0 WHERE id = ?")
+    .bind(nowSec - 600, cr.id)
+    .run();
+
+  // Cron tick while muted -> transitions to offline silently (notified = 0, offline_notified = 0)
+  await cron.runScheduledTasks(env, nowSec * 1000);
+  let srvMuted = await db.prepare("SELECT status, offline_notified FROM servers WHERE id = ?").bind(cr.id).first();
+  assert.equal(srvMuted.status, "offline");
+  assert.equal(srvMuted.offline_notified, 0);
+  const silentOffEv = await db
+    .prepare("SELECT notified, detail FROM events WHERE server_id = ? AND category = 'offline' ORDER BY id DESC LIMIT 1")
+    .bind(cr.id)
+    .first();
+  assert.equal(silentOffEv.notified, 0);
+  assert.ok(silentOffEv.detail.includes("维护静音期"));
+
+  // Advance past mute window (`nowSec + 3700`) while node is STILL offline -> Cron automatically fires overdue alert!
+  await cron.runScheduledTasks(env, (nowSec + 3700) * 1000);
+  srvMuted = await db.prepare("SELECT status, offline_notified FROM servers WHERE id = ?").bind(cr.id).first();
+  assert.equal(srvMuted.offline_notified, 1);
+});
+
+test("v1.4.0 Multi-channel push (Bark / Feishu HMAC / DingTalk HMAC / Discord / Ntfy UTF-8 JSON), Weekly Digest, FinOps & Upgrade JSONC parser", async () => {
+  const db = createTestD1();
+  const env = {
+    DB: db,
+    SESSION_SECRET: "v140-vault-secret-key-for-five-channels-998877",
+    ADMIN_PASSWORD: "StrongPassword!2026",
+    ALERT_EMAIL_PROVIDER: "none",
+  };
+
+  // 1. Anti-SSRF validation on self-hostable Bark & Ntfy + official domain lock on Feishu/DingTalk/Discord
+  assert.equal(notify.validateBarkWebhookUrl("https://127.0.0.1/deviceKey12345").ok, false);
+  assert.equal(notify.validateBarkWebhookUrl("http://api.day.app/deviceKey12345").ok, false);
+  assert.equal(notify.validateBarkWebhookUrl("https://bark.example.com/mySecretDeviceKey99").ok, true);
+  assert.equal(notify.validateFeishuWebhookUrl("https://evil.example.com/open-apis/bot/v2/hook/abcdef1234").ok, false);
+  assert.equal(notify.validateFeishuWebhookUrl("https://open.feishu.cn/open-apis/bot/v2/hook/abcdef123456").ok, true);
+  assert.equal(notify.validateDingTalkWebhookUrl("https://oapi.dingtalk.com/robot/send?access_token=abcdefghijklmnop1234").ok, true);
+  assert.equal(notify.validateDiscordWebhookUrl("https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz012345").ok, true);
+  assert.equal(notify.validateNtfyTopicUrl("https://169.254.169.254/mytopic").ok, false);
+  assert.equal(notify.validateNtfyTopicUrl("https://ntfy.sh/qp_secret_topic_01").ok, true);
+
+  // 2. Save all 5 encrypted channels via panel + weeklyDigestEnabled
+  const saveResp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: true,
+        provider: "none",
+        barkEnabled: true,
+        barkWebhookUrl: "https://api.day.app/BarkDeviceSecretKey1234",
+        feishuEnabled: true,
+        feishuWebhookUrl: "https://open.feishu.cn/open-apis/bot/v2/hook/feishuHookToken8899",
+        feishuSignSecret: "feishuSignKeyAbc123",
+        dingtalkEnabled: true,
+        dingtalkWebhookUrl: "https://oapi.dingtalk.com/robot/send?access_token=dingtalkTokenSecret123456",
+        dingtalkSignSecret: "SECdingtalkSecret9988",
+        discordEnabled: true,
+        discordWebhookUrl: "https://discord.com/api/webhooks/123456789012345678/discordWebhookTokenSecretAbcdef1234",
+        ntfyEnabled: true,
+        ntfyTopicUrl: "https://ntfy.sh/qp_private_topic_7788",
+        ntfyToken: "tk_ntfySecretBearerToken9900",
+        weeklyDigestEnabled: true,
+      }),
+    }),
+    env
+  );
+  assert.equal(saveResp.status, 200);
+  const saveText = await saveResp.text();
+  assert.ok(!saveText.includes("BarkDeviceSecretKey1234"), "vault secret must never echo in API response");
+  assert.ok(!saveText.includes("qp_private_topic_7788"), "ntfy secret topic must never echo in API response");
+
+  // 3. Dispatch across all 5 channels simultaneously and verify payloads, HMAC signatures, and UTF-8 JSON headers
+  const captured = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    const headers = new Headers(init?.headers || {});
+    const body = JSON.parse(String(init?.body || "{}"));
+    captured.push({ url: u, headers, body });
+    if (u.includes("api.day.app")) return new Response(JSON.stringify({ code: 200 }), { status: 200 });
+    if (u.includes("open.feishu.cn")) return new Response(JSON.stringify({ code: 0 }), { status: 200 });
+    if (u.includes("oapi.dingtalk.com")) return new Response(JSON.stringify({ errcode: 0 }), { status: 200 });
+    if (u.includes("discord.com")) return new Response(null, { status: 204 });
+    if (u === "https://ntfy.sh" || u === "https://ntfy.sh/") {
+      return new Response(JSON.stringify({ id: "ntfy1" }), { status: 200 });
+    }
+    return new Response("unexpected", { status: 500 });
+  };
+
+  try {
+    // Seed 1 online server and trigger manual Weekly Digest via API
+    const cr = await (
+      await api.handleCreateServer(
+        new Request("https://pulse.example.com/api/v1/servers", {
+          method: "POST",
+          body: JSON.stringify({
+            name: "Tokyo-Digest-Node",
+            expiry_date: "2026-12-28",
+            price_label: "$36/yr",
+          }),
+        }),
+        env
+      )
+    ).json();
+    const nowSec = Math.floor(Date.now() / 1000);
+    await db
+      .prepare("UPDATE servers SET status = 'online', created_at = ?, last_seen_at = ? WHERE id = ?")
+      .bind(nowSec - 3600, nowSec - 10, cr.id)
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO metrics_raw (server_id, ts, cpu_pct, load_1, mem_pct, swap_pct, disk_pct, rx_rate_bps, tx_rate_bps, rx_delta_bytes, tx_delta_bytes) VALUES (?, ?, 10, 0.1, 30, 0, 20, 100, 100, 1000, 1000)"
+      )
+      .bind(cr.id, nowSec - 30)
+      .run();
+
+    const digestResp = await api.handleSendDigestNow(env);
+    assert.equal(digestResp.status, 200);
+    const digestJson = await digestResp.json();
+    assert.equal(digestJson.ok, true);
+    assert.equal(digestJson.result.channel, "bark+feishu+dingtalk+discord+ntfy");
+    assert.equal(captured.length, 5);
+
+    const feishuCall = captured.find((c) => c.url.includes("open.feishu.cn"));
+    assert.equal(feishuCall.body.msg_type, "interactive");
+    assert.equal(typeof feishuCall.body.sign, "string");
+    assert.ok(feishuCall.body.sign.length > 16);
+
+    const dingCall = captured.find((c) => c.url.includes("oapi.dingtalk.com"));
+    assert.ok(dingCall.url.includes("&timestamp=") && dingCall.url.includes("&sign="));
+
+    const ntfyCall = captured.find((c) => c.url.startsWith("https://ntfy.sh"));
+    assert.equal(ntfyCall.body.topic, "qp_private_topic_7788");
+    assert.ok(ntfyCall.body.title.includes("[每周健康摘要]")); // Chinese title safely in UTF-8 JSON body!
+    assert.equal(ntfyCall.headers.get("Authorization"), "Bearer tk_ntfySecretBearerToken9900");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 4. FinOps multi-currency parser & summary
+  assert.equal(webFormat.parsePriceLabel("永久免费").status, "free");
+  const usdYr = webFormat.parsePriceLabel("$36/yr");
+  assert.equal(usdYr.currency, "USD");
+  assert.equal(usdYr.periodMonths, 12);
+  assert.equal(usdYr.monthlyInCurrency, 3);
+
+  const cnyTri = webFormat.parsePriceLabel("¥299/三年");
+  assert.equal(cnyTri.currency, "CNY");
+  assert.equal(cnyTri.periodMonths, 36);
+
+  const hkdMo = webFormat.parsePriceLabel("HK$50/月");
+  assert.equal(hkdMo.currency, "HKD");
+  assert.equal(hkdMo.monthlyInCurrency, 50);
+
+  const finSummary = webFormat.computeFleetFinOpsSummary(
+    [
+      { name: "N1", price_label: "$36/yr", days_until_expiry: 12 },
+      { name: "N2", price_label: "¥20/月", days_until_expiry: 90 },
+      { name: "N3", price_label: "永久免费", days_until_expiry: null },
+    ],
+    { USD: 7.0 }
+  );
+  // $3/mo * 7.0 = ¥21/mo + ¥20/mo = ¥41/mo => ¥492/yr; 30d renewal = N1 ($36 * 7.0 = ¥252)
+  assert.equal(finSummary.monthlyTotalCny, 41);
+  assert.equal(finSummary.yearlyTotalCny, 492);
+  assert.equal(finSummary.pricedCount, 2);
+  assert.equal(finSummary.freeCount, 1);
+  assert.equal(finSummary.renewals30dCount, 1);
+  assert.equal(finSummary.renewals30dAmountCny, 252);
+
+  // 5. Upgrade script JSONC parser handles comments + URLs inside strings cleanly
+  const exampleRaw = readFileSync(resolve(root, "wrangler.example.jsonc"), "utf-8");
+  const parsedMeta = upgradeHelper.extractWranglerUpgradeMeta(exampleRaw);
+  assert.equal(parsedMeta.dbName, "quietpulse-db");
+});
+
+test("Web i18n integrity: every STATIC_ID_HTML and PLACEHOLDER_MAP key in i18n.ts exists in web/index.html", () => {
+  const html = readFileSync(resolve(root, "web/index.html"), "utf-8");
+  const i18nSrc = readFileSync(resolve(root, "web/i18n.ts"), "utf-8");
+  const keyMatches = [...i18nSrc.matchAll(/^\s*"([a-z0-9-]+)":\s*\{/gm)].map((m) => m[1]);
+  assert.ok(keyMatches.length >= 60, `expected >= 60 i18n DOM keys, got ${keyMatches.length}`);
+  for (const id of keyMatches) {
+    assert.ok(
+      html.includes(`id="${id}"`),
+      `web/i18n.ts translates DOM id="${id}" which does not exist in web/index.html`
+    );
+  }
+});
+
+test("POSIX sh installer supports Linux systemd/OpenRC, OpenWrt procd, FreeBSD rc.d, and wget/fetch fallback without bashisms", async () => {
+  const db = createTestD1();
+  const env = { DB: db };
+  const resp = await workerEntry.fetch(new Request("https://pulse.example.com/install-agent.sh"), env);
+  assert.equal(resp.status, 200);
+  const script = await resp.text();
+
+  assert.ok(script.startsWith("#!/bin/sh\n"), "installer must use portable #!/bin/sh shebang");
+  assert.ok(!script.includes("[[ "), "installer must not contain bash [[ ... ]] conditionals");
+  assert.ok(!script.includes("CURL_AUTH_ARGS=("), "installer must not contain bash array syntax");
+  assert.ok(script.includes("USE_PROCD=1") && script.includes("/etc/rc.common"), "must support OpenWrt procd");
+  assert.ok(script.includes("/usr/local/etc/rc.d/qp_agent") && script.includes("freebsd_rc"), "must support FreeBSD rc.d");
+  assert.ok(script.includes("wget -q") && script.includes("fetch -q"), "must fall back cleanly to wget / FreeBSD fetch");
+  assert.ok(script.includes('BIN_NAME="qp-agent-${OS_SLUG}-${ARCH}"'), "must select Linux or FreeBSD static binary");
+});
+
+test("Bilingual English alert templates (alertLocale='en') format Offline, OOM, Traffic, and Weekly Digest in English", async () => {
+  const db = createTestD1();
+  const env = {
+    DB: db,
+    SESSION_SECRET: "en-locale-vault-secret-1234567890",
+    ADMIN_PASSWORD: "StrongPassword!2026",
+    ALERT_EMAIL_PROVIDER: "none",
+  };
+
+  await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: true,
+        alertLocale: "en",
+        provider: "none",
+        ntfyEnabled: true,
+        ntfyTopicUrl: "https://ntfy.sh/qp_en_test_topic",
+        resourceAlertsEnabled: true,
+      }),
+    }),
+    env
+  );
+
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "London-Edge",
+          region_code: "GB",
+          region_label: "London",
+          monthly_quota_gb: 100,
+          offline_threshold_sec: 180,
+        }),
+      }),
+      env
+    )
+  ).json();
+
+  const sentPayloads = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    sentPayloads.push(JSON.parse(String(init?.body || "{}")));
+    return new Response(JSON.stringify({ id: "ok" }), { status: 200 });
+  };
+
+  try {
+    const t0 = Math.floor(Date.now() / 1000) - 300;
+    const GB = 1024 ** 3;
+    // Baseline
+    await ingest.handleAgentReport(
+      new Request("https://pulse.example.com/api/v1/report", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cr.token}` },
+        body: JSON.stringify({
+          samples: [
+            {
+              ts: t0,
+              boot_id: "b-en-1",
+              uptime_sec: 500,
+              cpu_pct: 5,
+              load_1: 0.1,
+              mem_used_bytes: 200 * 1024 * 1024,
+              mem_total_bytes: 1024 * 1024 * 1024,
+              disk_used_bytes: 2 * GB,
+              disk_total_bytes: 20 * GB,
+              rx_total_bytes: 0,
+              tx_total_bytes: 0,
+              nic: "eth0",
+              oom_kills: 0,
+            },
+          ],
+        }),
+      }),
+      env
+    );
+
+    // Trigger OOM + 85% traffic in English
+    await ingest.handleAgentReport(
+      new Request("https://pulse.example.com/api/v1/report", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cr.token}` },
+        body: JSON.stringify({
+          samples: [
+            {
+              ts: t0 + 60,
+              boot_id: "b-en-1",
+              uptime_sec: 560,
+              cpu_pct: 8,
+              load_1: 0.2,
+              mem_used_bytes: 200 * 1024 * 1024,
+              mem_total_bytes: 1024 * 1024 * 1024,
+              disk_used_bytes: 2 * GB,
+              disk_total_bytes: 20 * GB,
+              rx_total_bytes: 45 * GB,
+              tx_total_bytes: 40 * GB,
+              nic: "eth0",
+              oom_kills: 2,
+            },
+          ],
+        }),
+      }),
+      env
+    );
+
+    assert.equal(sentPayloads.length, 2);
+    assert.ok(sentPayloads.some((p) => p.title.includes("[Traffic 80%]") && p.message.includes("Summary:")));
+    assert.ok(sentPayloads.some((p) => p.title.includes("[OOM Kill]") && p.message.includes("New OOM kills: +2")));
+
+    // Weekly Digest in English
+    sentPayloads.length = 0;
+    const digResp = await api.handleSendDigestNow(env);
+    assert.equal(digResp.status, 200);
+    assert.equal(sentPayloads.length, 1);
+    assert.ok(sentPayloads[0].title.includes("[Weekly Health Digest]"));
+    assert.ok(sentPayloads[0].message.includes("Fleet status:"));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Zero-dependency WebAuthn / Passkey end-to-end registration, cryptographic ES256 P-256 login, signCount clone rejection & tampering defense", async () => {
+  auth.resetLoginRateLimiterForTest();
+  const db = createTestD1();
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: "StrongPassword!2026",
+    SESSION_SECRET: "passkey-test-session-secret-0123456789",
+  };
+
+  // Helper: minimal CBOR encoder for test authenticator attestationObject & COSE_Key
+  function cborUint(major, val) {
+    const m = major << 5;
+    if (val < 24) return new Uint8Array([m | val]);
+    if (val < 256) return new Uint8Array([m | 24, val]);
+    return new Uint8Array([m | 25, (val >> 8) & 0xff, val & 0xff]);
+  }
+  function cborNeg(negVal) {
+    // CBOR major 1 encodes -1 - n => n = -1 - negVal
+    return cborUint(1, -1 - negVal);
+  }
+  function cborBstr(bytes) {
+    const h = cborUint(2, bytes.length);
+    const out = new Uint8Array(h.length + bytes.length);
+    out.set(h, 0);
+    out.set(bytes, h.length);
+    return out;
+  }
+  function cborTstr(str) {
+    const b = new TextEncoder().encode(str);
+    const h = cborUint(3, b.length);
+    const out = new Uint8Array(h.length + b.length);
+    out.set(h, 0);
+    out.set(b, h.length);
+    return out;
+  }
+  function concatAll(...parts) {
+    const total = parts.reduce((s, p) => s + p.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const p of parts) {
+      out.set(p, off);
+      off += p.length;
+    }
+    return out;
+  }
+  function p1363ToDer(sig64) {
+    const encodeInt = (raw32) => {
+      let i = 0;
+      while (i < raw32.length - 1 && raw32[i] === 0) i++;
+      let body = raw32.slice(i);
+      if (body[0] & 0x80) {
+        const pad = new Uint8Array(body.length + 1);
+        pad.set(body, 1);
+        body = pad;
+      }
+      return concatAll(new Uint8Array([0x02, body.length]), body);
+    };
+    const rDer = encodeInt(sig64.slice(0, 32));
+    const sDer = encodeInt(sig64.slice(32, 64));
+    return concatAll(new Uint8Array([0x30, rDer.length + sDer.length]), rDer, sDer);
+  }
+
+  // 1. Authenticate admin session cookie first
+  const { cookie } = await auth.createSessionCookie(env, true);
+  const sessionCookie = cookie.split(";")[0];
+
+  // 2. Request WebAuthn registration options
+  const regOptResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkeys/register-options", {
+      method: "POST",
+      headers: {
+        Cookie: sessionCookie,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ label: "YubiKey 5C Nano" }),
+    }),
+    env
+  );
+  assert.equal(regOptResp.status, 200);
+  const regOptData = await regOptResp.json();
+  assert.equal(regOptData.ok, true);
+  assert.equal(regOptData.options.rp.id, "pulse.example.com");
+
+  // 3. Generate a real P-256 hardware authenticator keypair via Web Crypto
+  const kp = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"]
+  );
+  const jwk = await crypto.subtle.exportKey("jwk", kp.publicKey);
+  const xBytes = auth.fromBase64Url(jwk.x);
+  const yBytes = auth.fromBase64Url(jwk.y);
+  const credIdBytes = crypto.getRandomValues(new Uint8Array(32));
+  const credIdB64 = auth.toBase64Url(credIdBytes);
+
+  // Build COSE_Key map: { 1: 2, 3: -7, -1: 1, -2: x, -3: y }
+  const coseKey = concatAll(
+    cborUint(5, 5),
+    cborUint(0, 1), cborUint(0, 2),
+    cborUint(0, 3), cborNeg(-7),
+    cborNeg(-1), cborUint(0, 1),
+    cborNeg(-2), cborBstr(xBytes),
+    cborNeg(-3), cborBstr(yBytes)
+  );
+
+  const rpIdHash = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode("pulse.example.com"))
+  );
+  const flags = new Uint8Array([0x45]); // UP(0x01) | UV(0x04) | AT(0x40)
+  const signCount1 = new Uint8Array([0, 0, 0, 1]);
+  const aaguid = new Uint8Array(16);
+  const credLen = new Uint8Array([0, credIdBytes.length]);
+  const authDataReg = concatAll(rpIdHash, flags, signCount1, aaguid, credLen, credIdBytes, coseKey);
+
+  // Build attestationObject CBOR map: { "fmt": "none", "authData": authDataReg }
+  const attObj = concatAll(
+    cborUint(5, 2),
+    cborTstr("fmt"), cborTstr("none"),
+    cborTstr("authData"), cborBstr(authDataReg)
+  );
+  const clientDataReg = new TextEncoder().encode(
+    JSON.stringify({
+      type: "webauthn.create",
+      challenge: regOptData.options.challenge,
+      origin: "https://pulse.example.com",
+      crossOrigin: false,
+    })
+  );
+
+  // 4. Verify & store Passkey registration
+  const regVerResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkeys/register-verify", {
+      method: "POST",
+      headers: {
+        Cookie: sessionCookie,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        challenge_id: regOptData.challenge_id,
+        id: credIdB64,
+        client_data_json: auth.toBase64Url(clientDataReg),
+        attestation_object: auth.toBase64Url(attObj),
+        label: "YubiKey 5C Nano",
+      }),
+    }),
+    env
+  );
+  assert.equal(regVerResp.status, 200);
+  const regVerJson = await regVerResp.json();
+  assert.equal(regVerJson.passkeys.length, 1);
+  assert.equal(regVerJson.passkeys[0].label, "YubiKey 5C Nano");
+
+  // 5. Unauthenticated Passkey login ceremony (real ECDSA P-256 ASN.1 DER signature)
+  const loginOptResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkey/login-options", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: "{}",
+    }),
+    env
+  );
+  assert.equal(loginOptResp.status, 200);
+  const loginOpt = await loginOptResp.json();
+  assert.equal(loginOpt.options.allowCredentials[0].id, credIdB64);
+
+  const authDataLogin = concatAll(rpIdHash, new Uint8Array([0x05]), new Uint8Array([0, 0, 0, 2])); // signCount = 2 > 1
+  const clientDataLogin = new TextEncoder().encode(
+    JSON.stringify({
+      type: "webauthn.get",
+      challenge: loginOpt.options.challenge,
+      origin: "https://pulse.example.com",
+    })
+  );
+  const clientHash = new Uint8Array(await crypto.subtle.digest("SHA-256", clientDataLogin));
+  const signedPayload = concatAll(authDataLogin, clientHash);
+  const rawP1363Sig = new Uint8Array(
+    await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, kp.privateKey, signedPayload)
+  );
+  const derSig = p1363ToDer(rawP1363Sig);
+
+  // Tampered signature MUST fail with 401
+  const tamperedSig = new Uint8Array(derSig);
+  tamperedSig[tamperedSig.length - 1] ^= 0xff;
+  const badSigResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkey/login-verify", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        challenge_id: loginOpt.challenge_id,
+        id: credIdB64,
+        authenticator_data: auth.toBase64Url(authDataLogin),
+        client_data_json: auth.toBase64Url(clientDataLogin),
+        signature: auth.toBase64Url(tamperedSig),
+      }),
+    }),
+    env
+  );
+  assert.equal(badSigResp.status, 401);
+
+  // Single-use challenge was burned on the failed attempt -> replaying the same challenge_id with valid sig MUST also fail!
+  const replayChalResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkey/login-verify", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        challenge_id: loginOpt.challenge_id,
+        id: credIdB64,
+        authenticator_data: auth.toBase64Url(authDataLogin),
+        client_data_json: auth.toBase64Url(clientDataLogin),
+        signature: auth.toBase64Url(derSig),
+      }),
+    }),
+    env
+  );
+  assert.equal(replayChalResp.status, 401);
+
+  // Fresh challenge + authentic signature -> 200 OK + issues HttpOnly qp_session cookie!
+  const loginOpt2 = await (
+    await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/auth/passkey/login-options", {
+        method: "POST",
+        headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+        body: "{}",
+      }),
+      env
+    )
+  ).json();
+  const clientDataLogin2 = new TextEncoder().encode(
+    JSON.stringify({
+      type: "webauthn.get",
+      challenge: loginOpt2.options.challenge,
+      origin: "https://pulse.example.com",
+    })
+  );
+  const clientHash2 = new Uint8Array(await crypto.subtle.digest("SHA-256", clientDataLogin2));
+  const sig2 = p1363ToDer(
+    new Uint8Array(
+      await crypto.subtle.sign(
+        { name: "ECDSA", hash: "SHA-256" },
+        kp.privateKey,
+        concatAll(authDataLogin, clientHash2)
+      )
+    )
+  );
+  const goodLoginResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkey/login-verify", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        challenge_id: loginOpt2.challenge_id,
+        id: credIdB64,
+        authenticator_data: auth.toBase64Url(authDataLogin),
+        client_data_json: auth.toBase64Url(clientDataLogin2),
+        signature: auth.toBase64Url(sig2),
+      }),
+    }),
+    env
+  );
+  assert.equal(goodLoginResp.status, 200);
+  const issuedSetCookie = goodLoginResp.headers.get("Set-Cookie") || "";
+  assert.ok(issuedSetCookie.includes("qp_session=") && issuedSetCookie.includes("HttpOnly"));
+
+  // Clone detection: non-increasing signCount (2 <= 2) MUST be rejected!
+  const loginOpt3 = await (
+    await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/auth/passkey/login-options", {
+        method: "POST",
+        headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+        body: "{}",
+      }),
+      env
+    )
+  ).json();
+  const clientDataLogin3 = new TextEncoder().encode(
+    JSON.stringify({
+      type: "webauthn.get",
+      challenge: loginOpt3.options.challenge,
+      origin: "https://pulse.example.com",
+    })
+  );
+  const sig3 = p1363ToDer(
+    new Uint8Array(
+      await crypto.subtle.sign(
+        { name: "ECDSA", hash: "SHA-256" },
+        kp.privateKey,
+        concatAll(
+          authDataLogin,
+          new Uint8Array(await crypto.subtle.digest("SHA-256", clientDataLogin3))
+        )
+      )
+    )
+  );
+  const clonedResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkey/login-verify", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        challenge_id: loginOpt3.challenge_id,
+        id: credIdB64,
+        authenticator_data: auth.toBase64Url(authDataLogin), // signCount is STILL 2!
+        client_data_json: auth.toBase64Url(clientDataLogin3),
+        signature: auth.toBase64Url(sig3),
+      }),
+    }),
+    env
+  );
+  assert.equal(clonedResp.status, 401);
+  const clonedJson = await clonedResp.json();
+  assert.ok(clonedJson.error.includes("计数器"));
+
+  // Delete Passkey cleanly
+  const delResp = await workerEntry.fetch(
+    new Request(`https://pulse.example.com/api/v1/auth/passkeys/${credIdB64}`, {
+      method: "DELETE",
+      headers: { Cookie: sessionCookie, Origin: "https://pulse.example.com" },
+    }),
+    env
+  );
+  assert.equal(delResp.status, 200);
+  const delJson = await delResp.json();
+  assert.equal(delJson.passkeys.length, 0);
+});
+

@@ -5,6 +5,12 @@ export interface SparkPoint {
   n: number;
 }
 
+export interface DiskMountItem {
+  path: string;
+  used_bytes: number;
+  total_bytes: number;
+}
+
 export interface ClientServer {
   id: string;
   name: string;
@@ -32,6 +38,7 @@ export interface ClientServer {
   offline_threshold_sec: number;
   report_interval_sec: number;
   notes: string;
+  muted_until?: number;
   status: "pending" | "online" | "offline";
   os_info: string;
   kernel_info: string;
@@ -45,6 +52,10 @@ export interface ClientServer {
   cpu_pct: number;
   cpu_steal_pct?: number;
   resource_alert_mask?: number;
+  oom_kills?: number;
+  tcp_inuse?: number;
+  tcp_tw?: number;
+  tcp_orphan?: number;
   load_1: number;
   load_5: number;
   load_15?: number;
@@ -54,6 +65,7 @@ export interface ClientServer {
   swap_total_bytes: number;
   disk_used_bytes: number;
   disk_total_bytes: number;
+  disk_mounts?: DiskMountItem[];
   rx_rate_bps: number;
   tx_rate_bps: number;
   detected_nic: string;
@@ -81,6 +93,12 @@ export interface NotifySummary {
   email_to: string;
   wecom_enabled?: boolean;
   telegram_enabled?: boolean;
+  bark_enabled?: boolean;
+  feishu_enabled?: boolean;
+  dingtalk_enabled?: boolean;
+  discord_enabled?: boolean;
+  ntfy_enabled?: boolean;
+  weekly_digest_enabled?: boolean;
   config_ready?: boolean;
   config_issue?: string;
 }
@@ -126,6 +144,21 @@ export interface EnrollTokenItem {
 
 export type NotifyCredentialSource = "panel" | "env" | "none";
 
+export type ExtraVaultChannelKey = "bark" | "feishu" | "dingtalk" | "discord" | "ntfy";
+
+export interface ExtraChannelBindingStatus {
+  configured: boolean;
+  source: NotifyCredentialSource;
+  hint: string;
+  has_env: boolean;
+  decrypt_error: boolean;
+  has_secret: boolean;
+  secret_source: NotifyCredentialSource;
+  secret_hint: string;
+  secret_has_env: boolean;
+  secret_decrypt_error: boolean;
+}
+
 export interface NotifyBindings {
   has_cf_send_email: boolean;
   has_resend_key: boolean;
@@ -145,6 +178,7 @@ export interface NotifyBindings {
   tg_chat_id_source?: NotifyCredentialSource;
   tg_chat_id_has_env?: boolean;
   tg_api_base_source?: "panel" | "env" | "default";
+  extra_channels?: Record<ExtraVaultChannelKey, ExtraChannelBindingStatus>;
 }
 
 export interface CronHealthInfo {
@@ -152,9 +186,21 @@ export interface CronHealthInfo {
   last_hourly_updated_at: number;
   last_daily_maint: string;
   last_daily_updated_at: number;
+  last_weekly_digest?: string;
+  last_weekly_updated_at?: number;
+}
+
+export interface PasskeyPublicItem {
+  id: string;
+  hint: string;
+  alg: number;
+  label: string;
+  created_at: number;
+  last_used_at: number;
 }
 
 export interface SettingsResponse {
+
   ok: boolean;
   worker_version?: string;
   notify: {
@@ -162,10 +208,17 @@ export interface SettingsResponse {
     emailFrom: string;
     emailTo: string;
     enabled: boolean;
+    alertLocale?: "zh" | "en";
     wecomEnabled?: boolean;
     telegramEnabled?: boolean;
     tgChatId?: string;
     tgApiBase?: string;
+    barkEnabled?: boolean;
+    feishuEnabled?: boolean;
+    dingtalkEnabled?: boolean;
+    discordEnabled?: boolean;
+    ntfyEnabled?: boolean;
+    weeklyDigestEnabled?: boolean;
     resourceAlertsEnabled?: boolean;
     cpuAlertPct?: number;
     cpuAlertMinutes?: number;

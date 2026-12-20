@@ -1,3 +1,4 @@
+import { isEn } from "./i18n";
 import type { ClientServer } from "./types";
 
 export const GB = 1024 ** 3;
@@ -93,9 +94,10 @@ export function compareSemver(a: string, b: string): number {
 export function describeResourceAlertMask(mask?: number): string[] {
   const m = mask || 0;
   const out: string[] = [];
-  if (m & 1) out.push("CPU 持续高载");
-  if (m & 2) out.push("磁盘空间预警");
-  if (m & 4) out.push("Swap 内存压力");
+  const en = isEn();
+  if (m & 1) out.push(en ? "High CPU" : "CPU 持续高载");
+  if (m & 2) out.push(en ? "Disk Full" : "磁盘空间预警");
+  if (m & 4) out.push(en ? "Swap Pressure" : "Swap 内存压力");
   return out;
 }
 
@@ -107,21 +109,23 @@ export function fmtRate(bps: number): string {
 }
 
 export function fmtAgo(tsSec: number, nowSec: number): string {
-  if (!tsSec || tsSec <= 0) return "尚未上报";
+  const en = isEn();
+  if (!tsSec || tsSec <= 0) return en ? "never" : "尚未上报";
   const diff = Math.max(0, nowSec - tsSec);
-  if (diff < 60) return `${diff}s 前`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m 前`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h 前`;
-  return `${Math.floor(diff / 86400)}d 前`;
+  if (diff < 60) return en ? `${diff}s ago` : `${diff}s 前`;
+  if (diff < 3600) return en ? `${Math.floor(diff / 60)}m ago` : `${Math.floor(diff / 60)}m 前`;
+  if (diff < 86400) return en ? `${Math.floor(diff / 3600)}h ago` : `${Math.floor(diff / 3600)}h 前`;
+  return en ? `${Math.floor(diff / 86400)}d ago` : `${Math.floor(diff / 86400)}d 前`;
 }
 
 export function fmtUptime(sec: number): string {
   if (!sec || sec <= 0) return "—";
+  const en = isEn();
   const days = Math.floor(sec / 86400);
-  if (days >= 1) return `${days} 天`;
+  if (days >= 1) return en ? `${days}d` : `${days} 天`;
   const hrs = Math.floor(sec / 3600);
-  if (hrs >= 1) return `${hrs} 小时`;
-  return `${Math.max(1, Math.floor(sec / 60))} 分钟`;
+  if (hrs >= 1) return en ? `${hrs}h` : `${hrs} 小时`;
+  return en ? `${Math.max(1, Math.floor(sec / 60))}m` : `${Math.max(1, Math.floor(sec / 60))} 分钟`;
 }
 
 export function fmtTimeCN(tsSec: number, includeDate = true): string {
@@ -134,9 +138,10 @@ export function fmtTimeCN(tsSec: number, includeDate = true): string {
 }
 
 export function billingModeLabel(m: string): string {
-  if (m === "tx_only") return "单向出站 TX";
-  if (m === "max_dir") return "取大值 max";
-  return "双向 RX+TX";
+  const en = isEn();
+  if (m === "tx_only") return en ? "TX Only" : "单向出站 TX";
+  if (m === "max_dir") return en ? "Max(RX,TX)" : "取大值 max";
+  return en ? "RX+TX" : "双向 RX+TX";
 }
 
 export function regionEmblemClass(code: string): string {
@@ -163,7 +168,7 @@ export function needsAttention(s: ClientServer): boolean {
 export function fmtVirtLabel(virt?: string): string {
   const v = (virt || "").trim();
   if (!v) return "";
-  if (v === "Bare-Metal") return "物理机";
+  if (v === "Bare-Metal") return isEn() ? "Bare-Metal" : "物理机";
   return v;
 }
 
@@ -184,7 +189,7 @@ export function hasNicDrift(primaryNic: string, detectedNic: string): boolean {
 
 export function buildUpgradeCommand(origin: string): string {
   const cleanOrigin = origin.replace(/\/+$/, "");
-  return `curl -fsSL ${cleanOrigin}/install-agent.sh | sudo bash -s -- --upgrade-only`;
+  return `curl -fsSL ${cleanOrigin}/install-agent.sh | sudo sh -s -- --upgrade-only`;
 }
 
 export async function copyTextWithFeedback(btn: HTMLElement, text: string): Promise<boolean> {
@@ -216,9 +221,187 @@ export async function copyTextWithFeedback(btn: HTMLElement, text: string): Prom
 
   const prev = btn.dataset.origLabel || btn.textContent || "";
   if (!btn.dataset.origLabel) btn.dataset.origLabel = prev;
-  btn.textContent = copied ? "✓ 已复制" : "⚠ 复制受阻，请手动框选";
+  const en = isEn();
+  btn.textContent = copied
+    ? en
+      ? "✓ Copied"
+      : "✓ 已复制"
+    : en
+      ? "⚠ Copy blocked"
+      : "⚠ 复制受阻，请手动框选";
   window.setTimeout(() => {
     btn.textContent = btn.dataset.origLabel || prev;
   }, 1800);
   return copied;
 }
+
+export function fmtMuteRemaining(mutedUntilSec: number | undefined, nowSec: number): string {
+  const end = Number(mutedUntilSec || 0);
+  if (!end || end <= nowSec) return "";
+  const remSec = end - nowSec;
+  const totalMin = Math.max(1, Math.ceil(remSec / 60));
+  if (totalMin < 60) return `${totalMin}m`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return m > 0 ? `${h}h${m}m` : `${h}h`;
+}
+
+// ---------------- Multi-Currency FinOps Cost Parser (Zero External Network Calls) ----------------
+
+export type CurrencyCode = "CNY" | "USD" | "EUR" | "HKD" | "GBP" | "JPY";
+
+export const DEFAULT_FX_RATES_TO_CNY: Record<CurrencyCode, number> = {
+  CNY: 1,
+  USD: 7.25,
+  EUR: 7.85,
+  HKD: 0.93,
+  GBP: 9.15,
+  JPY: 0.048,
+};
+
+export interface ParsedServerPrice {
+  status: "priced" | "free" | "empty" | "unparsed";
+  amount: number;
+  currency: CurrencyCode;
+  periodMonths: number;
+  monthlyInCurrency: number;
+}
+
+export function parsePriceLabel(raw: string): ParsedServerPrice {
+  const text = (raw || "").trim();
+  if (!text) {
+    return { status: "empty", amount: 0, currency: "CNY", periodMonths: 1, monthlyInCurrency: 0 };
+  }
+  const lower = text.toLowerCase();
+  if (
+    /免费|白嫖|赠机|永久0|free|\b0\s*(?:元|刀|usd|cny|rmb|eur|hkd)\b/i.test(lower) ||
+    /^[¥￥$€£]?\s*0(?:\.0+)?(?:\s*\/.*)?$/.test(lower)
+  ) {
+    return { status: "free", amount: 0, currency: "CNY", periodMonths: 12, monthlyInCurrency: 0 };
+  }
+
+  let currency: CurrencyCode = "CNY";
+  if (/hk\$|hkd|港币|港元/i.test(text)) {
+    currency = "HKD";
+  } else if (/jp[¥￥]|jpy|日元|円/i.test(text)) {
+    currency = "JPY";
+  } else if (/us\$|\$|usd|刀|美金|美元/i.test(text)) {
+    currency = "USD";
+  } else if (/€|eur|欧元|欧/i.test(text)) {
+    currency = "EUR";
+  } else if (/£|gbp|英镑|镑/i.test(text)) {
+    currency = "GBP";
+  } else if (/[¥￥]|cny|rmb|元|块/i.test(text)) {
+    currency = "CNY";
+  }
+
+  // Extract first positive decimal number (supports comma thousands like 1,299.50)
+  const numMatch = /(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?/.exec(text);
+  if (!numMatch) {
+    return { status: "unparsed", amount: 0, currency, periodMonths: 1, monthlyInCurrency: 0 };
+  }
+  const rawNum = `${numMatch[1].replace(/,/g, "")}${numMatch[2] ? `.${numMatch[2]}` : ""}`;
+  const amount = Number(rawNum);
+  if (!Number.isFinite(amount) || amount < 0) {
+    return { status: "unparsed", amount: 0, currency, periodMonths: 1, monthlyInCurrency: 0 };
+  }
+  if (amount === 0) {
+    return { status: "free", amount: 0, currency, periodMonths: 12, monthlyInCurrency: 0 };
+  }
+
+  // Match cycle after slash or explicit cycle words (check multi-year before single-year!)
+  const rest = text.slice(numMatch.index + numMatch[0].length);
+  const fullContext = `${text.slice(0, numMatch.index)} ${rest}`.toLowerCase();
+
+  let periodMonths = 1;
+  if (/3\s*(?:yr|y|年)|三年|36\s*(?:mo|m|个月)/.test(fullContext)) {
+    periodMonths = 36;
+  } else if (/2\s*(?:yr|y|年)|两年|二年|24\s*(?:mo|m|个月)/.test(fullContext)) {
+    periodMonths = 24;
+  } else if (/半年|6\s*(?:mo|m|个月)|semi[-\s]?annual/.test(fullContext)) {
+    periodMonths = 6;
+  } else if (/季付|每季|\/\s*(?:q|quarter|季)|3\s*(?:mo|m|个月)/.test(fullContext)) {
+    periodMonths = 3;
+  } else if (/年付|每年|\/\s*(?:yr|year|y|ann|年)|(?:\s|^)(?:yr|year)(?:\s|$)/.test(fullContext)) {
+    periodMonths = 12;
+  } else if (/月付|每月|\/\s*(?:mo|mon|month|m|月)/.test(fullContext)) {
+    periodMonths = 1;
+  }
+
+  return {
+    status: "priced",
+    amount,
+    currency,
+    periodMonths,
+    monthlyInCurrency: amount / periodMonths,
+  };
+}
+
+export interface FleetFinOpsSummary {
+  monthlyTotalCny: number;
+  yearlyTotalCny: number;
+  pricedCount: number;
+  freeCount: number;
+  unlabeledCount: number;
+  renewals30dCount: number;
+  renewals30dAmountCny: number;
+  renewals30dNodes: Array<{ name: string; daysLeft: number; priceLabel: string }>;
+}
+
+export function computeFleetFinOpsSummary(
+  servers: ClientServer[],
+  fxOverrides?: Partial<Record<CurrencyCode, number>>
+): FleetFinOpsSummary {
+  const rates: Record<CurrencyCode, number> = {
+    ...DEFAULT_FX_RATES_TO_CNY,
+    ...(fxOverrides || {}),
+  };
+
+  let monthlyTotalCny = 0;
+  let pricedCount = 0;
+  let freeCount = 0;
+  let unlabeledCount = 0;
+  let renewals30dCount = 0;
+  let renewals30dAmountCny = 0;
+  const renewals30dNodes: Array<{ name: string; daysLeft: number; priceLabel: string }> = [];
+
+  for (const s of servers) {
+    const parsed = parsePriceLabel(s.price_label);
+    const fx = rates[parsed.currency] > 0 ? rates[parsed.currency] : 1;
+
+    if (parsed.status === "priced") {
+      pricedCount += 1;
+      monthlyTotalCny += parsed.monthlyInCurrency * fx;
+    } else if (parsed.status === "free") {
+      freeCount += 1;
+    } else {
+      unlabeledCount += 1;
+    }
+
+    if (s.days_until_expiry !== null && s.days_until_expiry <= 30) {
+      renewals30dCount += 1;
+      if (parsed.status === "priced") {
+        renewals30dAmountCny += parsed.amount * fx;
+      }
+      renewals30dNodes.push({
+        name: s.name,
+        daysLeft: s.days_until_expiry,
+        priceLabel: s.price_label || "未标价",
+      });
+    }
+  }
+
+  renewals30dNodes.sort((a, b) => a.daysLeft - b.daysLeft);
+
+  return {
+    monthlyTotalCny: Math.round(monthlyTotalCny * 100) / 100,
+    yearlyTotalCny: Math.round(monthlyTotalCny * 12 * 100) / 100,
+    pricedCount,
+    freeCount,
+    unlabeledCount,
+    renewals30dCount,
+    renewals30dAmountCny: Math.round(renewals30dAmountCny * 100) / 100,
+    renewals30dNodes,
+  };
+}
+

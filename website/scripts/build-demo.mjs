@@ -2,6 +2,7 @@ import { build } from "esbuild";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { emitPwaIconsToDir } from "../../worker/scripts/pwa-icons.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const websiteRoot = resolve(__dirname, "..");
@@ -13,13 +14,14 @@ const outDir = resolve(websiteRoot, "docs", "public", "demo");
 mkdirSync(outDir, { recursive: true });
 
 // 1. Copy unmodified static assets from worker/web/
-for (const asset of ["styles.css", "theme-init.js", "favicon.svg"]) {
+for (const asset of ["styles.css", "theme-init.js", "favicon.svg", "manifest.webmanifest"]) {
   const src = resolve(webDir, asset);
   if (!existsSync(src)) {
     throw new Error(`[QuietPulse Demo] Missing source asset: ${src}`);
   }
   copyFileSync(src, resolve(outDir, asset));
 }
+emitPwaIconsToDir(outDir);
 
 // 2. Copy zero-backend demo shim & ribbon styles
 for (const demoFile of ["demo-shim.js", "demo-ribbon.css"]) {
@@ -36,6 +38,8 @@ let html = readFileSync(resolve(webDir, "index.html"), "utf8");
 const replacements = [
   ['<script src="/theme-init.js"></script>', '<script src="./theme-init.js"></script>'],
   ['<link rel="icon" type="image/svg+xml" href="/favicon.svg" />', '<link rel="icon" type="image/svg+xml" href="./favicon.svg" />'],
+  ['<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />', '<link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />'],
+  ['<link rel="manifest" href="/manifest.webmanifest" />', '<link rel="manifest" href="./manifest.webmanifest" />'],
   [
     '<link rel="stylesheet" href="/styles.css" />',
     '<link rel="stylesheet" href="./styles.css" />\n  <link rel="stylesheet" href="./demo-ribbon.css" />',

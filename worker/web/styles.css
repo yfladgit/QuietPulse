@@ -2661,3 +2661,105 @@ dialog.qp-dialog[open][data-closing] {
   background: rgba(245, 158, 11, 0.14);
   border: 1px solid rgba(245, 158, 11, 0.38);
 }
+
+.qp-res-alert-chip.crit {
+  color: var(--c-rose);
+  background: rgba(244, 63, 94, 0.14);
+  border-color: rgba(244, 63, 94, 0.38);
+}
+
+.qp-res-alert-chip.muted {
+  color: var(--c-cyan);
+  background: rgba(6, 182, 212, 0.13);
+  border-color: rgba(6, 182, 212, 0.35);
+}
+
+/* ================= FinOps Cost & Renewal Summary Strip ================= */
+.qp-finops-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1.1rem;
+  padding: 0.62rem 0.95rem;
+  margin-block-end: 0.9rem;
+  border-radius: 0.85rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card), var(--specular);
+  font-size: 0.79rem;
+}
+
+.qp-finops-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 1.15rem;
+}
+
+.qp-finops-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.38rem;
+  color: var(--fg-muted);
+}
+
+.qp-finops-item strong {
+  font-family: var(--font-mono);
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--fg);
+}
+
+.qp-finops-item.is-warn strong {
+  color: var(--c-amber);
+}
+
+.qp-finops-sep {
+  color: var(--border-strong);
+  user-select: none;
+}
+
+.qp-finops-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-inline-start: auto;
+}
+
+/* ================= Maintenance Mute Controls & Multi-Mount List ================= */
+.qp-mute-inline {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.qp-mini-muted-active {
+  color: var(--c-cyan);
+  border-color: rgba(6, 182, 212, 0.42);
+  background: rgba(6, 182, 212, 0.12);
+}
+
+.qp-mount-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.qp-mount-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 0.38rem;
+  background: var(--surface-solid);
+  border: 1px solid var(--border);
+  font-size: 0.72rem;
+}
+
+.qp-mount-chip.warn {
+  border-color: rgba(245, 158, 11, 0.45);
+  color: var(--c-amber);
+}
+

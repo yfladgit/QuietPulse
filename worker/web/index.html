@@ -4,9 +4,16 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
+  <meta name="theme-color" content="#070b12" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="QuietPulse" />
   <script src="/theme-init.js"></script>
   <title>QuietPulse — 边缘静默探针</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+  <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -34,10 +41,11 @@
           <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#auth-g)"/>
           <path d="M14 34h9l5-13 8 24 6-16 4 5h4" stroke="#fff" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
-        <div>
+        <div style="flex: 1; min-inline-size: 0;">
           <h1 id="auth-title">QuietPulse</h1>
-          <p>Cloudflare Edge · 零远控静默服务器探针</p>
+          <p id="auth-subtitle">Cloudflare Edge · 零远控静默服务器探针</p>
         </div>
+        <button type="button" id="btn-auth-lang" class="qp-mini-action qp-mono" title="Switch UI to English">EN</button>
       </div>
 
       <div id="auth-dev-banner" class="qp-banner qp-banner-warn" hidden>
@@ -46,7 +54,7 @@
 
       <form id="auth-form" class="qp-auth-form">
         <label class="qp-field">
-          <span>管理员访问口令</span>
+          <span id="auth-pwd-label">管理员访问口令</span>
           <input
             id="auth-password"
             type="password"
@@ -60,12 +68,15 @@
         <button type="submit" id="auth-submit" class="qp-btn qp-btn-primary qp-btn-block">
           解锁监控看板
         </button>
+        <button type="button" id="btn-passkey-login" class="qp-btn qp-btn-ghost qp-btn-block" hidden>
+          🔑 使用 Passkey 免密解锁
+        </button>
       </form>
 
       <footer class="qp-auth-foot">
-        <span>未鉴权请求零 D1 读取消耗</span>
+        <span id="auth-foot-1">未鉴权请求零 D1 读取消耗</span>
         <span>·</span>
-        <span>60s 短连接上报</span>
+        <span id="auth-foot-2">60s 短连接上报</span>
       </footer>
     </section>
   </main>
@@ -96,10 +107,10 @@
               <span class="qp-brand-name">QuietPulse</span>
               <span class="qp-shield-pill">
                 <span class="qp-live-dot"></span>
-                60s 短连接 · 零远控
+                <span id="brand-pill-text">60s 短连接 · 零远控</span>
               </span>
             </div>
-            <span class="qp-brand-sub">Cloudflare Workers + D1 边缘私有监控</span>
+            <span id="brand-sub-text" class="qp-brand-sub">Cloudflare Workers + D1 边缘私有监控</span>
           </div>
         </div>
 
@@ -108,22 +119,22 @@
           <div role="tablist" aria-label="QuietPulse 视图" class="qp-tablist">
             <button type="button" role="tab" id="tab-overview" aria-selected="true" data-tab="overview" class="qp-tab">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
-              <span>总览看板</span>
+              <span id="tab-label-overview">总览看板</span>
               <span id="nav-badge-nodes" class="qp-tab-count">0</span>
             </button>
             <button type="button" role="tab" id="tab-events" aria-selected="false" data-tab="events" class="qp-tab">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 8v4l3 3"/><circle cx="12" cy="12" r="9"/></svg>
-              <span>事件与告警流</span>
+              <span id="tab-label-events">事件与告警流</span>
               <span id="nav-badge-alerts" class="qp-tab-count" hidden>0</span>
             </button>
             <button type="button" role="tab" id="tab-manage" aria-selected="false" data-tab="manage" class="qp-tab">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 3v3m0 12v3M3 12h3m12 0h3m-2.6-6.4-2.1 2.1M8.7 15.3l-2.1 2.1m0-12.8 2.1 2.1m6.6 6.6 2.1 2.1"/><circle cx="12" cy="12" r="3.5"/></svg>
-              <span>节点接入与告警配置</span>
+              <span id="tab-label-manage">节点接入与告警配置</span>
             </button>
           </div>
         </nav>
 
-        <!-- Right Controls: Live Refresh (Pause/Resume), Theme, Logout -->
+        <!-- Right Controls: Live Refresh (Pause/Resume), Language, Theme, Logout -->
         <div class="qp-topbar-actions">
           <div id="live-ctrl" class="qp-live-ctrl" role="group" aria-label="实时状态刷新控制">
             <button type="button" id="btn-refresh" class="qp-live-btn" title="立即手动刷新一次">
@@ -136,10 +147,12 @@
             </button>
           </div>
 
+          <button type="button" id="btn-lang-toggle" class="qp-icon-btn qp-mono" title="Switch UI to English" aria-label="Switch UI to English">EN</button>
+
           <div class="qp-theme-seg" role="group" aria-label="界面主题模式">
-            <button type="button" data-theme-mode="system" class="qp-theme-btn" title="跟随系统">自动</button>
-            <button type="button" data-theme-mode="light" class="qp-theme-btn" title="浅色模式">浅色</button>
-            <button type="button" data-theme-mode="dark" class="qp-theme-btn" title="深色模式">深色</button>
+            <button type="button" id="theme-btn-system" data-theme-mode="system" class="qp-theme-btn" title="跟随系统">自动</button>
+            <button type="button" id="theme-btn-light" data-theme-mode="light" class="qp-theme-btn" title="浅色模式">浅色</button>
+            <button type="button" id="theme-btn-dark" data-theme-mode="dark" class="qp-theme-btn" title="深色模式">深色</button>
           </div>
 
           <button type="button" id="btn-logout" class="qp-icon-btn" title="锁定并退出登录" aria-label="退出登录">
@@ -151,7 +164,7 @@
 
     <div id="top-dev-warning" class="qp-top-notice" hidden>
       <div class="qp-banner qp-banner-warn qp-banner-inline">
-        <span>本地调试模式：当前使用默认口令，部署上线前请执行 <code>wrangler secret put ADMIN_PASSWORD</code> 设置专属强口令。</span>
+        <span id="dev-warn-text">本地调试模式：当前使用默认口令，部署上线前请执行 <code>wrangler secret put ADMIN_PASSWORD</code> 设置专属强口令。</span>
         <button type="button" id="btn-dismiss-dev-warn" class="qp-banner-close" aria-label="关闭提示">✕</button>
       </div>
     </div>
@@ -164,13 +177,16 @@
         <!-- 4 Sculpted Bento Hero KPI Cards -->
         <div id="kpi-strip" class="qp-kpi-grid"></div>
 
+        <!-- Lightweight FinOps Multi-Currency Cost & Renewal Summary Strip (Zero D1 Reads) -->
+        <div id="finops-strip" class="qp-finops-strip" hidden></div>
+
         <!-- Filter, Search & Layout Density Bar -->
         <div class="qp-toolbar">
           <div class="qp-filter-pills" role="group" aria-label="节点分组筛选">
-            <button type="button" data-filter="all" class="qp-pill active">全部节点 <span id="cnt-all">0</span></button>
-            <button type="button" data-filter="overseas" class="qp-pill">海外节点 <span id="cnt-overseas">0</span></button>
-            <button type="button" data-filter="domestic" class="qp-pill">国内节点 <span id="cnt-domestic">0</span></button>
-            <button type="button" data-filter="attention" class="qp-pill">异常 / 预警 <span id="cnt-attention">0</span></button>
+            <button type="button" data-filter="all" class="qp-pill active"><span id="filter-lbl-all">全部节点</span> <span id="cnt-all">0</span></button>
+            <button type="button" data-filter="overseas" class="qp-pill"><span id="filter-lbl-overseas">海外节点</span> <span id="cnt-overseas">0</span></button>
+            <button type="button" data-filter="domestic" class="qp-pill"><span id="filter-lbl-domestic">国内节点</span> <span id="cnt-domestic">0</span></button>
+            <button type="button" data-filter="attention" class="qp-pill"><span id="filter-lbl-attention">异常 / 预警</span> <span id="cnt-attention">0</span></button>
           </div>
 
           <div class="qp-toolbar-right">
@@ -190,11 +206,11 @@
             <div class="qp-view-switch" role="group" aria-label="展示视图模式">
               <button type="button" id="mode-cards" class="qp-switch-btn active">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
-                仪表卡片
+                <span id="mode-lbl-cards">仪表卡片</span>
               </button>
               <button type="button" id="mode-table" class="qp-switch-btn">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
-                紧凑对比表
+                <span id="mode-lbl-table">紧凑对比表</span>
               </button>
             </div>
             <button type="button" id="btn-quick-enroll" class="qp-btn qp-btn-ghost qp-btn-sm">
@@ -208,15 +224,15 @@
 
         <!-- Empty State -->
         <div id="empty-state" class="qp-empty-card" hidden>
-          <h2>尚未添加监控节点</h2>
-          <p>点击右上角「+ 新增服务器」为你的 6 台 Linux 主机创建独立上报 Token 与只读沙箱安装命令。</p>
+          <h2 id="empty-title">尚未添加监控节点</h2>
+          <p id="empty-desc">点击右上角「+ 新增服务器」为你的 Linux / OpenWrt / FreeBSD 主机创建独立上报 Token 与只读沙箱安装命令。</p>
           <button type="button" id="btn-empty-add" class="qp-btn qp-btn-primary">+ 添加第一台服务器</button>
         </div>
 
         <!-- No Search Match State -->
         <div id="search-empty-state" class="qp-empty-card" hidden>
           <h2 id="search-empty-title">未找到匹配的服务器</h2>
-          <p>支持按节点名称、ID、地区标签或备注关键词搜索。</p>
+          <p id="search-empty-desc">支持按节点名称、ID、地区标签或备注关键词搜索。</p>
           <button type="button" id="btn-reset-filters" class="qp-btn qp-btn-ghost">清空搜索与筛选</button>
         </div>
 
@@ -231,15 +247,15 @@
             <caption id="servers-table-caption" class="qp-sr-only">服务器实时负载、月度计费流量与到期对比表</caption>
             <thead>
               <tr>
-                <th>服务器 / 区域</th>
-                <th>状态 / 心跳</th>
+                <th id="th-srv-region">服务器 / 区域</th>
+                <th id="th-srv-status">状态 / 心跳</th>
                 <th class="num">CPU (Load)</th>
-                <th class="num">内存</th>
-                <th class="num">磁盘</th>
-                <th class="num">近1m均速</th>
-                <th>月度计费流量进度</th>
-                <th class="num">续费到期</th>
-                <th class="num">操作</th>
+                <th id="th-srv-mem" class="num">内存</th>
+                <th id="th-srv-disk" class="num">磁盘</th>
+                <th id="th-srv-rate" class="num">近1m均速</th>
+                <th id="th-srv-quota">月度计费流量进度</th>
+                <th id="th-srv-expiry" class="num">续费到期</th>
+                <th id="th-srv-actions" class="num">操作</th>
               </tr>
             </thead>
             <tbody id="servers-tbody"></tbody>
@@ -255,11 +271,11 @@
       <div class="qp-panel-inner">
         <div class="qp-toolbar">
           <div class="qp-filter-pills" role="group" aria-label="事件类型筛选">
-            <button type="button" data-evcat="all" class="qp-pill ev-pill active">全部记录</button>
-            <button type="button" data-evcat="offline" class="qp-pill ev-pill">离线 / 恢复 / 抖动自愈</button>
-            <button type="button" data-evcat="traffic" class="qp-pill ev-pill">月流量预警</button>
-            <button type="button" data-evcat="resource" class="qp-pill ev-pill">持续资源异常</button>
-            <button type="button" data-evcat="expiry" class="qp-pill ev-pill">续费到期提醒</button>
+            <button type="button" id="ev-pill-all" data-evcat="all" class="qp-pill ev-pill active">全部记录</button>
+            <button type="button" id="ev-pill-offline" data-evcat="offline" class="qp-pill ev-pill">离线 / 恢复 / 抖动自愈</button>
+            <button type="button" id="ev-pill-traffic" data-evcat="traffic" class="qp-pill ev-pill">月流量预警</button>
+            <button type="button" id="ev-pill-resource" data-evcat="resource" class="qp-pill ev-pill">持续资源异常</button>
+            <button type="button" id="ev-pill-expiry" data-evcat="expiry" class="qp-pill ev-pill">续费到期提醒</button>
           </div>
           <div class="qp-toolbar-right">
             <button type="button" id="btn-run-cron" class="qp-btn qp-btn-ghost qp-btn-sm">
@@ -272,11 +288,11 @@
           <table class="qp-table qp-stack-table">
             <thead>
               <tr>
-                <th>发生时间 (UTC+8)</th>
-                <th>节点名称</th>
-                <th>事件类别</th>
-                <th>事件详情（含补传采样与流量续算）</th>
-                <th class="num">告警投递</th>
+                <th id="th-ev-time">发生时间 (UTC+8)</th>
+                <th id="th-ev-node">节点名称</th>
+                <th id="th-ev-cat">事件类别</th>
+                <th id="th-ev-detail">事件详情（含补传采样与流量续算）</th>
+                <th id="th-ev-delivery" class="num">告警投递</th>
               </tr>
             </thead>
             <tbody id="events-tbody"></tbody>
@@ -294,15 +310,15 @@
         <div class="qp-subnav-bar">
           <div class="qp-subtabs" role="tablist" aria-label="配置功能分区">
             <button type="button" role="tab" id="subtab-nodes" data-subtab="nodes" aria-selected="true" aria-controls="subpanel-nodes" class="qp-subtab">
-              <span>节点接入与脚本</span>
+              <span id="subtab-lbl-nodes">节点接入与脚本</span>
               <span id="subtab-nodes-count" class="qp-subtab-badge qp-mono">0</span>
             </button>
             <button type="button" role="tab" id="subtab-notify" data-subtab="notify" aria-selected="false" aria-controls="subpanel-notify" class="qp-subtab">
-              <span>告警通知通道</span>
+              <span id="subtab-lbl-notify">告警通知通道</span>
               <span id="subtab-notify-badge" class="qp-subtab-badge" hidden></span>
             </button>
             <button type="button" role="tab" id="subtab-system" data-subtab="system" aria-selected="false" aria-controls="subpanel-system" class="qp-subtab">
-              <span>系统健康与安全</span>
+              <span id="subtab-lbl-system">系统健康与安全</span>
               <span id="subtab-cron-dot" class="qp-subtab-dot" aria-hidden="true"></span>
             </button>
           </div>
@@ -324,18 +340,18 @@
           <div class="qp-surface-card qp-enroll-card">
             <div class="qp-card-head qp-card-head-compact">
               <div>
-                <h2>⚡ 单次自动接入新服务器（用过即作废）</h2>
-                <p>在目标 VPS 运行一条命令即可自动识别系统/架构/网卡并由 Cloudflare 原生判别国内外与离线阈值，建档后可随时修改参数</p>
+                <h2 id="enroll-card-title">⚡ 单次自动接入新服务器（用过即作废）</h2>
+                <p id="enroll-card-desc">在目标 Linux / OpenWrt / FreeBSD 主机运行一条命令即可自动识别系统/架构/网卡并由 Cloudflare 原生判别国内外与离线阈值</p>
               </div>
             </div>
 
             <div class="qp-enroll-controls">
               <label class="qp-field">
-                <span>预设节点名称（可选，留空自动用主机名）</span>
-                <input type="text" id="enroll-preset-name" placeholder="例如：Oracle-Seoul-ARM / CN-Shanghai-ECS" maxlength="48" />
+                <span id="enroll-preset-lbl">预设节点名称（可选，留空自动用主机名）</span>
+                <input type="text" id="enroll-preset-name" placeholder="例如：Oracle-Seoul-ARM / OpenWrt-Home" maxlength="48" />
               </label>
               <label class="qp-field qp-enroll-ttl">
-                <span>未使用有效期</span>
+                <span id="enroll-ttl-lbl">未使用有效期</span>
                 <select id="enroll-ttl">
                   <option value="15">15 分钟</option>
                   <option value="30" selected>30 分钟（推荐）</option>
@@ -350,7 +366,7 @@
             <div id="enroll-cmd-box" class="qp-installer-box qp-enroll-box" hidden>
               <div class="qp-installer-head">
                 <div>
-                  <strong>单次自动接入命令（仅限 1 台服务器 · 用过立即作废）</strong>
+                  <strong id="enroll-box-title">单次自动接入命令（仅限 1 台服务器 · 用过立即作废）</strong>
                   <span id="enroll-cmd-meta" class="qp-installer-sub"></span>
                 </div>
                 <div class="qp-installer-btns">
@@ -360,13 +376,13 @@
               </div>
               <pre id="enroll-cmd-pre" class="qp-code-block"></pre>
               <div class="qp-installer-tips">
-                <span>安全说明：接入码仅用于注册换发该机独立 Token，<strong>注册成功瞬间即永久作废</strong>，绝不写入 VPS 硬盘；不访问任何第三方 IP 接口。</span>
+                <span>安全说明：接入码仅用于注册换发该机独立 Token，<strong>注册成功瞬间即永久作废</strong>，绝不写入主机硬盘；不访问任何第三方 IP 接口。</span>
               </div>
             </div>
 
             <div id="enroll-pending-wrap" class="qp-enroll-pending" hidden>
               <div class="qp-enroll-pending-head">
-                <span>待核销的单次接入码</span>
+                <span id="enroll-pending-title">待核销的单次接入码</span>
               </div>
               <div id="enroll-pending-list" class="qp-manage-nodes"></div>
             </div>
@@ -376,8 +392,8 @@
           <div class="qp-surface-card">
             <div class="qp-card-head qp-card-head-toolbar">
               <div>
-                <h2>已有节点管理（点击任意节点弹窗查看部署 / 升级脚本）</h2>
-                <p>每台 VPS 独立 Token · 纯出站 60s 短连接 · 零入站端口 · systemd 32MB 内存沙箱</p>
+                <h2 id="fleet-list-title">已有节点管理（点击任意节点弹窗查看部署 / 升级脚本）</h2>
+                <p id="fleet-list-desc">每台主机独立 Token · 纯出站 60s 短连接 · 零入站端口 · systemd / OpenRC / procd / rc.d 沙箱</p>
               </div>
               <div class="qp-search-wrap qp-manage-search">
                 <label for="manage-node-search" class="qp-sr-only">筛选已有节点</label>
@@ -406,15 +422,24 @@
             <div class="qp-card-head">
               <div>
                 <h2 id="notify-form-title">告警通知通道（Notifier）</h2>
-                <p>支持邮件与企业微信 / Telegram 多通道并行推送；支持面板 AES-256-GCM 加密直配与 Cloudflare Secret 双轨兼容</p>
+                <p id="notify-form-desc">支持邮件与企业微信 / Telegram 多通道并行推送；支持面板 AES-256-GCM 加密直配与 Cloudflare Secret 双轨兼容</p>
               </div>
             </div>
 
             <div class="qp-form-stack">
-              <label class="qp-field-inline qp-master-toggle">
-                <input type="checkbox" id="cfg-notify-enabled" name="enabled" checked />
-                <span>启用全局告警推送（离线 / 恢复 / 流量 80%&95% / 到期 7&1 天）</span>
-              </label>
+              <div class="qp-field-row" style="align-items: center;">
+                <label class="qp-field-inline qp-master-toggle" style="margin: 0;">
+                  <input type="checkbox" id="cfg-notify-enabled" name="enabled" checked />
+                  <span id="lbl-notify-master">启用全局告警推送（离线 / 恢复 / 流量 80%&95% / OOM / 资源 / 到期）</span>
+                </label>
+                <label class="qp-field">
+                  <span id="lbl-alert-locale">外发告警通知语言 (Alert Push Language)</span>
+                  <select id="cfg-alert-locale" name="alertLocale">
+                    <option value="zh">简体中文 (默认)</option>
+                    <option value="en">English (International / Discord / Ntfy)</option>
+                  </select>
+                </label>
+              </div>
 
               <div id="notify-binding-warn" class="qp-banner qp-banner-warn" role="status" hidden></div>
 
@@ -428,7 +453,7 @@
                       <option value="cf_email">Cloudflare Email Sending (原生 send_email 绑定，零第三方依赖)</option>
                       <option value="resend">Resend HTTP API (不改动主域名已有 MX 记录)</option>
                       <option value="brevo">Brevo HTTP API (不改动主域名已有 MX 记录)</option>
-                      <option value="none">不启用邮件（仅用下方企业微信 / Telegram 推送）</option>
+                      <option value="none">不启用邮件（仅用下方即时通讯 / App 推送通道）</option>
                       <option value="console">仅记录事件日志 (本地调试 / 暂不外发)</option>
                     </select>
                   </label>
@@ -559,6 +584,247 @@
                       </div>
                     </details>
                   </div>
+
+                  <!-- Bark (iOS Direct Push) Card -->
+                  <div class="qp-im-card">
+                    <div class="qp-im-head">
+                      <span class="qp-channel-label">
+                        <input type="checkbox" id="cfg-notify-bark" name="barkEnabled" />
+                        <label for="cfg-notify-bark">Bark iOS 强提醒直推</label>
+                      </span>
+                      <span id="tag-bark-status" class="qp-tag">未配置</span>
+                    </div>
+                    <details id="bark-cred-details" class="qp-im-details">
+                      <summary class="qp-im-summary">配置 Bark 地址（支持官方 api.day.app 与自建公网 HTTPS）</summary>
+                      <div class="qp-im-body">
+                        <div class="qp-field">
+                          <label for="cfg-bark-url">Bark 推送地址（只写不回显，留空保持原值）</label>
+                          <span id="bark-url-hint" class="qp-field-hint">填写形如 <code>https://api.day.app/YourDeviceKey</code> 或自建 HTTPS 地址；严重告警自动映射 iOS <code>timeSensitive</code> 时效性通知。</span>
+                          <div class="qp-secret-input-wrap">
+                            <input
+                              type="password"
+                              id="cfg-bark-url"
+                              placeholder="https://api.day.app/YourDeviceKey"
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                              aria-describedby="bark-url-hint"
+                            />
+                            <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-bark-url" aria-pressed="false" aria-label="显示 Bark 地址">显示</button>
+                          </div>
+                        </div>
+                        <div id="bark-vault-bar" class="qp-im-vault-bar" hidden>
+                          <span id="bark-vault-note" class="qp-muted-xs qp-mono"></span>
+                          <button type="button" id="btn-clear-bark" class="qp-mini-action qp-mini-danger">清除面板凭证</button>
+                        </div>
+                      </div>
+                    </details>
+                  </div>
+
+                  <!-- Feishu / Lark Bot Card -->
+                  <div class="qp-im-card">
+                    <div class="qp-im-head">
+                      <span class="qp-channel-label">
+                        <input type="checkbox" id="cfg-notify-feishu" name="feishuEnabled" />
+                        <label for="cfg-notify-feishu">飞书 / Lark 群机器人卡片推送</label>
+                      </span>
+                      <span id="tag-feishu-status" class="qp-tag">未配置</span>
+                    </div>
+                    <details id="feishu-cred-details" class="qp-im-details">
+                      <summary class="qp-im-summary">配置飞书 Webhook 与可选 HMAC-SHA256 签名密钥</summary>
+                      <div class="qp-im-body">
+                        <div class="qp-field">
+                          <label for="cfg-feishu-url">飞书 / Lark Webhook URL（只写不回显）</label>
+                          <span id="feishu-url-hint" class="qp-field-hint">仅允许官方 <code>open.feishu.cn</code> 或 <code>open.larksuite.com</code> 机器人地址。</span>
+                          <div class="qp-secret-input-wrap">
+                            <input
+                              type="password"
+                              id="cfg-feishu-url"
+                              placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                              aria-describedby="feishu-url-hint"
+                            />
+                            <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-feishu-url" aria-pressed="false" aria-label="显示飞书 Webhook">显示</button>
+                          </div>
+                        </div>
+                        <div class="qp-field">
+                          <label for="cfg-feishu-secret">签名校验密钥（可选 · 若机器人开启了签名校验请填写）</label>
+                          <div class="qp-secret-input-wrap">
+                            <input
+                              type="password"
+                              id="cfg-feishu-secret"
+                              placeholder="留空则不附带签名"
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                            />
+                            <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-feishu-secret" aria-pressed="false" aria-label="显示飞书加签密钥">显示</button>
+                          </div>
+                        </div>
+                        <div id="feishu-vault-bar" class="qp-im-vault-bar" hidden>
+                          <span id="feishu-vault-note" class="qp-muted-xs qp-mono"></span>
+                          <button type="button" id="btn-clear-feishu" class="qp-mini-action qp-mini-danger">清除面板凭证</button>
+                        </div>
+                      </div>
+                    </details>
+                  </div>
+
+                  <!-- DingTalk Robot Card -->
+                  <div class="qp-im-card">
+                    <div class="qp-im-head">
+                      <span class="qp-channel-label">
+                        <input type="checkbox" id="cfg-notify-dingtalk" name="dingtalkEnabled" />
+                        <label for="cfg-notify-dingtalk">钉钉群机器人 Webhook</label>
+                      </span>
+                      <span id="tag-dingtalk-status" class="qp-tag">未配置</span>
+                    </div>
+                    <details id="dingtalk-cred-details" class="qp-im-details">
+                      <summary class="qp-im-summary">配置钉钉 Webhook 与可选 SEC 加签密钥</summary>
+                      <div class="qp-im-body">
+                        <div class="qp-field">
+                          <label for="cfg-dingtalk-url">钉钉 Webhook URL（只写不回显）</label>
+                          <span id="dingtalk-url-hint" class="qp-field-hint">仅允许官方 <code>https://oapi.dingtalk.com/robot/send?access_token=...</code>。</span>
+                          <div class="qp-secret-input-wrap">
+                            <input
+                              type="password"
+                              id="cfg-dingtalk-url"
+                              placeholder="https://oapi.dingtalk.com/robot/send?access_token=..."
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                              aria-describedby="dingtalk-url-hint"
+                            />
+                            <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-dingtalk-url" aria-pressed="false" aria-label="显示钉钉 Webhook">显示</button>
+                          </div>
+                        </div>
+                        <div class="qp-field">
+                          <label for="cfg-dingtalk-secret">加签密钥 SEC...（可选 · 推荐开启机器人加签安全设置）</label>
+                          <div class="qp-secret-input-wrap">
+                            <input
+                              type="password"
+                              id="cfg-dingtalk-secret"
+                              placeholder="SEC..."
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                            />
+                            <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-dingtalk-secret" aria-pressed="false" aria-label="显示钉钉加签密钥">显示</button>
+                          </div>
+                        </div>
+                        <div id="dingtalk-vault-bar" class="qp-im-vault-bar" hidden>
+                          <span id="dingtalk-vault-note" class="qp-muted-xs qp-mono"></span>
+                          <button type="button" id="btn-clear-dingtalk" class="qp-mini-action qp-mini-danger">清除面板凭证</button>
+                        </div>
+                      </div>
+                    </details>
+                  </div>
+
+                  <!-- Discord Webhook Card -->
+                  <div class="qp-im-card">
+                    <div class="qp-im-head">
+                      <span class="qp-channel-label">
+                        <input type="checkbox" id="cfg-notify-discord" name="discordEnabled" />
+                        <label for="cfg-notify-discord">Discord 频道 Webhook (Embed 卡片)</label>
+                      </span>
+                      <span id="tag-discord-status" class="qp-tag">未配置</span>
+                    </div>
+                    <details id="discord-cred-details" class="qp-im-details">
+                      <summary class="qp-im-summary">配置官方 Discord Webhook 地址</summary>
+                      <div class="qp-im-body">
+                        <div class="qp-field">
+                          <label for="cfg-discord-url">Discord Webhook URL（只写不回显）</label>
+                          <span id="discord-url-hint" class="qp-field-hint">仅允许官方 <code>https://discord.com/api/webhooks/...</code> 地址。</span>
+                          <div class="qp-secret-input-wrap">
+                            <input
+                              type="password"
+                              id="cfg-discord-url"
+                              placeholder="https://discord.com/api/webhooks/..."
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                              aria-describedby="discord-url-hint"
+                            />
+                            <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-discord-url" aria-pressed="false" aria-label="显示 Discord Webhook">显示</button>
+                          </div>
+                        </div>
+                        <div id="discord-vault-bar" class="qp-im-vault-bar" hidden>
+                          <span id="discord-vault-note" class="qp-muted-xs qp-mono"></span>
+                          <button type="button" id="btn-clear-discord" class="qp-mini-action qp-mini-danger">清除面板凭证</button>
+                        </div>
+                      </div>
+                    </details>
+                  </div>
+
+                  <!-- Ntfy Push Card -->
+                  <div class="qp-im-card">
+                    <div class="qp-im-head">
+                      <span class="qp-channel-label">
+                        <input type="checkbox" id="cfg-notify-ntfy" name="ntfyEnabled" />
+                        <label for="cfg-notify-ntfy">Ntfy 轻量推送（支持 ntfy.sh 与自建实例）</label>
+                      </span>
+                      <span id="tag-ntfy-status" class="qp-tag">未配置</span>
+                    </div>
+                    <details id="ntfy-cred-details" class="qp-im-details">
+                      <summary class="qp-im-summary">配置加密主题地址与可选 Bearer Token</summary>
+                      <div class="qp-im-body">
+                        <div class="qp-field">
+                          <label for="cfg-ntfy-url">Ntfy 主题完整 URL（AES-256-GCM 加密保护随机主题名）</label>
+                          <span id="ntfy-url-hint" class="qp-field-hint">形如 <code>https://ntfy.sh/my-secret-topic</code> 或自建公网 HTTPS 实例；原生 JSON UTF-8 推送，完美支持中文标题。</span>
+                          <div class="qp-secret-input-wrap">
+                            <input
+                              type="password"
+                              id="cfg-ntfy-url"
+                              placeholder="https://ntfy.sh/my-secret-topic"
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                              aria-describedby="ntfy-url-hint"
+                            />
+                            <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-ntfy-url" aria-pressed="false" aria-label="显示 Ntfy 主题地址">显示</button>
+                          </div>
+                        </div>
+                        <div class="qp-field">
+                          <label for="cfg-ntfy-token">Ntfy 访问令牌 Access Token（可选 · 私有实例鉴权）</label>
+                          <div class="qp-secret-input-wrap">
+                            <input
+                              type="password"
+                              id="cfg-ntfy-token"
+                              placeholder="tk_..."
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                            />
+                            <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-ntfy-token" aria-pressed="false" aria-label="显示 Ntfy 访问令牌">显示</button>
+                          </div>
+                        </div>
+                        <div id="ntfy-vault-bar" class="qp-im-vault-bar" hidden>
+                          <span id="ntfy-vault-note" class="qp-muted-xs qp-mono"></span>
+                          <button type="button" id="btn-clear-ntfy" class="qp-mini-action qp-mini-danger">清除面板凭证</button>
+                        </div>
+                      </div>
+                    </details>
+                  </div>
+                </div>
+              </fieldset>
+
+              <!-- Section 2.5: Weekly Health & Renewal Digest -->
+              <fieldset class="qp-notify-group">
+                <legend class="qp-notify-legend">每周健康与续费摘要周报（存活巡检定心丸）</legend>
+                <div class="qp-form-stack">
+                  <label class="qp-field-inline">
+                    <input type="checkbox" id="cfg-weekly-digest" name="weeklyDigestEnabled" />
+                    <span>每周一 09:00 (UTC+8) 自动推送「近 7 日真实采样可用率 + 流量池汇总 + 30 天内待续费清单」（复用每日 Cron 游标，零额外定时开销）</span>
+                  </label>
                 </div>
               </fieldset>
 
@@ -619,6 +885,7 @@
               <div class="qp-btn-row">
                 <button type="submit" id="btn-save-notify" class="qp-btn qp-btn-primary">保存通知设置</button>
                 <button type="button" id="btn-test-notify" class="qp-btn qp-btn-ghost">发送测试通知</button>
+                <button type="button" id="btn-send-digest" class="qp-btn qp-btn-ghost">立即推送一份周报</button>
               </div>
             </div>
           </form>
@@ -631,7 +898,7 @@
           <div class="qp-system-grid">
             <div id="cron-health-card" class="qp-surface-card qp-guardrail-card">
               <div class="qp-cron-head">
-                <h3>边缘 Cron 巡检与归档健康度</h3>
+                <h3 id="cron-card-title">边缘 Cron 巡检与归档健康度</h3>
                 <span id="cron-health-badge" class="qp-status-pill qp-status-pending">○ 检测中</span>
               </div>
               <dl class="qp-cron-list">
@@ -639,6 +906,8 @@
                 <dd id="cron-last-hourly" class="qp-mono">—</dd>
                 <dt>最近每日维护</dt>
                 <dd id="cron-last-daily" class="qp-mono">—</dd>
+                <dt>最近健康周报</dt>
+                <dd id="cron-last-weekly" class="qp-mono">—</dd>
                 <dt>Worker 版本</dt>
                 <dd id="sys-worker-ver" class="qp-mono">—</dd>
                 <dt>Agent 集群版本</dt>
@@ -652,18 +921,18 @@
             </div>
 
             <div class="qp-surface-card qp-guardrail-card">
-              <h3>通用 Agent 运维命令速查</h3>
+              <h3 id="cheatsheet-title">通用 Agent 运维命令速查</h3>
               <div class="qp-cmd-cheatsheet">
                 <div class="qp-cmd-mini">
                   <div class="qp-cmd-mini-head">
-                    <span>无感原地升级（保留现有 Token 与优选 IP）</span>
+                    <span id="cheatsheet-upg-lbl">无感原地升级（保留现有 Token 与优选 IP）</span>
                     <button type="button" id="btn-sys-copy-upgrade" class="qp-mini-action">复制</button>
                   </div>
                   <pre id="sys-upgrade-pre" class="qp-code-block qp-code-compact"></pre>
                 </div>
                 <div class="qp-cmd-mini">
                   <div class="qp-cmd-mini-head">
-                    <span>彻底卸载 Agent 与沙箱配置</span>
+                    <span id="cheatsheet-uninst-lbl">彻底卸载 Agent 与沙箱配置</span>
                     <button type="button" id="btn-sys-copy-uninstall" class="qp-mini-action">复制</button>
                   </div>
                   <pre id="sys-uninstall-pre" class="qp-code-block qp-code-compact"></pre>
@@ -672,7 +941,28 @@
             </div>
 
             <div class="qp-surface-card qp-guardrail-card qp-system-span">
-              <h3>配置备份与恢复（安全脱敏 JSON）</h3>
+              <h3 id="passkey-card-title">WebAuthn / Passkey 硬件免密解锁（零第三方依赖）</h3>
+              <p id="passkey-card-desc" class="qp-muted-xs" style="margin: 0 0 0.75rem;">
+                使用 Cloudflare 原生 Web Crypto (ES256 P-256 / Ed25519) 校验指纹、Face ID、Windows Hello 或 YubiKey，免输口令秒开面板。
+              </p>
+              <div class="qp-enroll-controls" style="margin-block-end: 0.65rem;">
+                <input
+                  type="text"
+                  id="passkey-label-input"
+                  placeholder="设备备注（如 MacBook Touch ID / iPhone）"
+                  maxlength="40"
+                  style="max-inline-size: 20rem;"
+                />
+                <button type="button" id="btn-register-passkey" class="qp-btn qp-btn-primary qp-btn-sm">
+                  + 绑定当前设备 Passkey
+                </button>
+              </div>
+              <div id="passkeys-list" class="qp-manage-nodes"></div>
+              <div id="passkey-msg" class="qp-status-note" role="status" aria-live="polite" style="margin-block-start: 0.6rem;" hidden></div>
+            </div>
+
+            <div class="qp-surface-card qp-guardrail-card qp-system-span">
+              <h3 id="backup-card-title">配置备份与恢复（安全脱敏 JSON）</h3>
               <p class="qp-muted-xs" style="margin: 0 0 0.75rem;">
                 用于跨账号迁移或批量配置归档。导出的 JSON 严格剔除节点 Token 哈希、企业微信 Webhook 与 Telegram Bot Token 密文，可安全存盘；导入时按节点 ID 原地更新非涉密参数并自动保留现有 Token、历史流量与通知密文。
               </p>
@@ -716,9 +1006,10 @@
         <p id="detail-subtitle" class="qp-dialog-sub"></p>
       </div>
       <div class="qp-dialog-header-actions">
+        <div id="detail-mute-controls" class="qp-mute-inline"></div>
         <button type="button" id="btn-detail-edit" class="qp-btn qp-btn-ghost qp-btn-sm">配置</button>
         <form method="dialog">
-          <button type="submit" class="qp-btn qp-btn-ghost qp-btn-sm" autofocus aria-label="关闭节点详情弹窗">关闭 (Esc)</button>
+          <button type="submit" id="btn-detail-close" class="qp-btn qp-btn-ghost qp-btn-sm" autofocus aria-label="关闭节点详情弹窗">关闭 (Esc)</button>
         </form>
       </div>
     </div>
@@ -727,10 +1018,10 @@
       <!-- Time Window Selector -->
       <div class="qp-chart-toolbar">
         <div class="qp-filter-pills" role="group" aria-label="图表历史跨度">
-          <button type="button" data-range="24h" class="qp-pill range-pill active">24 小时</button>
-          <button type="button" data-range="7d" class="qp-pill range-pill">7 天明细</button>
-          <button type="button" data-range="30d" class="qp-pill range-pill">30 天月线</button>
-          <button type="button" data-range="90d" class="qp-pill range-pill">90 天季线</button>
+          <button type="button" id="range-24h" data-range="24h" class="qp-pill range-pill active">24 小时</button>
+          <button type="button" id="range-7d" data-range="7d" class="qp-pill range-pill">7 天明细</button>
+          <button type="button" id="range-30d" data-range="30d" class="qp-pill range-pill">30 天月线</button>
+          <button type="button" id="range-90d" data-range="90d" class="qp-pill range-pill">90 天季线</button>
         </div>
         <span id="detail-source-tag" class="qp-mono qp-muted-xs"></span>
       </div>
@@ -739,10 +1030,10 @@
       <div class="qp-charts-grid">
         <div class="qp-chart-card">
           <div class="qp-chart-head">
-            <h3>CPU 与内存占用率趋势</h3>
+            <h3 id="chart-cpu-title">CPU 与内存占用率趋势</h3>
             <div class="qp-legend">
-              <span><i style="background: var(--c-cyan)"></i>CPU 均值</span>
-              <span><i style="background: var(--c-violet)"></i>内存 %</span>
+              <span><i style="background: var(--c-cyan)"></i>CPU</span>
+              <span><i style="background: var(--c-violet)"></i>RAM %</span>
             </div>
             <span id="chart-load-readout" class="qp-chart-readout qp-mono">移动鼠标查看各时刻明细</span>
           </div>
@@ -751,10 +1042,10 @@
 
         <div class="qp-chart-card">
           <div class="qp-chart-head">
-            <h3>分时段网络流量消耗</h3>
+            <h3 id="chart-net-title">分时段网络流量消耗</h3>
             <div class="qp-legend">
-              <span><i style="background: var(--c-emerald)"></i>下行 RX</span>
-              <span><i style="background: var(--c-indigo)"></i>上行 TX</span>
+              <span><i style="background: var(--c-emerald)"></i>RX</span>
+              <span><i style="background: var(--c-indigo)"></i>TX</span>
             </div>
             <span id="chart-net-readout" class="qp-chart-readout qp-mono">上下行流量堆叠分布</span>
           </div>
@@ -933,7 +1224,7 @@
       <div class="qp-dialog-header-actions">
         <button type="button" id="btn-script-edit" class="qp-btn qp-btn-ghost qp-btn-sm">编辑参数</button>
         <form method="dialog">
-          <button type="submit" class="qp-btn qp-btn-ghost qp-btn-sm" aria-label="关闭部署脚本弹窗">关闭 (Esc)</button>
+          <button type="submit" id="btn-script-close" class="qp-btn qp-btn-ghost qp-btn-sm" aria-label="关闭部署脚本弹窗">关闭 (Esc)</button>
         </form>
       </div>
     </div>
@@ -965,6 +1256,52 @@
         </div>
       </details>
     </div>
+  </dialog>
+
+  <!-- ========================================================= -->
+  <!-- MODAL 4: OFFLINE FX REFERENCE RATES (FINOPS)              -->
+  <!-- ========================================================= -->
+  <dialog id="fx-dialog" closedby="any" aria-labelledby="fx-dialog-title" class="qp-dialog">
+    <div class="qp-dialog-header">
+      <div>
+        <h1 id="fx-dialog-title">FinOps 离线参考汇率微调</h1>
+        <p id="fx-dialog-sub" class="qp-dialog-sub">不连接任何外部汇率 API，折算汇率仅保存在当前浏览器本地</p>
+      </div>
+      <form method="dialog">
+        <button type="submit" class="qp-btn qp-btn-ghost qp-btn-sm" aria-label="关闭汇率设置">关闭</button>
+      </form>
+    </div>
+    <form id="fx-form" class="qp-dialog-body qp-form-stack">
+      <div class="qp-field-row">
+        <label class="qp-field">
+          <span>1 USD ($) 折合 CNY</span>
+          <input type="number" id="fx-usd" min="0.01" max="100" step="0.01" value="7.25" required />
+        </label>
+        <label class="qp-field">
+          <span>1 EUR (€) 折合 CNY</span>
+          <input type="number" id="fx-eur" min="0.01" max="100" step="0.01" value="7.85" required />
+        </label>
+      </div>
+      <div class="qp-field-row-3">
+        <label class="qp-field">
+          <span>1 HKD (HK$) 折合 CNY</span>
+          <input type="number" id="fx-hkd" min="0.01" max="50" step="0.01" value="0.93" required />
+        </label>
+        <label class="qp-field">
+          <span>1 GBP (£) 折合 CNY</span>
+          <input type="number" id="fx-gbp" min="0.01" max="100" step="0.01" value="9.15" required />
+        </label>
+        <label class="qp-field">
+          <span>1 JPY (円) 折合 CNY</span>
+          <input type="number" id="fx-jpy" min="0.001" max="10" step="0.001" value="0.048" required />
+        </label>
+      </div>
+      <span class="qp-field-hint">支持在节点「续费价格标签」填写如 <code>$49.9/yr</code>、<code>¥36/月</code>、<code>€3.5/mo</code>、<code>HK$58/月</code>、<code>年付 $19.9</code>、<code>$99/3年</code> 或 <code>永久免费</code>，面板将自动精准折算月均与年总持有成本。</span>
+      <div class="qp-dialog-footer">
+        <button type="button" id="btn-fx-reset" class="qp-btn qp-btn-ghost qp-btn-sm">恢复默认汇率</button>
+        <button type="submit" id="btn-fx-save" class="qp-btn qp-btn-primary">保存本地汇率</button>
+      </div>
+    </form>
   </dialog>
 
   <script type="module" src="/app.js"></script>

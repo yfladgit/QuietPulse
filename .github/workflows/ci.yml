@@ -51,11 +51,23 @@ jobs:
         with:
           go-version: "1.23"
 
-      - name: Vet (host & Linux cross-targets)
+      - name: Vet (host, Linux & FreeBSD cross-targets)
         run: |
           go vet ./...
           GOOS=linux GOARCH=amd64 go vet ./...
           GOOS=linux GOARCH=arm64 go vet ./...
+          GOOS=freebsd GOARCH=amd64 go vet ./...
+          GOOS=freebsd GOARCH=arm64 go vet ./...
+
+      - name: Static cross-compile verification (Linux & FreeBSD)
+        run: |
+          mkdir -p /tmp/qp-ci-bin
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/qp-ci-bin/qp-agent-linux-amd64 ./cmd/qp-agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/qp-ci-bin/qp-agent-linux-arm64 ./cmd/qp-agent
+          CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/qp-ci-bin/qp-agent-freebsd-amd64 ./cmd/qp-agent
+          CGO_ENABLED=0 GOOS=freebsd GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/qp-ci-bin/qp-agent-freebsd-arm64 ./cmd/qp-agent
+          CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go test -c -o /tmp/qp-ci-bin/collector-freebsd.test ./internal/collector
+          ls -lh /tmp/qp-ci-bin
 
       - name: Unit Tests
         run: go test -race -v ./...

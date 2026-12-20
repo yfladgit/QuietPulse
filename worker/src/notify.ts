@@ -26,16 +26,28 @@ export interface NotifyResult {
 
 export const VALID_NOTIFY_PROVIDERS = ["cf_email", "resend", "brevo", "console", "none"] as const;
 export type NotifyProvider = (typeof VALID_NOTIFY_PROVIDERS)[number];
+export type AlertLocale = "zh" | "en";
+
+export function normalizeAlertLocale(raw?: unknown): AlertLocale {
+  return raw === "en" ? "en" : "zh";
+}
 
 export interface RuntimeNotifySettings {
   provider: string; // cf_email | resend | brevo | console | none
   emailFrom: string;
   emailTo: string;
   enabled: boolean;
+  alertLocale: AlertLocale;
   wecomEnabled: boolean;
   telegramEnabled: boolean;
   tgChatId: string;
   tgApiBase: string;
+  barkEnabled: boolean;
+  feishuEnabled: boolean;
+  dingtalkEnabled: boolean;
+  discordEnabled: boolean;
+  ntfyEnabled: boolean;
+  weeklyDigestEnabled: boolean;
   resourceAlertsEnabled: boolean;
   cpuAlertPct: number;
   cpuAlertMinutes: number;
@@ -43,6 +55,15 @@ export interface RuntimeNotifySettings {
   swapAlertPct: number;
   customReportOrigin: string;
 }
+
+export interface StoredVaultItem {
+  enc?: string;
+  hint?: string;
+  secretEnc?: string;
+  secretHint?: string;
+}
+
+export type ExtraVaultChannelKey = "bark" | "feishu" | "dingtalk" | "discord" | "ntfy";
 
 /**
  * Internal persistence model stored in kv_meta('notify_settings').
@@ -53,9 +74,23 @@ export interface StoredNotifySettings extends RuntimeNotifySettings {
   wecomWebhookHint?: string;
   tgBotTokenEnc?: string;
   tgBotTokenHint?: string;
+  extraVault?: Partial<Record<ExtraVaultChannelKey, StoredVaultItem>>;
 }
 
 export type NotifyCredentialSource = "panel" | "env" | "none";
+
+export interface ResolvedExtraChannelCred {
+  primaryUrl: string;
+  source: NotifyCredentialSource;
+  hint: string;
+  hasEnv: boolean;
+  decryptError: boolean;
+  secondarySecret: string;
+  secondarySource: NotifyCredentialSource;
+  secondaryHint: string;
+  secondaryHasEnv: boolean;
+  secondaryDecryptError: boolean;
+}
 
 export interface ResolvedNotifyCredentials {
   wecomWebhookUrl: string;
@@ -73,6 +108,20 @@ export interface ResolvedNotifyCredentials {
   tgChatIdHasEnv: boolean;
   tgApiBase: string;
   tgApiBaseSource: "panel" | "env" | "default";
+  extra: Record<ExtraVaultChannelKey, ResolvedExtraChannelCred>;
+}
+
+export interface ExtraChannelBindingStatus {
+  configured: boolean;
+  source: NotifyCredentialSource;
+  hint: string;
+  has_env: boolean;
+  decrypt_error: boolean;
+  has_secret: boolean;
+  secret_source: NotifyCredentialSource;
+  secret_hint: string;
+  secret_has_env: boolean;
+  secret_decrypt_error: boolean;
 }
 
 export interface NotifyBindingsSnapshot {
@@ -94,6 +143,7 @@ export interface NotifyBindingsSnapshot {
   tg_chat_id_source: NotifyCredentialSource;
   tg_chat_id_has_env: boolean;
   tg_api_base_source: "panel" | "env" | "default";
+  extra_channels: Record<ExtraVaultChannelKey, ExtraChannelBindingStatus>;
 }
 
 export interface LoadedNotifyState {
@@ -108,12 +158,48 @@ export interface NotifyConfigStatus {
   issue: string;
 }
 
+const EXTRA_CHANNEL_KEYS: readonly ExtraVaultChannelKey[] = [
+  "bark",
+  "feishu",
+  "dingtalk",
+  "discord",
+  "ntfy",
+];
+
+const EXTRA_CHANNEL_LABELS: Record<ExtraVaultChannelKey, string> = {
+  bark: "Bark",
+  feishu: "飞书",
+  dingtalk: "钉钉",
+  discord: "Discord",
+  ntfy: "Ntfy",
+};
+
 export function sanitizeEmailHeader(input: string): string {
   return (input || "").replace(/[\r\n<>]+/g, "").trim();
 }
 
 export function isValidNotifyProvider(provider: string): provider is NotifyProvider {
   return (VALID_NOTIFY_PROVIDERS as readonly string[]).includes(provider);
+}
+
+function isAllowedPublicProxyHost(hostname: string): boolean {
+  const h = (hostname || "").trim().toLowerCase().replace(/\.$/, "");
+  if (!h || !h.includes(".") || h.includes("..") || h.startsWith(".")) return false;
+  if (h.includes(":") || h.startsWith("[") || h.endsWith("]")) return false; // Disallow raw IPv6 literals
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return false; // Disallow raw IPv4 literals (anti-SSRF)
+  if (
+    h === "localhost" ||
+    h.endsWith(".localhost") ||
+    h.endsWith(".local") ||
+    h.endsWith(".localdomain") ||
+    h.endsWith(".internal") ||
+    h.endsWith(".lan") ||
+    h.endsWith(".arpa") ||
+    h === "metadata.google.internal"
+  ) {
+    return false;
+  }
+  return /^[a-z0-9.-]+$/.test(h);
 }
 
 export function validateWeComWebhookUrl(
@@ -198,6 +284,241 @@ export function validateTelegramChatId(
   return { ok: true, value: trimmed };
 }
 
+export function validateBarkWebhookUrl(
+  raw: string
+): { ok: true; value: string; hint: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { ok: false, error: "Bark 推送地址不能为空" };
+  }
+  if (trimmed.length > 384) {
+    return { ok: false, error: "Bark 推送地址长度超出限制" };
+  }
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Bark 推送地址格式不合法（如 https://api.day.app/<DeviceKey>）" };
+  }
+  if (u.protocol !== "https:") {
+    return { ok: false, error: "Bark 推送地址必须使用 https://" };
+  }
+  if (u.username || u.password || u.search || u.hash) {
+    return { ok: false, error: "Bark 推送地址不能包含认证凭据、查询参数或片段" };
+  }
+  if (!isAllowedPublicProxyHost(u.hostname)) {
+    return { ok: false, error: "Bark 推送域名仅允许公网 HTTPS 域名（禁止 IP 字面量与内网域名）" };
+  }
+  const cleanPath = u.pathname.replace(/\/+$/, "");
+  const segs = cleanPath.split("/").filter(Boolean);
+  if (segs.length === 0 || segs.length > 4) {
+    return { ok: false, error: "Bark 推送地址缺少有效的 DeviceKey 路径段（如 https://api.day.app/YourKey）" };
+  }
+  const deviceKey = segs[segs.length - 1];
+  if (deviceKey.toLowerCase() === "push" || !/^[A-Za-z0-9_-]{8,128}$/.test(deviceKey)) {
+    return { ok: false, error: "Bark DeviceKey 格式无效（请填写形如 https://api.day.app/<DeviceKey> 的地址）" };
+  }
+  const hostLower = u.hostname.toLowerCase();
+  const hostPrefix = hostLower === "api.day.app" ? "" : `${hostLower}/`;
+  return {
+    ok: true,
+    value: `${u.origin}${cleanPath}`,
+    hint: `${hostPrefix}...${deviceKey.slice(-4)}`,
+  };
+}
+
+export function validateFeishuWebhookUrl(
+  raw: string
+): { ok: true; value: string; hint: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { ok: false, error: "飞书 Webhook URL 不能为空" };
+  }
+  if (trimmed.length > 512) {
+    return { ok: false, error: "飞书 Webhook URL 长度超出限制" };
+  }
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "飞书 Webhook URL 格式不合法" };
+  }
+  if (u.protocol !== "https:" || u.username || u.password || u.search || u.hash) {
+    return { ok: false, error: "飞书 Webhook URL 必须为纯净 https:// 官方地址" };
+  }
+  const host = u.hostname.toLowerCase();
+  if ((host !== "open.feishu.cn" && host !== "open.larksuite.com") || (u.port !== "" && u.port !== "443")) {
+    return {
+      ok: false,
+      error: "仅允许官方飞书/Lark 机器人地址：https://open.feishu.cn/open-apis/bot/v2/hook/...",
+    };
+  }
+  const m = /^\/open-apis\/bot\/v2\/hook\/([A-Za-z0-9_-]{8,128})$/.exec(u.pathname);
+  if (!m) {
+    return { ok: false, error: "飞书 Webhook 路径无效（应为 /open-apis/bot/v2/hook/<token>）" };
+  }
+  return {
+    ok: true,
+    value: `https://${host}/open-apis/bot/v2/hook/${m[1]}`,
+    hint: `...${m[1].slice(-4)}`,
+  };
+}
+
+export function validateDingTalkWebhookUrl(
+  raw: string
+): { ok: true; value: string; hint: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { ok: false, error: "钉钉 Webhook URL 不能为空" };
+  }
+  if (trimmed.length > 512) {
+    return { ok: false, error: "钉钉 Webhook URL 长度超出限制" };
+  }
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "钉钉 Webhook URL 格式不合法" };
+  }
+  if (u.protocol !== "https:" || u.username || u.password || u.hash) {
+    return { ok: false, error: "钉钉 Webhook URL 必须使用 https://" };
+  }
+  if (
+    u.hostname.toLowerCase() !== "oapi.dingtalk.com" ||
+    (u.port !== "" && u.port !== "443") ||
+    u.pathname !== "/robot/send"
+  ) {
+    return {
+      ok: false,
+      error: "仅允许官方钉钉机器人地址：https://oapi.dingtalk.com/robot/send?access_token=...",
+    };
+  }
+  const token = (u.searchParams.get("access_token") || "").trim();
+  if (!/^[A-Za-z0-9_-]{16,160}$/.test(token)) {
+    return { ok: false, error: "钉钉 Webhook 缺少有效的 access_token 参数" };
+  }
+  return {
+    ok: true,
+    value: `https://oapi.dingtalk.com/robot/send?access_token=${encodeURIComponent(token)}`,
+    hint: `...${token.slice(-4)}`,
+  };
+}
+
+export function validateSigningSecret(
+  raw: string,
+  label: string
+): { ok: true; value: string; hint: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { ok: false, error: `${label}加签密钥不能为空` };
+  }
+  if (trimmed.length < 6 || trimmed.length > 256 || /[\r\n\s]/.test(trimmed)) {
+    return { ok: false, error: `${label}加签密钥格式不合法` };
+  }
+  return {
+    ok: true,
+    value: trimmed,
+    hint: `...${trimmed.slice(-4)}`,
+  };
+}
+
+export function validateDiscordWebhookUrl(
+  raw: string
+): { ok: true; value: string; hint: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { ok: false, error: "Discord Webhook URL 不能为空" };
+  }
+  if (trimmed.length > 512) {
+    return { ok: false, error: "Discord Webhook URL 长度超出限制" };
+  }
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Discord Webhook URL 格式不合法" };
+  }
+  if (u.protocol !== "https:" || u.username || u.password || u.search || u.hash) {
+    return { ok: false, error: "Discord Webhook URL 必须为纯净 https:// 官方地址" };
+  }
+  const host = u.hostname.toLowerCase();
+  const allowedHosts = new Set([
+    "discord.com",
+    "discordapp.com",
+    "ptb.discord.com",
+    "canary.discord.com",
+  ]);
+  if (!allowedHosts.has(host) || (u.port !== "" && u.port !== "443")) {
+    return {
+      ok: false,
+      error: "仅允许官方 Discord Webhook 地址：https://discord.com/api/webhooks/...",
+    };
+  }
+  const m = /^\/api\/(?:v\d+\/)?webhooks\/(\d{15,24})\/([A-Za-z0-9_-]{24,160})$/.exec(u.pathname);
+  if (!m) {
+    return { ok: false, error: "Discord Webhook 路径无效（应为 /api/webhooks/<id>/<token>）" };
+  }
+  return {
+    ok: true,
+    value: `https://discord.com/api/webhooks/${m[1]}/${m[2]}`,
+    hint: `...${m[2].slice(-4)}`,
+  };
+}
+
+export function validateNtfyTopicUrl(
+  raw: string
+): { ok: true; value: string; hint: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { ok: false, error: "Ntfy 主题地址不能为空" };
+  }
+  if (trimmed.length > 384) {
+    return { ok: false, error: "Ntfy 主题地址长度超出限制" };
+  }
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Ntfy 主题地址格式不合法（如 https://ntfy.sh/my-secret-topic）" };
+  }
+  if (u.protocol !== "https:" || u.username || u.password || u.search || u.hash) {
+    return { ok: false, error: "Ntfy 主题地址必须为纯净 https:// 地址（不含参数或认证凭据）" };
+  }
+  if (!isAllowedPublicProxyHost(u.hostname)) {
+    return { ok: false, error: "Ntfy 仅允许公网 HTTPS 域名（禁止 IP 字面量与内网域名）" };
+  }
+  const cleanPath = u.pathname.replace(/\/+$/, "");
+  const m = /^\/([A-Za-z0-9_-]{3,128})$/.exec(cleanPath);
+  if (!m) {
+    return { ok: false, error: "Ntfy 主题路径格式无效（如 https://ntfy.sh/my_topic_name）" };
+  }
+  const topic = m[1];
+  const hostLower = u.hostname.toLowerCase();
+  const suffix = topic.length > 4 ? `...${topic.slice(-4)}` : topic;
+  return {
+    ok: true,
+    value: `${u.origin}/${topic}`,
+    hint: `${hostLower}/${suffix}`,
+  };
+}
+
+export function validateNtfyAccessToken(
+  raw: string
+): { ok: true; value: string; hint: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { ok: false, error: "Ntfy 访问令牌不能为空" };
+  }
+  if (trimmed.length < 8 || trimmed.length > 256 || /[\r\n\s]/.test(trimmed)) {
+    return { ok: false, error: "Ntfy 访问令牌格式无效（如 tk_...）" };
+  }
+  return {
+    ok: true,
+    value: trimmed,
+    hint: `...${trimmed.slice(-4)}`,
+  };
+}
+
 export const OFFICIAL_TELEGRAM_API_BASE = "https://api.telegram.org";
 
 export function redactSecrets(text: string, secrets: Array<string | undefined>): string {
@@ -223,26 +544,6 @@ export function redactSecrets(text: string, secrets: Array<string | undefined>):
   // Defensively scrub any echoed Telegram bot token path segment (even if partially formatted by a proxy)
   out = out.replace(/\/bot\d{5,20}:[A-Za-z0-9_-]{8,120}(?=\/|\s|$|["'&?])/g, "/bot<redacted>");
   return out;
-}
-
-function isAllowedPublicProxyHost(hostname: string): boolean {
-  const h = (hostname || "").trim().toLowerCase().replace(/\.$/, "");
-  if (!h || !h.includes(".") || h.includes("..") || h.startsWith(".")) return false;
-  if (h.includes(":") || h.startsWith("[") || h.endsWith("]")) return false; // Disallow raw IPv6 literals
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return false; // Disallow raw IPv4 literals (anti-SSRF)
-  if (
-    h === "localhost" ||
-    h.endsWith(".localhost") ||
-    h.endsWith(".local") ||
-    h.endsWith(".localdomain") ||
-    h.endsWith(".internal") ||
-    h.endsWith(".lan") ||
-    h.endsWith(".arpa") ||
-    h === "metadata.google.internal"
-  ) {
-    return false;
-  }
-  return /^[a-z0-9.-]+$/.test(h);
 }
 
 export function validateTelegramApiBase(
@@ -323,10 +624,17 @@ export function defaultNotifySettings(env: Env): RuntimeNotifySettings {
     emailFrom: (env.ALERT_EMAIL_FROM || "pulse@example.com").trim(),
     emailTo: (env.ALERT_EMAIL_TO || "").trim(),
     enabled: true,
+    alertLocale: "zh",
     wecomEnabled: hasWeComBinding(env),
     telegramEnabled: hasTelegramBinding(env),
     tgChatId: "",
     tgApiBase: "",
+    barkEnabled: Boolean((env.BARK_WEBHOOK_URL || "").trim()),
+    feishuEnabled: Boolean((env.FEISHU_WEBHOOK_URL || "").trim()),
+    dingtalkEnabled: Boolean((env.DINGTALK_WEBHOOK_URL || "").trim()),
+    discordEnabled: Boolean((env.DISCORD_WEBHOOK_URL || "").trim()),
+    ntfyEnabled: Boolean((env.NTFY_TOPIC_URL || "").trim()),
+    weeklyDigestEnabled: false,
     resourceAlertsEnabled: false,
     cpuAlertPct: 90,
     cpuAlertMinutes: 5,
@@ -342,10 +650,17 @@ export function extractPublicNotifySettings(s: StoredNotifySettings): RuntimeNot
     emailFrom: s.emailFrom,
     emailTo: s.emailTo,
     enabled: s.enabled,
+    alertLocale: normalizeAlertLocale(s.alertLocale),
     wecomEnabled: s.wecomEnabled,
     telegramEnabled: s.telegramEnabled,
     tgChatId: s.tgChatId || "",
     tgApiBase: s.tgApiBase || "",
+    barkEnabled: Boolean(s.barkEnabled),
+    feishuEnabled: Boolean(s.feishuEnabled),
+    dingtalkEnabled: Boolean(s.dingtalkEnabled),
+    discordEnabled: Boolean(s.discordEnabled),
+    ntfyEnabled: Boolean(s.ntfyEnabled),
+    weeklyDigestEnabled: Boolean(s.weeklyDigestEnabled),
     resourceAlertsEnabled: Boolean(s.resourceAlertsEnabled),
     cpuAlertPct: clampThreshold(s.cpuAlertPct, 90, 50, 100),
     cpuAlertMinutes: clampThreshold(s.cpuAlertMinutes, 5, 2, 30),
@@ -368,6 +683,7 @@ export function mergeStoredNotifySettings(
       emailFrom: (parsed.emailFrom || defaults.emailFrom).trim(),
       emailTo: (parsed.emailTo ?? defaults.emailTo).trim(),
       enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : defaults.enabled,
+      alertLocale: normalizeAlertLocale(parsed.alertLocale),
       wecomEnabled:
         typeof parsed.wecomEnabled === "boolean" ? parsed.wecomEnabled : defaults.wecomEnabled,
       telegramEnabled:
@@ -376,6 +692,24 @@ export function mergeStoredNotifySettings(
           : defaults.telegramEnabled,
       tgChatId: typeof parsed.tgChatId === "string" ? parsed.tgChatId.trim() : "",
       tgApiBase: typeof parsed.tgApiBase === "string" ? parsed.tgApiBase.trim() : "",
+      barkEnabled:
+        typeof parsed.barkEnabled === "boolean" ? parsed.barkEnabled : defaults.barkEnabled,
+      feishuEnabled:
+        typeof parsed.feishuEnabled === "boolean" ? parsed.feishuEnabled : defaults.feishuEnabled,
+      dingtalkEnabled:
+        typeof parsed.dingtalkEnabled === "boolean"
+          ? parsed.dingtalkEnabled
+          : defaults.dingtalkEnabled,
+      discordEnabled:
+        typeof parsed.discordEnabled === "boolean"
+          ? parsed.discordEnabled
+          : defaults.discordEnabled,
+      ntfyEnabled:
+        typeof parsed.ntfyEnabled === "boolean" ? parsed.ntfyEnabled : defaults.ntfyEnabled,
+      weeklyDigestEnabled:
+        typeof parsed.weeklyDigestEnabled === "boolean"
+          ? parsed.weeklyDigestEnabled
+          : defaults.weeklyDigestEnabled,
       resourceAlertsEnabled:
         typeof parsed.resourceAlertsEnabled === "boolean"
           ? parsed.resourceAlertsEnabled
@@ -397,6 +731,28 @@ export function mergeStoredNotifySettings(
       out.tgBotTokenHint =
         typeof parsed.tgBotTokenHint === "string" ? parsed.tgBotTokenHint.trim() : "";
     }
+    if (parsed.extraVault && typeof parsed.extraVault === "object" && !Array.isArray(parsed.extraVault)) {
+      const cleanExtra: Partial<Record<ExtraVaultChannelKey, StoredVaultItem>> = {};
+      for (const key of EXTRA_CHANNEL_KEYS) {
+        const rawItem = parsed.extraVault[key];
+        if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) continue;
+        const item: StoredVaultItem = {};
+        if (typeof rawItem.enc === "string" && rawItem.enc.trim()) {
+          item.enc = rawItem.enc.trim();
+          item.hint = typeof rawItem.hint === "string" ? rawItem.hint.trim() : "";
+        }
+        if (typeof rawItem.secretEnc === "string" && rawItem.secretEnc.trim()) {
+          item.secretEnc = rawItem.secretEnc.trim();
+          item.secretHint = typeof rawItem.secretHint === "string" ? rawItem.secretHint.trim() : "";
+        }
+        if (item.enc || item.secretEnc) {
+          cleanExtra[key] = item;
+        }
+      }
+      if (Object.keys(cleanExtra).length > 0) {
+        out.extraVault = cleanExtra;
+      }
+    }
     return out;
   } catch {
     return { ...defaults };
@@ -410,6 +766,33 @@ export function mergeNotifySettings(
   return extractPublicNotifySettings(mergeStoredNotifySettings(env, rawJson));
 }
 
+function getEnvForExtraChannel(
+  env: Env,
+  key: ExtraVaultChannelKey
+): { primary: string; secondary: string } {
+  switch (key) {
+    case "bark":
+      return { primary: (env.BARK_WEBHOOK_URL || "").trim(), secondary: "" };
+    case "feishu":
+      return {
+        primary: (env.FEISHU_WEBHOOK_URL || "").trim(),
+        secondary: (env.FEISHU_SIGN_SECRET || "").trim(),
+      };
+    case "dingtalk":
+      return {
+        primary: (env.DINGTALK_WEBHOOK_URL || "").trim(),
+        secondary: (env.DINGTALK_SIGN_SECRET || "").trim(),
+      };
+    case "discord":
+      return { primary: (env.DISCORD_WEBHOOK_URL || "").trim(), secondary: "" };
+    case "ntfy":
+      return {
+        primary: (env.NTFY_TOPIC_URL || "").trim(),
+        secondary: (env.NTFY_TOKEN || "").trim(),
+      };
+  }
+}
+
 export function buildNotifyBindingsSnapshot(
   env: Env,
   creds: ResolvedNotifyCredentials
@@ -417,6 +800,22 @@ export function buildNotifyBindingsSnapshot(
   const hasWecom = Boolean(creds.wecomWebhookUrl);
   const hasTgToken = Boolean(creds.tgBotToken);
   const hasTgChatId = Boolean(creds.tgChatId);
+  const extraSnap = {} as Record<ExtraVaultChannelKey, ExtraChannelBindingStatus>;
+  for (const key of EXTRA_CHANNEL_KEYS) {
+    const c = creds.extra[key];
+    extraSnap[key] = {
+      configured: Boolean(c.primaryUrl),
+      source: c.source,
+      hint: c.hint,
+      has_env: c.hasEnv,
+      decrypt_error: c.decryptError,
+      has_secret: Boolean(c.secondarySecret),
+      secret_source: c.secondarySource,
+      secret_hint: c.secondaryHint,
+      secret_has_env: c.secondaryHasEnv,
+      secret_decrypt_error: c.secondaryDecryptError,
+    };
+  }
   return {
     has_cf_send_email: Boolean(env.SEND_EMAIL),
     has_resend_key: Boolean((env.RESEND_API_KEY || "").trim()),
@@ -436,6 +835,7 @@ export function buildNotifyBindingsSnapshot(
     tg_chat_id_source: creds.tgChatIdSource,
     tg_chat_id_has_env: creds.tgChatIdHasEnv,
     tg_api_base_source: creds.tgApiBaseSource,
+    extra_channels: extraSnap,
   };
 }
 
@@ -510,14 +910,81 @@ export async function resolveNotifyStateFromRaw(
 
   let tgApiBase = OFFICIAL_TELEGRAM_API_BASE;
   let tgApiBaseSource: "panel" | "env" | "default" = "default";
-  // Isolate Worker Secret TG_BOT_TOKEN from panel-configured proxy overrides:
-  // panel `tgApiBase` only applies when the active Bot Token also comes from the panel vault.
   if (tgTokenSource === "panel" && stored.tgApiBase) {
     tgApiBase = stored.tgApiBase.replace(/\/+$/, "");
     tgApiBaseSource = "panel";
   } else if (envTgApiBase) {
     tgApiBase = envTgApiBase;
     tgApiBaseSource = "env";
+  }
+
+  const extra = {} as Record<ExtraVaultChannelKey, ResolvedExtraChannelCred>;
+  for (const key of EXTRA_CHANNEL_KEYS) {
+    const item = stored.extraVault?.[key];
+    const envVals = getEnvForExtraChannel(env, key);
+
+    let primaryUrl = "";
+    let source: NotifyCredentialSource = "none";
+    let hint = "";
+    let decryptError = false;
+
+    if (item?.enc) {
+      const dec = await decryptVaultSecret(env, item.enc, allowDevFallback);
+      if (dec.ok && dec.value.trim()) {
+        primaryUrl = dec.value.trim();
+        source = "panel";
+        hint = item.hint || "";
+      } else {
+        decryptError = true;
+        if (envVals.primary) {
+          primaryUrl = envVals.primary;
+          source = "env";
+        }
+      }
+    } else if (envVals.primary) {
+      primaryUrl = envVals.primary;
+      source = "env";
+    }
+
+    let secondarySecret = "";
+    let secondarySource: NotifyCredentialSource = "none";
+    let secondaryHint = "";
+    let secondaryDecryptError = false;
+
+    // Bind secondary signing/access secret strictly to the same source tier unless primary is configured:
+    // if primary comes from panel, prefer panel secret (do not mix panel Ntfy custom host with env NTFY_TOKEN!)
+    if (item?.secretEnc) {
+      const decSec = await decryptVaultSecret(env, item.secretEnc, allowDevFallback);
+      if (decSec.ok && decSec.value.trim()) {
+        if (source === "panel" || key !== "ntfy") {
+          secondarySecret = decSec.value.trim();
+          secondarySource = "panel";
+          secondaryHint = item.secretHint || "";
+        }
+      } else {
+        secondaryDecryptError = true;
+        if (envVals.secondary && (source === "env" || key !== "ntfy")) {
+          secondarySecret = envVals.secondary;
+          secondarySource = "env";
+        }
+      }
+    } else if (envVals.secondary && (source === "env" || key !== "ntfy")) {
+      secondarySecret = envVals.secondary;
+      secondarySource = "env";
+    }
+
+    extra[key] = {
+      primaryUrl,
+      source,
+      hint,
+      hasEnv: Boolean(envVals.primary),
+      decryptError,
+      secondarySecret,
+      secondarySource,
+      secondaryHint,
+      secondaryHasEnv: Boolean(envVals.secondary),
+      secondaryDecryptError,
+    };
   }
 
   const credentials: ResolvedNotifyCredentials = {
@@ -536,6 +1003,7 @@ export async function resolveNotifyStateFromRaw(
     tgChatIdHasEnv: Boolean(envTgChatId),
     tgApiBase,
     tgApiBaseSource,
+    extra,
   };
 
   return {
@@ -575,7 +1043,14 @@ export function evaluateNotifyConfigStatus(
   }
 
   const emailActive = provider !== "none";
-  if (!emailActive && !cfg.wecomEnabled && !cfg.telegramEnabled) {
+  const anyExtraActive =
+    cfg.barkEnabled ||
+    cfg.feishuEnabled ||
+    cfg.dingtalkEnabled ||
+    cfg.discordEnabled ||
+    cfg.ntfyEnabled;
+
+  if (!emailActive && !cfg.wecomEnabled && !cfg.telegramEnabled && !anyExtraActive) {
     return { ready: false, issue: "未启用任何告警通道" };
   }
 
@@ -596,11 +1071,7 @@ export function evaluateNotifyConfigStatus(
 
   const hasWecom = creds ? Boolean(creds.wecomWebhookUrl) : hasWeComBinding(env);
   if (cfg.wecomEnabled && !hasWecom) {
-    if (creds?.wecomDecryptError) {
-      issues.push("企业微信面板密文已失效，请重新保存");
-    } else {
-      issues.push("未配置企业微信 Webhook");
-    }
+    issues.push(creds?.wecomDecryptError ? "企业微信面板密文已失效，请重新保存" : "未配置企业微信 Webhook");
   }
   if (cfg.telegramEnabled) {
     const hasTok = creds ? Boolean(creds.tgBotToken) : Boolean((env.TG_BOT_TOKEN || "").trim());
@@ -619,6 +1090,28 @@ export function evaluateNotifyConfigStatus(
       );
     } else if (!hasChat) {
       issues.push("未配置 Telegram Chat ID");
+    }
+  }
+
+  const extraFlags: Record<ExtraVaultChannelKey, boolean> = {
+    bark: Boolean(cfg.barkEnabled),
+    feishu: Boolean(cfg.feishuEnabled),
+    dingtalk: Boolean(cfg.dingtalkEnabled),
+    discord: Boolean(cfg.discordEnabled),
+    ntfy: Boolean(cfg.ntfyEnabled),
+  };
+  for (const key of EXTRA_CHANNEL_KEYS) {
+    if (!extraFlags[key]) continue;
+    const label = EXTRA_CHANNEL_LABELS[key];
+    const hasVal = creds
+      ? Boolean(creds.extra[key]?.primaryUrl)
+      : Boolean(getEnvForExtraChannel(env, key).primary);
+    if (!hasVal) {
+      issues.push(
+        creds?.extra[key]?.decryptError
+          ? `${label} 面板密文已失效，请重新保存`
+          : `未配置 ${label} 推送地址`
+      );
     }
   }
 
@@ -643,8 +1136,26 @@ function formatShanghaiTime(sec: number): string {
   return new Date((sec + 8 * 3600) * 1000).toISOString().replace("T", " ").slice(0, 19);
 }
 
-function formatAlertText(msg: AlertMessage): string {
+function severityEmoji(sev: EventSeverity): string {
+  return sev === "critical" ? "🚨" : sev === "warn" ? "⚠️" : sev === "ok" ? "✅" : "ℹ️";
+}
+
+function formatAlertText(msg: AlertMessage, loc: AlertLocale = "zh"): string {
   const iso = formatShanghaiTime(msg.occurredAtSec);
+  if (loc === "en") {
+    return [
+      `QuietPulse Alert Notification`,
+      `====================================`,
+      `Server : ${msg.serverName} (${msg.serverId})`,
+      `Level  : ${msg.severity.toUpperCase()}`,
+      `Time   : ${iso} (UTC+8)`,
+      `Summary: ${msg.summary}`,
+      ``,
+      ...msg.details.map((d) => `• ${d}`),
+      ``,
+      `-- QuietPulse Edge Monitor`,
+    ].join("\r\n");
+  }
   return [
     `QuietPulse 监控通知`,
     `====================================`,
@@ -659,7 +1170,25 @@ function formatAlertText(msg: AlertMessage): string {
   ].join("\r\n");
 }
 
-export function formatWeComMarkdown(msg: AlertMessage): string {
+function formatCompactAlertBody(msg: AlertMessage, loc: AlertLocale = "zh"): string {
+  const iso = formatShanghaiTime(msg.occurredAtSec);
+  if (loc === "en") {
+    return [
+      `Node: ${msg.serverName} (${msg.serverId})`,
+      `Time: ${iso} (UTC+8)`,
+      `Summary: ${msg.summary}`,
+      ...msg.details.map((d) => `• ${d}`),
+    ].join("\n");
+  }
+  return [
+    `节点: ${msg.serverName} (${msg.serverId})`,
+    `时间: ${iso} (UTC+8)`,
+    `摘要: ${msg.summary}`,
+    ...msg.details.map((d) => `• ${d}`),
+  ].join("\n");
+}
+
+export function formatWeComMarkdown(msg: AlertMessage, loc: AlertLocale = "zh"): string {
   const iso = formatShanghaiTime(msg.occurredAtSec);
   const color =
     msg.severity === "critical" || msg.severity === "warn"
@@ -667,6 +1196,16 @@ export function formatWeComMarkdown(msg: AlertMessage): string {
       : msg.severity === "ok"
         ? "info"
         : "comment";
+  if (loc === "en") {
+    return [
+      `### <font color="${color}">${msg.subject}</font>`,
+      `> Server: **${msg.serverName}** (\`${msg.serverId}\`)`,
+      `> Time: ${iso} (UTC+8)`,
+      `> Summary: ${msg.summary}`,
+      ``,
+      ...msg.details.map((d) => `- ${d}`),
+    ].join("\n");
+  }
   const lines = [
     `### <font color="${color}">${msg.subject}</font>`,
     `> 服务器：**${msg.serverName}** (\`${msg.serverId}\`)`,
@@ -682,16 +1221,19 @@ function escapeTgHtml(s: string): string {
   return (s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-export function formatTelegramHtml(msg: AlertMessage): string {
+export function formatTelegramHtml(msg: AlertMessage, loc: AlertLocale = "zh"): string {
   const iso = formatShanghaiTime(msg.occurredAtSec);
-  const icon =
-    msg.severity === "critical"
-      ? "🚨"
-      : msg.severity === "warn"
-        ? "⚠️"
-        : msg.severity === "ok"
-          ? "✅"
-          : "ℹ️";
+  const icon = severityEmoji(msg.severity);
+  if (loc === "en") {
+    return [
+      `${icon} <b>${escapeTgHtml(msg.subject)}</b>`,
+      `Server: <b>${escapeTgHtml(msg.serverName)}</b> (<code>${escapeTgHtml(msg.serverId)}</code>)`,
+      `Time: ${iso} (UTC+8)`,
+      `Summary: ${escapeTgHtml(msg.summary)}`,
+      ``,
+      ...msg.details.map((d) => `• ${escapeTgHtml(d)}`),
+    ].join("\n");
+  }
   const lines = [
     `${icon} <b>${escapeTgHtml(msg.subject)}</b>`,
     `服务器: <b>${escapeTgHtml(msg.serverName)}</b> (<code>${escapeTgHtml(msg.serverId)}</code>)`,
@@ -713,6 +1255,36 @@ function encodeBase64Bytes(bytes: Uint8Array): string {
 
 function encodeBase64Utf8(str: string): string {
   return encodeBase64Bytes(new TextEncoder().encode(str));
+}
+
+async function hmacSha256Base64(keyBytes: Uint8Array, msgBytes: Uint8Array): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    keyBytes as BufferSource,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, msgBytes as BufferSource);
+  return encodeBase64Bytes(new Uint8Array(sig));
+}
+
+/**
+ * Feishu custom bot HMAC-SHA256 signature:
+ * HMAC key = `${timestampSec}\n${secret}`, message = empty byte array.
+ */
+export async function computeFeishuSign(timestampSec: number, secret: string): Promise<string> {
+  const enc = new TextEncoder();
+  return hmacSha256Base64(enc.encode(`${timestampSec}\n${secret}`), new Uint8Array(0));
+}
+
+/**
+ * DingTalk custom robot HMAC-SHA256 signature:
+ * HMAC key = `secret`, message = `${timestampMs}\n${secret}`.
+ */
+export async function computeDingTalkSign(timestampMs: number, secret: string): Promise<string> {
+  const enc = new TextEncoder();
+  return hmacSha256Base64(enc.encode(secret), enc.encode(`${timestampMs}\n${secret}`));
 }
 
 function encodeRfc2047Subject(subject: string): string {
@@ -791,7 +1363,6 @@ async function sendPrimaryEmailAlert(
         return { sent: false, channel: "cf_email", error: "Recipient emailTo is empty" };
       }
       const rawMime = buildRawMimeEmail(safeFrom, safeTo, msg.subject, bodyText);
-      // Dynamic import of cloudflare:email so Node unit tests run cleanly without CF runtime loader
       const mod = (await import("cloudflare:email")) as {
         EmailMessage: new (from: string, to: string, raw: string) => unknown;
       };
@@ -885,7 +1456,8 @@ async function sendPrimaryEmailAlert(
 
 async function sendWeComAlert(
   creds: ResolvedNotifyCredentials,
-  msg: AlertMessage
+  msg: AlertMessage,
+  loc: AlertLocale
 ): Promise<ChannelDeliveryResult> {
   const webhookUrl = creds.wecomWebhookUrl;
   if (!webhookUrl) {
@@ -916,7 +1488,7 @@ async function sendWeComAlert(
       body: JSON.stringify({
         msgtype: "markdown",
         markdown: {
-          content: formatWeComMarkdown(msg),
+          content: formatWeComMarkdown(msg, loc),
         },
       }),
     });
@@ -957,7 +1529,8 @@ async function sendWeComAlert(
 
 async function sendTelegramAlert(
   creds: ResolvedNotifyCredentials,
-  msg: AlertMessage
+  msg: AlertMessage,
+  loc: AlertLocale
 ): Promise<ChannelDeliveryResult> {
   const token = creds.tgBotToken;
   const chatId = creds.tgChatId;
@@ -984,7 +1557,7 @@ async function sendTelegramAlert(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         chat_id: chatId,
-        text: formatTelegramHtml(msg),
+        text: formatTelegramHtml(msg, loc),
         parse_mode: "HTML",
         disable_web_page_preview: true,
       }),
@@ -1028,10 +1601,393 @@ async function sendTelegramAlert(
   }
 }
 
+async function sendBarkAlert(
+  cred: ResolvedExtraChannelCred,
+  msg: AlertMessage,
+  loc: AlertLocale
+): Promise<ChannelDeliveryResult> {
+  const val = validateBarkWebhookUrl(cred.primaryUrl);
+  if (!val.ok) {
+    return {
+      sent: false,
+      channel: "bark",
+      error: cred.decryptError
+        ? "面板加密的 Bark 地址已失效，请重新保存"
+        : val.error,
+    };
+  }
+  const segs = new URL(val.value).pathname.split("/").filter(Boolean);
+  const deviceKey = segs[segs.length - 1] || "";
+  const level =
+    msg.severity === "critical" || msg.severity === "warn" ? "timeSensitive" : "active";
+
+  try {
+    const resp = await fetch(val.value, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+      body: JSON.stringify({
+        title: `${severityEmoji(msg.severity)} ${msg.subject}`,
+        body: formatCompactAlertBody(msg, loc),
+        group: "QuietPulse",
+        level,
+      }),
+    });
+    const raw = await resp.text();
+    if (!resp.ok) {
+      return {
+        sent: false,
+        channel: "bark",
+        error: `HTTP ${resp.status}: ${redactSecrets(raw, [val.value, deviceKey]).slice(0, 140)}`,
+      };
+    }
+    try {
+      const parsed = JSON.parse(raw) as { code?: number; message?: string };
+      if (parsed.code !== undefined && parsed.code !== 200) {
+        return {
+          sent: false,
+          channel: "bark",
+          error: `code ${parsed.code}: ${redactSecrets(parsed.message || "Bark rejected push", [val.value, deviceKey]).slice(0, 120)}`,
+        };
+      }
+    } catch {
+      // ignore plain 200
+    }
+    return { sent: true, channel: "bark" };
+  } catch (err) {
+    return {
+      sent: false,
+      channel: "bark",
+      error: redactSecrets(err instanceof Error ? err.message : String(err), [val.value, deviceKey]),
+    };
+  }
+}
+
+async function sendFeishuAlert(
+  cred: ResolvedExtraChannelCred,
+  msg: AlertMessage,
+  loc: AlertLocale
+): Promise<ChannelDeliveryResult> {
+  const val = validateFeishuWebhookUrl(cred.primaryUrl);
+  if (!val.ok) {
+    return {
+      sent: false,
+      channel: "feishu",
+      error: cred.decryptError ? "面板加密的飞书 Webhook 已失效，请重新保存" : val.error,
+    };
+  }
+  const hookToken = val.value.split("/").pop() || "";
+  const iso = formatShanghaiTime(msg.occurredAtSec);
+  const template =
+    msg.severity === "critical"
+      ? "red"
+      : msg.severity === "warn"
+        ? "orange"
+        : msg.severity === "ok"
+          ? "green"
+          : "blue";
+
+  const payload: Record<string, unknown> = {
+    msg_type: "interactive",
+    card: {
+      header: {
+        template,
+        title: { tag: "plain_text", content: msg.subject },
+      },
+      elements: [
+        {
+          tag: "markdown",
+          content: (
+            loc === "en"
+              ? [
+                  `**Server**: ${msg.serverName} (\`${msg.serverId}\`)`,
+                  `**Time**: ${iso} (UTC+8)`,
+                  `**Summary**: ${msg.summary}`,
+                  ...msg.details.map((d) => `- ${d}`),
+                ]
+              : [
+                  `**服务器**：${msg.serverName} (\`${msg.serverId}\`)`,
+                  `**时　间**：${iso} (UTC+8)`,
+                  `**摘　要**：${msg.summary}`,
+                  ...msg.details.map((d) => `- ${d}`),
+                ]
+          ).join("\n"),
+        },
+      ],
+    },
+  };
+
+  if (cred.secondarySecret) {
+    const tsSec = Math.floor(Date.now() / 1000);
+    payload.timestamp = String(tsSec);
+    payload.sign = await computeFeishuSign(tsSec, cred.secondarySecret);
+  }
+
+  try {
+    const resp = await fetch(val.value, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const raw = await resp.text();
+    if (!resp.ok) {
+      return {
+        sent: false,
+        channel: "feishu",
+        error: `HTTP ${resp.status}: ${redactSecrets(raw, [val.value, hookToken, cred.secondarySecret]).slice(0, 140)}`,
+      };
+    }
+    try {
+      const parsed = JSON.parse(raw) as { code?: number; StatusCode?: number; msg?: string };
+      const code = parsed.code ?? parsed.StatusCode;
+      if (code !== undefined && code !== 0) {
+        return {
+          sent: false,
+          channel: "feishu",
+          error: `code ${code}: ${redactSecrets(parsed.msg || "Feishu rejected payload", [val.value, hookToken, cred.secondarySecret]).slice(0, 120)}`,
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { sent: true, channel: "feishu" };
+  } catch (err) {
+    return {
+      sent: false,
+      channel: "feishu",
+      error: redactSecrets(err instanceof Error ? err.message : String(err), [
+        val.value,
+        hookToken,
+        cred.secondarySecret,
+      ]),
+    };
+  }
+}
+
+async function sendDingTalkAlert(
+  cred: ResolvedExtraChannelCred,
+  msg: AlertMessage,
+  loc: AlertLocale
+): Promise<ChannelDeliveryResult> {
+  const val = validateDingTalkWebhookUrl(cred.primaryUrl);
+  if (!val.ok) {
+    return {
+      sent: false,
+      channel: "dingtalk",
+      error: cred.decryptError ? "面板加密的钉钉 Webhook 已失效，请重新保存" : val.error,
+    };
+  }
+  const accessToken = new URL(val.value).searchParams.get("access_token") || "";
+  let targetUrl = val.value;
+  if (cred.secondarySecret) {
+    const tsMs = Date.now();
+    const sign = await computeDingTalkSign(tsMs, cred.secondarySecret);
+    targetUrl = `${val.value}&timestamp=${tsMs}&sign=${encodeURIComponent(sign)}`;
+  }
+
+  const iso = formatShanghaiTime(msg.occurredAtSec);
+  const mdText = (
+    loc === "en"
+      ? [
+          `### ${severityEmoji(msg.severity)} ${msg.subject}`,
+          `- **Server**: ${msg.serverName} (\`${msg.serverId}\`)`,
+          `- **Time**: ${iso} (UTC+8)`,
+          `- **Summary**: ${msg.summary}`,
+          ...msg.details.map((d) => `- ${d}`),
+        ]
+      : [
+          `### ${severityEmoji(msg.severity)} ${msg.subject}`,
+          `- **服务器**：${msg.serverName} (\`${msg.serverId}\`)`,
+          `- **时　间**：${iso} (UTC+8)`,
+          `- **摘　要**：${msg.summary}`,
+          ...msg.details.map((d) => `- ${d}`),
+        ]
+  ).join("\n");
+
+  try {
+    const resp = await fetch(targetUrl, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        msgtype: "markdown",
+        markdown: {
+          title: msg.subject,
+          text: mdText,
+        },
+      }),
+    });
+    const raw = await resp.text();
+    if (!resp.ok) {
+      return {
+        sent: false,
+        channel: "dingtalk",
+        error: `HTTP ${resp.status}: ${redactSecrets(raw, [targetUrl, val.value, accessToken, cred.secondarySecret]).slice(0, 140)}`,
+      };
+    }
+    try {
+      const parsed = JSON.parse(raw) as { errcode?: number; errmsg?: string };
+      if (parsed.errcode !== undefined && parsed.errcode !== 0) {
+        return {
+          sent: false,
+          channel: "dingtalk",
+          error: `errcode ${parsed.errcode}: ${redactSecrets(parsed.errmsg || "DingTalk rejected payload", [targetUrl, val.value, accessToken, cred.secondarySecret]).slice(0, 120)}`,
+        };
+      }
+    } catch {
+      // ignore
+    }
+    return { sent: true, channel: "dingtalk" };
+  } catch (err) {
+    return {
+      sent: false,
+      channel: "dingtalk",
+      error: redactSecrets(err instanceof Error ? err.message : String(err), [
+        targetUrl,
+        val.value,
+        accessToken,
+        cred.secondarySecret,
+      ]),
+    };
+  }
+}
+
+async function sendDiscordAlert(
+  cred: ResolvedExtraChannelCred,
+  msg: AlertMessage
+): Promise<ChannelDeliveryResult> {
+  const val = validateDiscordWebhookUrl(cred.primaryUrl);
+  if (!val.ok) {
+    return {
+      sent: false,
+      channel: "discord",
+      error: cred.decryptError ? "面板加密的 Discord Webhook 已失效，请重新保存" : val.error,
+    };
+  }
+  const hookToken = val.value.split("/").pop() || "";
+  const color =
+    msg.severity === "critical"
+      ? 0xf43f5e
+      : msg.severity === "warn"
+        ? 0xf59e0b
+        : msg.severity === "ok"
+          ? 0x10b981
+          : 0x06b6d4;
+
+  try {
+    const resp = await fetch(val.value, {
+      method: "POST",
+      redirect: "manual",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        username: "QuietPulse",
+        embeds: [
+          {
+            title: `${severityEmoji(msg.severity)} ${msg.subject}`.slice(0, 250),
+            description: [
+              `**Server**: \`${msg.serverName}\` (\`${msg.serverId}\`)`,
+              `**Summary**: ${msg.summary}`,
+              ...msg.details.map((d) => `• ${d}`),
+            ]
+              .join("\n")
+              .slice(0, 3800),
+            color,
+            timestamp: new Date(msg.occurredAtSec * 1000).toISOString(),
+            footer: { text: "QuietPulse Edge Monitor" },
+          },
+        ],
+      }),
+    });
+    if (!resp.ok) {
+      const raw = await resp.text();
+      return {
+        sent: false,
+        channel: "discord",
+        error: `HTTP ${resp.status}: ${redactSecrets(raw, [val.value, hookToken]).slice(0, 140)}`,
+      };
+    }
+    return { sent: true, channel: "discord" };
+  } catch (err) {
+    return {
+      sent: false,
+      channel: "discord",
+      error: redactSecrets(err instanceof Error ? err.message : String(err), [val.value, hookToken]),
+    };
+  }
+}
+
+async function sendNtfyAlert(
+  cred: ResolvedExtraChannelCred,
+  msg: AlertMessage,
+  loc: AlertLocale
+): Promise<ChannelDeliveryResult> {
+  const val = validateNtfyTopicUrl(cred.primaryUrl);
+  if (!val.ok) {
+    return {
+      sent: false,
+      channel: "ntfy",
+      error: cred.decryptError ? "面板加密的 Ntfy 主题已失效，请重新保存" : val.error,
+    };
+  }
+  const u = new URL(val.value);
+  const topic = u.pathname.replace(/^\/+|\/+$/g, "");
+  const priority = msg.severity === "critical" ? 5 : msg.severity === "warn" ? 4 : 3;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json; charset=utf-8",
+  };
+  if (cred.secondarySecret) {
+    headers.Authorization = `Bearer ${cred.secondarySecret}`;
+  }
+
+  // Publish UTF-8 JSON to origin root (`POST https://ntfy.sh`) so non-ASCII Chinese titles never trigger ByteString header errors
+  try {
+    const resp = await fetch(u.origin, {
+      method: "POST",
+      redirect: "manual",
+      headers,
+      body: JSON.stringify({
+        topic,
+        title: msg.subject,
+        message: formatCompactAlertBody(msg, loc),
+        priority,
+        tags: [
+          msg.severity === "critical"
+            ? "rotating_light"
+            : msg.severity === "warn"
+              ? "warning"
+              : msg.severity === "ok"
+                ? "white_check_mark"
+                : "information_source",
+        ],
+      }),
+    });
+    if (!resp.ok) {
+      const raw = await resp.text();
+      return {
+        sent: false,
+        channel: "ntfy",
+        error: `HTTP ${resp.status}: ${redactSecrets(raw, [val.value, topic, cred.secondarySecret]).slice(0, 140)}`,
+      };
+    }
+    return { sent: true, channel: "ntfy" };
+  } catch (err) {
+    return {
+      sent: false,
+      channel: "ntfy",
+      error: redactSecrets(err instanceof Error ? err.message : String(err), [
+        val.value,
+        topic,
+        cred.secondarySecret,
+      ]),
+    };
+  }
+}
+
 /**
  * Dispatches alert notifications across all enabled channels in parallel:
  * - Primary Email driver (cf_email / resend / brevo / console / none)
- * - Phase 2 IM channels: WeCom Robot Webhook & Telegram Bot API (Panel AES-GCM Vault + Worker Secret dual-track)
+ * - Multi-channel IM & Push: WeCom, Telegram, Bark, Feishu/Lark, DingTalk, Discord, Ntfy
  */
 export async function dispatchAlert(
   env: Env,
@@ -1044,7 +2000,8 @@ export async function dispatchAlert(
     return { sent: false, channel: "disabled" };
   }
 
-  const bodyText = formatAlertText(msg);
+  const loc = normalizeAlertLocale(cfg.alertLocale);
+  const bodyText = formatAlertText(msg, loc);
   const provider = (cfg.provider || "").trim();
 
   const tasks: Promise<ChannelDeliveryResult>[] = [];
@@ -1052,17 +2009,32 @@ export async function dispatchAlert(
     tasks.push(sendPrimaryEmailAlert(env, cfg, msg, bodyText));
   }
   if (cfg.wecomEnabled) {
-    tasks.push(sendWeComAlert(state.credentials, msg));
+    tasks.push(sendWeComAlert(state.credentials, msg, loc));
   }
   if (cfg.telegramEnabled) {
-    tasks.push(sendTelegramAlert(state.credentials, msg));
+    tasks.push(sendTelegramAlert(state.credentials, msg, loc));
+  }
+  if (cfg.barkEnabled) {
+    tasks.push(sendBarkAlert(state.credentials.extra.bark, msg, loc));
+  }
+  if (cfg.feishuEnabled) {
+    tasks.push(sendFeishuAlert(state.credentials.extra.feishu, msg, loc));
+  }
+  if (cfg.dingtalkEnabled) {
+    tasks.push(sendDingTalkAlert(state.credentials.extra.dingtalk, msg, loc));
+  }
+  if (cfg.discordEnabled) {
+    tasks.push(sendDiscordAlert(state.credentials.extra.discord, msg));
+  }
+  if (cfg.ntfyEnabled) {
+    tasks.push(sendNtfyAlert(state.credentials.extra.ntfy, msg, loc));
   }
 
   if (tasks.length === 0) {
     return {
       sent: false,
       channel: "none",
-      error: "未启用任何告警通道（邮件 / 企业微信 / Telegram）",
+      error: "未启用任何告警通道（邮件 / 企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy）",
       channels: [],
     };
   }

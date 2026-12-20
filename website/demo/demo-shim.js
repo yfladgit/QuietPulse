@@ -9,7 +9,7 @@
   const GB_BIN = 1024 ** 3;
   const GB_DEC = 1_000_000_000;
   const MB = 1024 ** 2;
-  const WORKER_VERSION = "1.3.0";
+  const WORKER_VERSION = "1.4.0";
   const DEMO_ORIGIN = "https://pulse.example.com";
 
   // Allow explicit ?theme=dark or ?theme=light embed/link override (per Modern Web Guidance)
@@ -168,12 +168,16 @@
         cpu_cores: 1,
         cpu_model: "AMD EPYC 7763 64-Core Processor",
         virt_type: "KVM",
-        agent_version: "1.3.0",
+        agent_version: "1.4.0",
         boot_id: "tokyo-ed-6240-4a9c-9f12",
         uptime_sec: 18 * 86400 + 14200,
         cpu_pct: 4.8,
         cpu_steal_pct: 0.4,
         resource_alert_mask: 0,
+        oom_kills: 0,
+        tcp_inuse: 64,
+        tcp_tw: 18,
+        tcp_orphan: 0,
         load_1: 0.14,
         load_5: 0.19,
         load_15: 0.17,
@@ -218,12 +222,16 @@
         cpu_cores: 4,
         cpu_model: "Ampere Altra Neoverse-N1",
         virt_type: "KVM",
-        agent_version: "1.3.0",
+        agent_version: "1.4.0",
         boot_id: "oracle-s-8f21-41bb-a72c",
         uptime_sec: 146 * 86400 + 38100,
         cpu_pct: 19.4,
         cpu_steal_pct: 0.1,
         resource_alert_mask: 0,
+        oom_kills: 0,
+        tcp_inuse: 248,
+        tcp_tw: 52,
+        tcp_orphan: 1,
         load_1: 0.78,
         load_5: 0.69,
         load_15: 0.64,
@@ -231,8 +239,12 @@
         mem_total_bytes: 24 * GB_BIN,
         swap_used_bytes: 0,
         swap_total_bytes: 2 * GB_BIN,
-        disk_used_bytes: Math.round(38.5 * GB_BIN),
-        disk_total_bytes: 98 * GB_BIN,
+        disk_used_bytes: Math.round(138.5 * GB_BIN),
+        disk_total_bytes: 298 * GB_BIN,
+        disk_mounts: [
+          { path: "/", used_bytes: Math.round(18.5 * GB_BIN), total_bytes: 98 * GB_BIN },
+          { path: "/data", used_bytes: Math.round(120 * GB_BIN), total_bytes: 200 * GB_BIN },
+        ],
         rx_rate_bps: Math.round(1.42 * MB),
         tx_rate_bps: 885 * 1024,
         detected_nic: "enp0s6",
@@ -268,12 +280,16 @@
         cpu_cores: 2,
         cpu_model: "Intel Xeon Platinum 8369B @ 2.70GHz",
         virt_type: "KVM",
-        agent_version: "1.3.0",
+        agent_version: "1.4.0",
         boot_id: "cn-shang-19da-4e88-b310",
         uptime_sec: 63 * 86400 + 8200,
         cpu_pct: 13.8,
         cpu_steal_pct: 1.2,
         resource_alert_mask: 0,
+        oom_kills: 0,
+        tcp_inuse: 142,
+        tcp_tw: 39,
+        tcp_orphan: 0,
         load_1: 0.42,
         load_5: 0.38,
         load_15: 0.35,
@@ -318,12 +334,16 @@
         cpu_cores: 1,
         cpu_model: "AMD EPYC 7443P 24-Core Processor",
         virt_type: "LXC",
-        agent_version: "1.3.0",
+        agent_version: "1.4.0",
         boot_id: "hk-bgp-m-402f-4b11-8c9a",
         uptime_sec: 31 * 86400 + 21600,
         cpu_pct: 7.6,
         cpu_steal_pct: 6.4,
         resource_alert_mask: 0,
+        oom_kills: 0,
+        tcp_inuse: 38,
+        tcp_tw: 11,
+        tcp_orphan: 0,
         load_1: 0.21,
         load_5: 0.18,
         load_15: 0.16,
@@ -418,12 +438,16 @@
         cpu_cores: 2,
         cpu_model: "AMD EPYC 7K62 48-Core Processor",
         virt_type: "KVM",
-        agent_version: "1.3.0",
+        agent_version: "1.4.0",
         boot_id: "cn-guang-54c0-49f1-81ee",
         uptime_sec: 120 * 86400 + 5400,
         cpu_pct: 9.6,
         cpu_steal_pct: 0.6,
         resource_alert_mask: 0,
+        oom_kills: 0,
+        tcp_inuse: 52,
+        tcp_tw: 9,
+        tcp_orphan: 0,
         load_1: 0.28,
         load_5: 0.25,
         load_15: 0.24,
@@ -490,6 +514,11 @@
         cpu_pct: s.cpu_pct,
         cpu_steal_pct: s.cpu_steal_pct,
         resource_alert_mask: s.resource_alert_mask,
+        oom_kills: s.oom_kills || 0,
+        tcp_inuse: s.tcp_inuse || 0,
+        tcp_tw: s.tcp_tw || 0,
+        tcp_orphan: s.tcp_orphan || 0,
+        muted_until: s.muted_until || 0,
         load_1: s.load_1,
         load_5: s.load_5,
         load_15: s.load_15,
@@ -499,6 +528,7 @@
         swap_total_bytes: s.swap_total_bytes,
         disk_used_bytes: s.disk_used_bytes,
         disk_total_bytes: s.disk_total_bytes,
+        disk_mounts: s.disk_mounts || [],
         rx_rate_bps: s.rx_rate_bps,
         tx_rate_bps: s.tx_rate_bps,
         detected_nic: s.detected_nic,
@@ -605,13 +635,30 @@
       servers,
       events,
       enrollTokens: [],
+      passkeys: [
+        {
+          id: "pk_demo_macbook_touchid_01",
+          hint: "pk_dem...d_01",
+          alg: -7,
+          label: "MacBook Pro Touch ID (Demo)",
+          created_at: t - 12 * 86400,
+          last_used_at: t - 3600,
+        },
+      ],
       notify: {
         provider: "cf_email",
         emailFrom: "pulse@example.com",
         emailTo: "ops@example.com",
         enabled: true,
+        alertLocale: "zh",
         wecomEnabled: true,
         telegramEnabled: true,
+        barkEnabled: true,
+        feishuEnabled: false,
+        dingtalkEnabled: false,
+        discordEnabled: false,
+        ntfyEnabled: false,
+        weeklyDigestEnabled: true,
         tgChatId: "-1001987654321",
         tgApiBase: "",
         resourceAlertsEnabled: true,
@@ -640,12 +687,21 @@
         tg_chat_id_source: "panel",
         tg_chat_id_has_env: false,
         tg_api_base_source: "default",
+        extra_channels: {
+          bark: { configured: true, source: "panel", hint: "...iOS8", has_env: false, decrypt_error: false, has_secret: false, secret_source: "none", secret_hint: "", secret_has_env: false, secret_decrypt_error: false },
+          feishu: { configured: false, source: "none", hint: "", has_env: false, decrypt_error: false, has_secret: false, secret_source: "none", secret_hint: "", secret_has_env: false, secret_decrypt_error: false },
+          dingtalk: { configured: false, source: "none", hint: "", has_env: false, decrypt_error: false, has_secret: false, secret_source: "none", secret_hint: "", secret_has_env: false, secret_decrypt_error: false },
+          discord: { configured: false, source: "none", hint: "", has_env: false, decrypt_error: false, has_secret: false, secret_source: "none", secret_hint: "", secret_has_env: false, secret_decrypt_error: false },
+          ntfy: { configured: false, source: "none", hint: "", has_env: false, decrypt_error: false, has_secret: false, secret_source: "none", secret_hint: "", secret_has_env: false, secret_decrypt_error: false },
+        },
       },
       cronHealth: {
         last_hourly_rollup: Math.floor(t / 3600) * 3600,
         last_hourly_updated_at: t - 180,
         last_daily_maint: todayStr,
         last_daily_updated_at: t - 3 * 3600,
+        last_weekly_digest: todayStr,
+        last_weekly_updated_at: t - 2 * 86400,
       },
     };
   }
@@ -783,6 +839,12 @@
       email_to: n.emailTo,
       wecom_enabled: n.wecomEnabled,
       telegram_enabled: n.telegramEnabled,
+      bark_enabled: n.barkEnabled,
+      feishu_enabled: n.feishuEnabled,
+      dingtalk_enabled: n.dingtalkEnabled,
+      discord_enabled: n.discordEnabled,
+      ntfy_enabled: n.ntfyEnabled,
+      weekly_digest_enabled: n.weeklyDigestEnabled,
       config_ready: true,
       config_issue: "",
     };
@@ -822,6 +884,13 @@
     if (path === "/api/v1/auth/logout" && method === "POST") {
       state.authenticated = false;
       return jsonResponse({ ok: true });
+    }
+
+    if (path === "/api/v1/auth/passkey/login-options" && method === "POST") {
+      return jsonResponse(
+        { ok: false, error: "演示模式可直接输入任意口令（如 demo）体验解锁；真实部署支持原生 WebAuthn 指纹/Face ID" },
+        400
+      );
     }
 
     if (!state.authenticated) {
@@ -960,6 +1029,33 @@
       return jsonResponse({ ok: true, id, token });
     }
 
+    const muteMatch = /^\/api\/v1\/servers\/([^/]+)\/mute$/.exec(path);
+    if (muteMatch && method === "POST") {
+      const id = decodeURIComponent(muteMatch[1]);
+      const srv = state.servers.find((s) => s.id === id);
+      if (!srv) return jsonResponse({ ok: false, error: "节点不存在" }, 404);
+      const body = parseBody(init);
+      const mins = Math.max(0, Math.min(10080, Math.floor(Number(body.minutes) || 0)));
+      srv.muted_until = mins > 0 ? t + mins * 60 : 0;
+      const durTxt = mins >= 60 && mins % 60 === 0 ? `${mins / 60} 小时` : `${mins} 分钟`;
+      state.events.unshift({
+        id: state.nextEventId++,
+        ts: t,
+        server_id: srv.id,
+        server_name: srv.name,
+        category: "system",
+        severity: "info",
+        title: mins > 0 ? `开启节点维护静音 (${durTxt})` : "已解除节点维护静音",
+        detail:
+          mins > 0
+            ? `已开启 ${durTxt} 维护静音窗口，期间指标采样与流量计费保持 100% 精准入库，仅暂停外部推送。`
+            : "已恢复实时异常与离线告警推送。",
+        notified: 0,
+        notify_channel: "",
+      });
+      return jsonResponse({ ok: true, id: srv.id, muted_until: srv.muted_until });
+    }
+
     const srvMatch = /^\/api\/v1\/servers\/([^/]+)$/.exec(path);
     if (srvMatch && method === "PUT") {
       const id = decodeURIComponent(srvMatch[1]);
@@ -1051,6 +1147,24 @@
       return jsonResponse({ ok: true, events: filtered.slice(0, limit) });
     }
 
+    if (path === "/api/v1/auth/passkeys" && method === "GET") {
+      return jsonResponse({ ok: true, passkeys: state.passkeys || [] });
+    }
+
+    const delPkMatch = /^\/api\/v1\/auth\/passkeys\/([^/]+)$/.exec(path);
+    if (delPkMatch && method === "DELETE") {
+      const id = decodeURIComponent(delPkMatch[1]);
+      state.passkeys = (state.passkeys || []).filter((p) => p.id !== id);
+      return jsonResponse({ ok: true, deleted: true, passkeys: state.passkeys });
+    }
+
+    if (path === "/api/v1/auth/passkeys/register-options" && method === "POST") {
+      return jsonResponse(
+        { ok: false, error: "静态演示环境不触发真实系统生物识别密钥写入；正式部署到 Cloudflare 后即可绑定 Touch ID / Windows Hello" },
+        400
+      );
+    }
+
     if (path === "/api/v1/settings" && method === "GET") {
       return jsonResponse({
         ok: true,
@@ -1080,11 +1194,18 @@
       }
       const copyKeys = [
         "enabled",
+        "alertLocale",
         "provider",
         "emailFrom",
         "emailTo",
         "wecomEnabled",
         "telegramEnabled",
+        "barkEnabled",
+        "feishuEnabled",
+        "dingtalkEnabled",
+        "discordEnabled",
+        "ntfyEnabled",
+        "weeklyDigestEnabled",
         "tgChatId",
         "tgApiBase",
         "resourceAlertsEnabled",
@@ -1096,6 +1217,47 @@
       ];
       copyKeys.forEach((k) => {
         if (body[k] !== undefined) state.notify[k] = body[k];
+      });
+      const extraClearMap = [
+        ["clearBarkWebhook", "bark"],
+        ["clearFeishuWebhook", "feishu"],
+        ["clearDingtalkWebhook", "dingtalk"],
+        ["clearDiscordWebhook", "discord"],
+        ["clearNtfyTopic", "ntfy"],
+      ];
+      extraClearMap.forEach(([flag, key]) => {
+        if (body[flag] && state.bindings.extra_channels?.[key]) {
+          state.bindings.extra_channels[key] = {
+            ...state.bindings.extra_channels[key],
+            configured: false,
+            source: "none",
+            hint: "",
+            has_secret: false,
+            secret_source: "none",
+            secret_hint: "",
+          };
+        }
+      });
+      const extraSetMap = [
+        ["barkWebhookUrl", "bark", null],
+        ["feishuWebhookUrl", "feishu", "feishuSignSecret"],
+        ["dingtalkWebhookUrl", "dingtalk", "dingtalkSignSecret"],
+        ["discordWebhookUrl", "discord", null],
+        ["ntfyTopicUrl", "ntfy", "ntfyToken"],
+      ];
+      extraSetMap.forEach(([uField, key, sField]) => {
+        if (typeof body[uField] === "string" && body[uField].trim()) {
+          const cur = state.bindings.extra_channels[key];
+          cur.configured = true;
+          cur.source = "panel";
+          cur.hint = `...${body[uField].trim().slice(-4)}`;
+        }
+        if (sField && typeof body[sField] === "string" && body[sField].trim()) {
+          const cur = state.bindings.extra_channels[key];
+          cur.has_secret = true;
+          cur.secret_source = "panel";
+          cur.secret_hint = `...${body[sField].trim().slice(-4)}`;
+        }
       });
       if (typeof body.wecomWebhookUrl === "string" && body.wecomWebhookUrl.trim()) {
         state.bindings.has_wecom = true;
@@ -1122,7 +1284,12 @@
       if (state.notify.enabled && state.notify.provider !== "none") channels.push(state.notify.provider);
       if (state.notify.wecomEnabled && state.bindings.has_wecom) channels.push("wecom");
       if (state.notify.telegramEnabled && state.bindings.has_telegram) channels.push("telegram");
-      const chStr = channels.length ? channels.join(", ") : "console";
+      ["bark", "feishu", "dingtalk", "discord", "ntfy"].forEach((k) => {
+        if (state.notify[`${k}Enabled`] && state.bindings.extra_channels?.[k]?.configured) {
+          channels.push(k);
+        }
+      });
+      const chStr = channels.length ? channels.join("+") : "console";
       state.events.unshift({
         id: state.nextEventId++,
         ts: t,
@@ -1138,6 +1305,27 @@
       return jsonResponse({
         ok: true,
         result: { sent: true, channel: chStr },
+      });
+    }
+
+    if (path === "/api/v1/notify/digest" && method === "POST") {
+      const onlineCount = state.servers.filter((s) => s.status === "online").length;
+      const summary = `在线 ${onlineCount}/${state.servers.length} 台 · 近7日心跳过检率 99.8% · 30天内待续费 2 台`;
+      state.events.unshift({
+        id: state.nextEventId++,
+        ts: t,
+        server_id: "system",
+        server_name: "QuietPulse 周报",
+        category: "system",
+        severity: "info",
+        title: "每周健康与续费摘要周报（演示）",
+        detail: `${summary}。演示模式已模拟周报投递。`,
+        notified: 1,
+        notify_channel: "cf_email+bark+telegram",
+      });
+      return jsonResponse({
+        ok: true,
+        result: { sent: true, channel: "cf_email+bark+telegram", summary },
       });
     }
 
@@ -1332,17 +1520,33 @@
       const left = document.createElement("div");
       left.className = "qp-demo-ribbon-left";
 
+      const isEnDemo = (() => {
+        try {
+          const p = new URLSearchParams(window.location.search);
+          if ((p.get("lang") || "").toLowerCase().startsWith("en")) return true;
+          return localStorage.getItem("qp-ui-lang") === "en";
+        } catch {
+          return false;
+        }
+      })();
+
       const badge = document.createElement("span");
       badge.className = "qp-demo-badge";
       const dot = document.createElement("span");
       dot.className = "qp-demo-dot";
       dot.setAttribute("aria-hidden", "true");
       badge.appendChild(dot);
-      badge.appendChild(document.createTextNode("零后端交互式演示 · v1.3.0"));
+      badge.appendChild(
+        document.createTextNode(
+          isEnDemo ? "Zero-Backend Interactive Demo · v1.4.0" : "零后端交互式演示 · v1.4.0"
+        )
+      );
 
       const desc = document.createElement("span");
       desc.className = "qp-demo-desc";
-      desc.textContent = "纯浏览器内存模拟 6 节点 90 天数据：可自由体验切主题、点卡片看双曲线、拖拽排序、编辑与脱敏备份";
+      desc.textContent = isEnDemo
+        ? "In-browser simulation of 6 nodes & 90d telemetry: switch zh/en, light/dark, charts, drag-reorder & backup"
+        : "纯浏览器内存模拟 6 节点 90 天数据：可自由体验中英切换、切主题、点卡片看双曲线、拖拽排序、编辑与脱敏备份";
 
       left.appendChild(badge);
       left.appendChild(desc);
@@ -1353,14 +1557,15 @@
       const resetBtn = document.createElement("button");
       resetBtn.type = "button";
       resetBtn.className = "qp-demo-action";
-      resetBtn.textContent = "重置演示数据";
+      const resetOrigTxt = isEnDemo ? "Reset Demo" : "重置演示数据";
+      resetBtn.textContent = resetOrigTxt;
       resetBtn.addEventListener("click", () => {
         state = createInitialState();
         const refreshBtn = document.getElementById("btn-refresh");
         if (refreshBtn) refreshBtn.click();
-        resetBtn.textContent = "✓ 已重置";
+        resetBtn.textContent = isEnDemo ? "✓ Reset" : "✓ 已重置";
         window.setTimeout(() => {
-          resetBtn.textContent = "重置演示数据";
+          resetBtn.textContent = resetOrigTxt;
         }, 1400);
       });
 
@@ -1378,10 +1583,10 @@
         backLink.href = window.location.href;
         backLink.target = "_blank";
         backLink.rel = "noopener";
-        backLink.textContent = "全屏打开 Demo ↗";
+        backLink.textContent = isEnDemo ? "Open Fullscreen ↗" : "全屏打开 Demo ↗";
       } else {
         backLink.href = "../";
-        backLink.textContent = "← 返回官网与文档";
+        backLink.textContent = isEnDemo ? "← Back to Docs" : "← 返回官网与文档";
       }
 
       actions.appendChild(resetBtn);

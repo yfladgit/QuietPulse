@@ -1,6 +1,7 @@
 package collector
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,6 +60,7 @@ func TestShouldIncludeNIC(t *testing.T) {
 	excluded := []string{
 		"lo", "docker0", "veth9ab12", "br-1234", "tun0", "wg0",
 		"tailscale0", "virbr0", "dummy0", "safeline-ce", "podman0",
+		"mihomo", "clash0",
 		"custom-waf-br", "Meta", "hk0", "exit0", "overlay0", "mvlan0", "eth0.100", "gnv0",
 	}
 	for _, nic := range excluded {
@@ -301,5 +303,118 @@ func TestComputeDiskUsageFromStatfs(t *testing.T) {
 	used, total = computeDiskUsageFromStatfs(100, 40, 35, 0, 1024)
 	if used != 60*1024 || total != 95*1024 {
 		t.Errorf("bsize fallback got used=%d total=%d, want %d/%d", used, total, 60*1024, 95*1024)
+	}
+}
+
+func TestCgroupMemoryUsageAccounting(t *testing.T) {
+	const mib = 1024 * 1024
+	const gib = 1024 * 1024 * 1024
+	statV2 := "anon 180000000\nfile 120000000\ninactive_file 104857600\n"
+
+	// 512 MiB container on 16 GiB host, current=300 MiB, inactive_file=100 MiB => working set 200 MiB
+	used, limit, ok := parseCgroupMemoryUsage(
+		"536870912\n",
+		"314572800\n",
+		strings.NewReader(statV2),
+		16*gib,
+	)
+	if !ok || used != 200*mib || limit != 512*mib {
+		t.Errorf("cgroup v2 mem got used=%d limit=%d ok=%v, want %d/%d/true", used, limit, ok, 200*mib, 512*mib)
+	}
+
+	// Uncapped "max" or limit >= host RAM must NOT override /proc/meminfo
+	if _, _, okMax := parseCgroupMemoryUsage("max\n", "314572800\n", nil, 16*gib); okMax {
+		t.Errorf("expected uncapped cgroup memory.max=max to return ok=false")
+	}
+	if _, _, okHost := parseCgroupMemoryUsage("34359738368\n", "314572800\n", nil, 16*gib); okHost {
+		t.Errorf("expected cgroup limit >= host RAM to return ok=false")
+	}
+	// Sub-64MiB service slice limit (e.g. MemoryMax=32M) must never be mistaken for container RAM
+	if _, _, okSmall := parseCgroupMemoryUsage("33554432\n", "8388608\n", nil, 16*gib); okSmall {
+		t.Errorf("expected <64MiB slice limit to return ok=false")
+	}
+}
+
+func TestMultiMountDeduplicationAndParsing(t *testing.T) {
+	paths := parseMountPathList(" / , /data/ , /var , /data ")
+	if len(paths) != 3 || paths[0] != "/" || paths[1] != "/data" || paths[2] != "/var" {
+		t.Fatalf("parseMountPathList got %#v", paths)
+	}
+
+	// / and /var share st_dev=66305 -> deduplicated; /data on st_dev=2065 -> included
+	used, total, mounts := aggregateDiskMounts([]rawMountEntry{
+		{path: "/", used: 10 * 1024, total: 40 * 1024, devID: 66305, hasDev: true},
+		{path: "/var", used: 10 * 1024, total: 40 * 1024, devID: 66305, hasDev: true},
+		{path: "/data", used: 90 * 1024, total: 100 * 1024, devID: 2065, hasDev: true},
+	})
+	if used != 100*1024 || total != 140*1024 || len(mounts) != 2 {
+		t.Fatalf("aggregateDiskMounts got used=%d total=%d mounts=%#v", used, total, mounts)
+	}
+	if mounts[0].Path != "/" || mounts[1].Path != "/data" {
+		t.Errorf("unexpected mount paths: %#v", mounts)
+	}
+
+	// Single unique mount omits DiskMounts slice to keep single-disk payloads compact
+	u1, t1, m1 := aggregateDiskMounts([]rawMountEntry{
+		{path: "/", used: 10 * 1024, total: 40 * 1024, devID: 66305, hasDev: true},
+		{path: "/var", used: 10 * 1024, total: 40 * 1024, devID: 66305, hasDev: true},
+	})
+	if u1 != 10*1024 || t1 != 40*1024 || m1 != nil {
+		t.Errorf("single deduplicated mount got u=%d t=%d m=%#v", u1, t1, m1)
+	}
+}
+
+func TestParseOOMAndDualStackSockstat(t *testing.T) {
+	vmstat := "nr_free_pages 42110\npgfault 998123\noom_kill 3\n"
+	oom, ok := parseKeyedUintCounter(strings.NewReader(vmstat), "oom_kill")
+	if !ok || oom != 3 {
+		t.Errorf("parseKeyedUintCounter(oom_kill) got %d/%v, want 3/true", oom, ok)
+	}
+
+	sock4 := "sockets: used 412\nTCP: inuse 120 orphan 2 tw 45 alloc 130 mem 18\nUDP: inuse 8 mem 4\n"
+	sock6 := "TCP6: inuse 85\nUDP6: inuse 4\n"
+	inuse, tw, orphan, ok := parseProcSockstat(strings.NewReader(sock4), strings.NewReader(sock6))
+	if !ok || inuse != 205 || tw != 45 || orphan != 2 {
+		t.Errorf("parseProcSockstat got inuse=%d tw=%d orphan=%d ok=%v, want 205/45/2/true", inuse, tw, orphan, ok)
+	}
+}
+
+func TestParseFreeBSDIfList(t *testing.T) {
+	buildIfMsg := func(ifName string, flags uint32, rx, tx uint64) []byte {
+		const ifiDataLen = 152
+		sdlLen := 8 + len(ifName) + 6 // name + MAC
+		msgLen := 16 + ifiDataLen + sdlLen
+		if msgLen%8 != 0 {
+			msgLen += 8 - (msgLen % 8)
+		}
+		b := make([]byte, msgLen)
+		binary.LittleEndian.PutUint16(b[0:2], uint16(msgLen))
+		b[2] = 5    // RTM_VERSION
+		b[3] = 0x0e // RTM_IFINFO
+		binary.LittleEndian.PutUint32(b[8:12], flags)
+		binary.LittleEndian.PutUint16(b[22:24], ifiDataLen)
+		binary.LittleEndian.PutUint64(b[80:88], rx)
+		binary.LittleEndian.PutUint64(b[88:96], tx)
+		sdl := b[16+ifiDataLen:]
+		sdl[0] = byte(sdlLen)
+		sdl[1] = 18 // AF_LINK
+		sdl[5] = byte(len(ifName))
+		copy(sdl[8:], []byte(ifName))
+		return b
+	}
+
+	var stream []byte
+	stream = append(stream, buildIfMsg("lo0", 0x8, 999999, 999999)...)      // IFF_LOOPBACK excluded
+	stream = append(stream, buildIfMsg("wg0", 0x1, 500000, 400000)...)      // WireGuard tunnel excluded
+	stream = append(stream, buildIfMsg("vtnet0", 0x1, 8000000, 3500000)...) // VirtIO physical NIC included
+
+	rx, tx, matched := parseFreeBSDIfList(stream, map[string]bool{})
+	if rx != 8000000 || tx != 3500000 || matched != "vtnet0" {
+		t.Errorf("parseFreeBSDIfList auto got rx=%d tx=%d matched=%q, want 8000000/3500000/vtnet0", rx, tx, matched)
+	}
+
+	rx2, tx2, matched2 := parseFreeBSDIfList(stream, map[string]bool{"wg0": true})
+	if rx2 != 500000 || tx2 != 400000 || matched2 != "wg0" {
+		t.Errorf("parseFreeBSDIfList explicit got rx=%d tx=%d matched=%q, want 500000/400000/wg0", rx2, tx2, matched2)
 	}
 }

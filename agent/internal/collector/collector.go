@@ -2,6 +2,7 @@ package collector
 
 import (
 	"bufio"
+	"encoding/binary"
 	"io"
 	"math"
 	"os"
@@ -12,27 +13,39 @@ import (
 	"time"
 )
 
+// DiskMountStat reports per-mount capacity for multi-mount QP_DISK_PATH setups.
+type DiskMountStat struct {
+	Path       string `json:"path"`
+	UsedBytes  uint64 `json:"used_bytes"`
+	TotalBytes uint64 `json:"total_bytes"`
+}
+
 // SamplePoint matches Worker's AgentSamplePoint JSON schema.
 type SamplePoint struct {
-	Ts            int64   `json:"ts"`
-	BootID        string  `json:"boot_id"`
-	UptimeSec     uint64  `json:"uptime_sec"`
-	CPUPct         float64 `json:"cpu_pct"`
-	CPUStealPct    float64 `json:"cpu_steal_pct,omitempty"`
-	Load1          float64 `json:"load_1"`
-	Load5          float64 `json:"load_5"`
-	Load15         float64 `json:"load_15"`
-	MemUsedBytes   uint64  `json:"mem_used_bytes"`
-	MemTotalBytes uint64  `json:"mem_total_bytes"`
-	SwapUsedBytes uint64  `json:"swap_used_bytes"`
-	SwapTotalBytes uint64 `json:"swap_total_bytes"`
-	DiskUsedBytes uint64  `json:"disk_used_bytes"`
-	DiskTotalBytes uint64 `json:"disk_total_bytes"`
-	RxTotalBytes  uint64  `json:"rx_total_bytes"`
-	TxTotalBytes  uint64  `json:"tx_total_bytes"`
-	RxRateBps     uint64  `json:"rx_rate_bps"`
-	TxRateBps     uint64  `json:"tx_rate_bps"`
-	NIC           string  `json:"nic"`
+	Ts             int64           `json:"ts"`
+	BootID         string          `json:"boot_id"`
+	UptimeSec      uint64          `json:"uptime_sec"`
+	CPUPct         float64         `json:"cpu_pct"`
+	CPUStealPct    float64         `json:"cpu_steal_pct,omitempty"`
+	Load1          float64         `json:"load_1"`
+	Load5          float64         `json:"load_5"`
+	Load15         float64         `json:"load_15"`
+	MemUsedBytes   uint64          `json:"mem_used_bytes"`
+	MemTotalBytes  uint64          `json:"mem_total_bytes"`
+	SwapUsedBytes  uint64          `json:"swap_used_bytes"`
+	SwapTotalBytes uint64          `json:"swap_total_bytes"`
+	DiskUsedBytes  uint64          `json:"disk_used_bytes"`
+	DiskTotalBytes uint64          `json:"disk_total_bytes"`
+	DiskMounts     []DiskMountStat `json:"disk_mounts,omitempty"`
+	RxTotalBytes   uint64          `json:"rx_total_bytes"`
+	TxTotalBytes   uint64          `json:"tx_total_bytes"`
+	RxRateBps      uint64          `json:"rx_rate_bps"`
+	TxRateBps      uint64          `json:"tx_rate_bps"`
+	NIC            string          `json:"nic"`
+	OOMKills       *uint64         `json:"oom_kills,omitempty"`
+	TCPInuse       *uint64         `json:"tcp_inuse,omitempty"`
+	TCPTw          *uint64         `json:"tcp_tw,omitempty"`
+	TCPOrphan      *uint64         `json:"tcp_orphan,omitempty"`
 }
 
 type HostMeta struct {
@@ -69,7 +82,7 @@ var ignoredNicPrefixes = []string{
 	"wg", "tailscale", "cali", "flannel", "cni", "zt",
 	"sit", "ip6tnl", "dummy", "ifb", "podman", "kube",
 	"cilium", "gre", "vxlan", "utun", "warp", "cfwarp",
-	"safeline",
+	"safeline", "mihomo", "clash",
 }
 
 // Kernel virtual/overlay DEVTYPEs exposed via /sys/class/net/<name>/uevent
@@ -86,21 +99,31 @@ var ignoredSysfsDevTypes = map[string]bool{
 
 // Filesystem paths overridden in unit tests for deterministic isolation.
 var (
-	sysNetClassDir    = "/sys/class/net"
-	procCpuInfoPath   = "/proc/cpuinfo"
-	dmiIdDir          = "/sys/class/dmi/id"
-	dockerEnvPath     = "/.dockerenv"
-	podmanEnvPath     = "/run/.containerenv"
-	proc1EnvironPath  = "/proc/1/environ"
-	devLxcDir         = "/dev/lxc"
-	procBeancounters  = "/proc/user_beancounters"
-	procBcDir         = "/proc/bc"
-	sysHypervisorType = "/sys/hypervisor/type"
-	cgroupV2StatPath  = "/sys/fs/cgroup/cpu.stat"
-	cgroupV2MaxPath   = "/sys/fs/cgroup/cpu.max"
-	cgroupV1UsagePath = "/sys/fs/cgroup/cpu/cpuacct.usage"
-	cgroupV1QuotaPath = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"
-	cgroupV1PeriodPath = "/sys/fs/cgroup/cpu/cpu.cfs_period_us"
+	sysNetClassDir      = "/sys/class/net"
+	procCpuInfoPath     = "/proc/cpuinfo"
+	dmiIdDir            = "/sys/class/dmi/id"
+	dockerEnvPath       = "/.dockerenv"
+	podmanEnvPath       = "/run/.containerenv"
+	proc1EnvironPath    = "/proc/1/environ"
+	devLxcDir           = "/dev/lxc"
+	procBeancounters    = "/proc/user_beancounters"
+	procBcDir           = "/proc/bc"
+	sysHypervisorType   = "/sys/hypervisor/type"
+	cgroupV2StatPath    = "/sys/fs/cgroup/cpu.stat"
+	cgroupV2MaxPath     = "/sys/fs/cgroup/cpu.max"
+	cgroupV1UsagePath   = "/sys/fs/cgroup/cpu/cpuacct.usage"
+	cgroupV1QuotaPath   = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"
+	cgroupV1PeriodPath  = "/sys/fs/cgroup/cpu/cpu.cfs_period_us"
+	cgroupV2MemMaxPath  = "/sys/fs/cgroup/memory.max"
+	cgroupV2MemCurPath  = "/sys/fs/cgroup/memory.current"
+	cgroupV2MemStatPath = "/sys/fs/cgroup/memory.stat"
+	cgroupV2MemEvPath   = "/sys/fs/cgroup/memory.events"
+	cgroupV1MemLimPath  = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+	cgroupV1MemUsePath  = "/sys/fs/cgroup/memory/memory.usage_in_bytes"
+	cgroupV1MemStatPath = "/sys/fs/cgroup/memory/memory.stat"
+	procVmstatPath      = "/proc/vmstat"
+	procSockstatPath    = "/proc/net/sockstat"
+	procSockstat6Path   = "/proc/net/sockstat6"
 )
 
 func New(diskPath string, explicitIfacesCSV string) *Collector {
@@ -126,7 +149,7 @@ func NewWithOptions(diskPath string, explicitIfacesCSV string, cgroupCPU bool) *
 }
 
 func ReadHostMeta() HostMeta {
-	osPretty := "Linux"
+	osPretty := ""
 	if f, err := os.Open("/etc/os-release"); err == nil {
 		defer f.Close()
 		sc := bufio.NewScanner(f)
@@ -139,14 +162,50 @@ func ReadHostMeta() HostMeta {
 			}
 		}
 	}
+	if osPretty == "" {
+		// OpenWrt fallback (/etc/openwrt_release)
+		if f, err := os.Open("/etc/openwrt_release"); err == nil {
+			defer f.Close()
+			sc := bufio.NewScanner(f)
+			for sc.Scan() {
+				line := sc.Text()
+				if strings.HasPrefix(line, "DISTRIB_DESCRIPTION=") {
+					val := strings.TrimPrefix(line, "DISTRIB_DESCRIPTION=")
+					osPretty = strings.Trim(val, `"' `)
+					break
+				}
+			}
+		}
+	}
 	kernel := readFirstLine("/proc/sys/kernel/osrelease")
+	cpuModel := readCPUModel()
+	virtType := readVirtType()
+
+	if fbOS, fbKernel, fbCPU, fbVirt := readOSHostMetaFallback(); fbOS != "" || fbKernel != "" {
+		if osPretty == "" {
+			osPretty = fbOS
+		}
+		if kernel == "" {
+			kernel = fbKernel
+		}
+		if cpuModel == "" {
+			cpuModel = fbCPU
+		}
+		if virtType == "" {
+			virtType = fbVirt
+		}
+	}
+	if osPretty == "" {
+		osPretty = "Linux"
+	}
+
 	return HostMeta{
 		OSInfo:     osPretty,
 		KernelInfo: kernel,
 		Arch:       runtime.GOARCH,
 		CPUCores:   runtime.NumCPU(),
-		CPUModel:   readCPUModel(),
-		VirtType:   readVirtType(),
+		CPUModel:   cpuModel,
+		VirtType:   virtType,
 	}
 }
 
@@ -416,10 +475,21 @@ func (c *Collector) Collect() SamplePoint {
 
 	load1, load5, load15 := readLoadAvg()
 	memUsed, memTotal, swapUsed, swapTotal := readMemInfo()
-	diskUsed, diskTotal := readDiskUsage(c.diskPath)
+	if c.cgroupCPU {
+		if cgUsed, cgLimit, ok := readCgroupMemory(memTotal); ok {
+			memUsed = cgUsed
+			memTotal = cgLimit
+		}
+	}
+	diskUsed, diskTotal, diskMounts := readDiskUsageMulti(c.diskPath)
 	bootID := readFirstLine("/proc/sys/kernel/random/boot_id")
 	uptimeSec := readUptimeSec()
+	if bootID == "" && uptimeSec == 0 {
+		bootID, uptimeSec = readOSBootAndUptimeFallback()
+	}
 	rxTotal, txTotal, nicNames := c.readNetTotals()
+	oomKills := readOOMKills(c.cgroupCPU)
+	tcpInuse, tcpTw, tcpOrphan := readTCPSockstat()
 
 	var rxRate, txRate uint64
 	if !c.prevNetTime.IsZero() {
@@ -452,11 +522,16 @@ func (c *Collector) Collect() SamplePoint {
 		SwapTotalBytes: swapTotal,
 		DiskUsedBytes:  diskUsed,
 		DiskTotalBytes: diskTotal,
+		DiskMounts:     diskMounts,
 		RxTotalBytes:   rxTotal,
 		TxTotalBytes:   txTotal,
 		RxRateBps:      rxRate,
 		TxRateBps:      txRate,
 		NIC:            nicNames,
+		OOMKills:       oomKills,
+		TCPInuse:       tcpInuse,
+		TCPTw:          tcpTw,
+		TCPOrphan:      tcpOrphan,
 	}
 }
 
@@ -489,7 +564,7 @@ func readLoadAvg() (float64, float64, float64) {
 	raw := readFirstLine("/proc/loadavg")
 	fields := strings.Fields(raw)
 	if len(fields) < 3 {
-		return 0, 0, 0
+		return readOSLoadAvgFallback()
 	}
 	l1, _ := strconv.ParseFloat(fields[0], 64)
 	l5, _ := strconv.ParseFloat(fields[1], 64)
@@ -500,7 +575,7 @@ func readLoadAvg() (float64, float64, float64) {
 func readCPURaw() (cpuRaw, bool) {
 	f, err := os.Open("/proc/stat")
 	if err != nil {
-		return cpuRaw{}, false
+		return readOSCPURawFallback()
 	}
 	defer f.Close()
 	return parseProcStatCPU(f)
@@ -633,7 +708,7 @@ func computeCgroupCPUPct(prevNS, currNS uint64, elapsed time.Duration, effective
 func readMemInfo() (memUsed, memTotal, swapUsed, swapTotal uint64) {
 	f, err := os.Open("/proc/meminfo")
 	if err != nil {
-		return 0, 0, 0, 0
+		return readOSMemInfoFallback()
 	}
 	defer f.Close()
 	return parseMemInfo(f)
@@ -713,6 +788,280 @@ func computeDiskUsageFromStatfs(blocks, bfree, bavail uint64, frsize, bsize int6
 	return used, blocks * u
 }
 
+const minValidCgroupMemLimitBytes = 64 * 1024 * 1024
+
+func parseCgroupMemoryUsage(maxRaw, currentRaw string, statReader io.Reader, hostMemTotal uint64) (usedBytes uint64, limitBytes uint64, ok bool) {
+	limStr := strings.TrimSpace(maxRaw)
+	curStr := strings.TrimSpace(currentRaw)
+	if limStr == "" || limStr == "max" || curStr == "" {
+		return 0, 0, false
+	}
+	limit, err1 := strconv.ParseUint(limStr, 10, 64)
+	cur, err2 := strconv.ParseUint(curStr, 10, 64)
+	if err1 != nil || err2 != nil || limit < minValidCgroupMemLimitBytes || limit >= (1<<60) {
+		return 0, 0, false
+	}
+	// Never override /proc/meminfo when cgroup limit is >= physical host RAM (unconstrained root cgroup)
+	if hostMemTotal > 0 && limit >= hostMemTotal {
+		return 0, 0, false
+	}
+	var inactiveFile uint64
+	if statReader != nil {
+		sc := bufio.NewScanner(statReader)
+		for sc.Scan() {
+			fields := strings.Fields(sc.Text())
+			if len(fields) >= 2 && (fields[0] == "inactive_file" || fields[0] == "total_inactive_file") {
+				if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+					inactiveFile = v
+					if fields[0] == "total_inactive_file" {
+						break
+					}
+				}
+			}
+		}
+	}
+	used := cur
+	if used > inactiveFile {
+		used -= inactiveFile
+	} else {
+		used = 0
+	}
+	if used > limit {
+		used = limit
+	}
+	return used, limit, true
+}
+
+func readCgroupMemory(hostMemTotal uint64) (usedBytes uint64, limitBytes uint64, ok bool) {
+	if maxRaw := readFirstLine(cgroupV2MemMaxPath); maxRaw != "" && maxRaw != "max" {
+		curRaw := readFirstLine(cgroupV2MemCurPath)
+		var statFile *os.File
+		if f, err := os.Open(cgroupV2MemStatPath); err == nil {
+			statFile = f
+			defer f.Close()
+		}
+		var r io.Reader
+		if statFile != nil {
+			r = statFile
+		}
+		if used, lim, valid := parseCgroupMemoryUsage(maxRaw, curRaw, r, hostMemTotal); valid {
+			return used, lim, true
+		}
+	}
+	if limRaw := readFirstLine(cgroupV1MemLimPath); limRaw != "" {
+		useRaw := readFirstLine(cgroupV1MemUsePath)
+		var statFile *os.File
+		if f, err := os.Open(cgroupV1MemStatPath); err == nil {
+			statFile = f
+			defer f.Close()
+		}
+		var r io.Reader
+		if statFile != nil {
+			r = statFile
+		}
+		if used, lim, valid := parseCgroupMemoryUsage(limRaw, useRaw, r, hostMemTotal); valid {
+			return used, lim, true
+		}
+	}
+	return 0, 0, false
+}
+
+type rawMountEntry struct {
+	path   string
+	used   uint64
+	total  uint64
+	devID  uint64
+	hasDev bool
+}
+
+func cleanMountPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if s == "/" {
+		return "/"
+	}
+	s = strings.TrimRight(s, "/")
+	if s == "" {
+		return "/"
+	}
+	return s
+}
+
+func parseMountPathList(rawCSV string) []string {
+	var paths []string
+	seen := make(map[string]bool)
+	for _, part := range strings.Split(rawCSV, ",") {
+		clean := cleanMountPath(part)
+		if clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		paths = append(paths, clean)
+	}
+	if len(paths) == 0 {
+		return []string{"/"}
+	}
+	return paths
+}
+
+func aggregateDiskMounts(entries []rawMountEntry) (totalUsed uint64, totalCap uint64, mounts []DiskMountStat) {
+	seenDev := make(map[uint64]bool)
+	var unique []DiskMountStat
+	for _, e := range entries {
+		if e.total == 0 {
+			continue
+		}
+		if e.hasDev {
+			if seenDev[e.devID] {
+				continue
+			}
+			seenDev[e.devID] = true
+		}
+		totalUsed += e.used
+		totalCap += e.total
+		unique = append(unique, DiskMountStat{
+			Path:       e.path,
+			UsedBytes:  e.used,
+			TotalBytes: e.total,
+		})
+	}
+	if len(unique) > 1 {
+		return totalUsed, totalCap, unique
+	}
+	return totalUsed, totalCap, nil
+}
+
+func readDiskUsageMulti(rawCSV string) (usedBytes uint64, totalBytes uint64, mounts []DiskMountStat) {
+	paths := parseMountPathList(rawCSV)
+	entries := make([]rawMountEntry, 0, len(paths))
+	for _, p := range paths {
+		u, t, dev, hasDev, ok := readSingleMountStat(p)
+		if !ok {
+			continue
+		}
+		entries = append(entries, rawMountEntry{
+			path:   p,
+			used:   u,
+			total:  t,
+			devID:  dev,
+			hasDev: hasDev,
+		})
+	}
+	return aggregateDiskMounts(entries)
+}
+
+func parseKeyedUintCounter(r io.Reader, targetKey string) (uint64, bool) {
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) >= 2 && fields[0] == targetKey {
+			if v, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+				return v, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func readOOMKills(preferCgroup bool) *uint64 {
+	if preferCgroup {
+		if f, err := os.Open(cgroupV2MemEvPath); err == nil {
+			defer f.Close()
+			if v, ok := parseKeyedUintCounter(f, "oom_kill"); ok {
+				val := v
+				return &val
+			}
+		}
+	}
+	f, err := os.Open(procVmstatPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	if v, ok := parseKeyedUintCounter(f, "oom_kill"); ok {
+		val := v
+		return &val
+	}
+	return nil
+}
+
+func parseProcSockstat(v4Reader io.Reader, v6Reader io.Reader) (inuse uint64, tw uint64, orphan uint64, ok bool) {
+	var v4Inuse, v6Inuse uint64
+	foundTCP := false
+
+	if v4Reader != nil {
+		sc := bufio.NewScanner(v4Reader)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if !strings.HasPrefix(line, "TCP:") {
+				continue
+			}
+			fields := strings.Fields(strings.TrimPrefix(line, "TCP:"))
+			for i := 0; i+1 < len(fields); i += 2 {
+				val, err := strconv.ParseUint(fields[i+1], 10, 64)
+				if err != nil {
+					continue
+				}
+				switch fields[i] {
+				case "inuse":
+					v4Inuse = val
+					foundTCP = true
+				case "tw":
+					tw = val
+				case "orphan":
+					orphan = val
+				}
+			}
+		}
+	}
+
+	if v6Reader != nil {
+		sc := bufio.NewScanner(v6Reader)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if !strings.HasPrefix(line, "TCP6:") {
+				continue
+			}
+			fields := strings.Fields(strings.TrimPrefix(line, "TCP6:"))
+			for i := 0; i+1 < len(fields); i += 2 {
+				if fields[i] == "inuse" {
+					if val, err := strconv.ParseUint(fields[i+1], 10, 64); err == nil {
+						v6Inuse = val
+						foundTCP = true
+					}
+				}
+			}
+		}
+	}
+
+	if !foundTCP {
+		return 0, 0, 0, false
+	}
+	return v4Inuse + v6Inuse, tw, orphan, true
+}
+
+func readTCPSockstat() (inuse *uint64, tw *uint64, orphan *uint64) {
+	f4, err4 := os.Open(procSockstatPath)
+	if err4 != nil {
+		return nil, nil, nil
+	}
+	defer f4.Close()
+
+	var r6 io.Reader
+	if f6, err6 := os.Open(procSockstat6Path); err6 == nil {
+		defer f6.Close()
+		r6 = f6
+	}
+
+	inVal, twVal, orphVal, ok := parseProcSockstat(f4, r6)
+	if !ok {
+		return nil, nil, nil
+	}
+	return &inVal, &twVal, &orphVal
+}
+
 func hasIgnoredUeventDevType(ueventPath string) bool {
 	f, err := os.Open(ueventPath)
 	if err != nil {
@@ -775,7 +1124,7 @@ func shouldIncludeNIC(name string, allowed map[string]bool) bool {
 func (c *Collector) readNetTotals() (rxSum uint64, txSum uint64, matched string) {
 	f, err := os.Open("/proc/net/dev")
 	if err != nil {
-		return 0, 0, ""
+		return readOSNetTotalsFallback(c.allowedNics)
 	}
 	defer f.Close()
 	return parseNetDev(f, c.allowedNics)
@@ -810,4 +1159,71 @@ func parseNetDev(r io.Reader, allowed map[string]bool) (rxSum uint64, txSum uint
 		names = append(names, iface)
 	}
 	return rxSum, txSum, strings.Join(names, ",")
+}
+
+// parseFreeBSDIfList decodes FreeBSD 64-bit NET_RT_IFLIST routing messages (`RTM_IFINFO` + `sockaddr_dl`).
+func parseFreeBSDIfList(buf []byte, allowed map[string]bool) (rxSum uint64, txSum uint64, matched string) {
+	const rtmIfInfo = 0x0e // RTM_IFINFO on FreeBSD
+	var names []string
+	seen := make(map[string]bool)
+
+	pos := 0
+	for pos+4 <= len(buf) {
+		msgLen := int(binary.LittleEndian.Uint16(buf[pos : pos+2]))
+		if msgLen < 16 || pos+msgLen > len(buf) {
+			break
+		}
+		msgType := buf[pos+3]
+		if msgType == rtmIfInfo && msgLen >= 152 {
+			msg := buf[pos : pos+msgLen]
+			// FreeBSD 12+/13/14 64-bit `struct if_msghdr`:
+			// ifm_msglen(2), ifm_version(1), ifm_type(1), ifm_addrs(4), ifm_flags(4), ifm_index(2), _pad(2) = 16 bytes
+			// followed by `struct if_data`:
+			// ifi_type(1), ifi_physical(1), ifi_addrlen(1), ifi_hdrlen(1), ifi_link_state(1), ifi_vhid(1), ifi_datalen(2) = 8 bytes (offset 16..24)
+			// ifi_mtu(4), ifi_metric(4), ifi_baudrate(8) = 16 bytes (offset 24..40)
+			// ifi_ipackets(8), ifi_ierrors(8), ifi_opackets(8), ifi_oerrors(8), ifi_collisions(8) = 40 bytes (offset 40..80)
+			// ifi_ibytes(8) @ offset 80, ifi_obytes(8) @ offset 88
+			ifFlags := binary.LittleEndian.Uint32(msg[8:12])
+			const iffLoopback = 0x8
+			ifiDataLen := int(binary.LittleEndian.Uint16(msg[22:24]))
+			sdlOffset := 16 + ifiDataLen
+			if ifiDataLen >= 72 && sdlOffset+8 <= len(msg) && (ifFlags&iffLoopback) == 0 {
+				ibytes := binary.LittleEndian.Uint64(msg[80:88])
+				obytes := binary.LittleEndian.Uint64(msg[88:96])
+				// sockaddr_dl: sdl_len(1), sdl_family(1 == AF_LINK 18), sdl_index(2), sdl_type(1), sdl_nlen(1), sdl_alen(1), sdl_slen(1), sdl_data[...]
+				sdl := msg[sdlOffset:]
+				if len(sdl) >= 8 && sdl[1] == 18 {
+					nlen := int(sdl[5])
+					if nlen > 0 && 8+nlen <= len(sdl) {
+						ifName := strings.TrimSpace(string(sdl[8 : 8+nlen]))
+						if ifName != "" && !seen[ifName] && shouldIncludeBSDNIC(ifName, allowed) {
+							seen[ifName] = true
+							rxSum += ibytes
+							txSum += obytes
+							names = append(names, ifName)
+						}
+					}
+				}
+			}
+		}
+		pos += msgLen
+	}
+	return rxSum, txSum, strings.Join(names, ",")
+}
+
+func shouldIncludeBSDNIC(name string, allowed map[string]bool) bool {
+	if len(allowed) > 0 {
+		return allowed[name]
+	}
+	bsdIgnored := []string{
+		"lo", "pflog", "pfsync", "enc", "gif", "gre", "faith",
+		"tap", "tun", "vmnet", "bridge", "epair", "wg", "tailscale",
+		"utun", "vboxnet", "docker", "mihomo", "clash",
+	}
+	for _, pfx := range bsdIgnored {
+		if name == pfx || strings.HasPrefix(name, pfx) {
+			return false
+		}
+	}
+	return true
 }
