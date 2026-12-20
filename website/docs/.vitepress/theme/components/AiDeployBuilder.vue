@@ -63,7 +63,7 @@ ${domainLine}
 - 在 worker/ 目录执行 pnpm install，并运行 npx wrangler whoami 检查登录状态；若未登录则运行 npx wrangler login 并提醒我在弹出的浏览器窗口点击授权（若遇网络连不上 CF API，询问我是否需要设置本地 HTTPS_PROXY）。
 
 ### 阶段 3：自动建库、迁移、配置与发版
-1. 从 wrangler.example.jsonc 复制生成 worker/wrangler.jsonc（保持 workers_dev: false），写入我的自定义域名与对应告警 provider（以及按托管偏好配置 AGENT_RELEASE_BASE_URL）。
+1. 从 wrangler.example.jsonc 复制生成 worker/wrangler.jsonc（保持 workers_dev: false），写入我的自定义域名与对应告警 provider（以及按托管偏好配置 AGENT_RELEASE_BASE_URL；若我未选 cf_email 或 deploy 提示 CF 账号尚未开启 Email Routing，请移除 send_email 块并将 ALERT_EMAIL_PROVIDER 设为 none 或 resend）。
 2. 检查是否已有同名 D1 数据库，若无则执行 npx wrangler d1 create quietpulse-db --location ${d1Region.value}，自动把输出的 database_id 填入 worker/wrangler.jsonc。
 3. 执行远程与本地全量表结构迁移：pnpm run db:migrate:remote 与 pnpm run db:migrate:local（确认 0001–0006 全部成功）。
 4. 安全写入 Secret：

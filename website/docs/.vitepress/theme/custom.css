@@ -889,8 +889,8 @@ dialog.qp-zoom-dialog {
   border-radius: 16px;
   background: #0b111d;
   color: #f1f5f9;
-  inline-size: min(94vw, 1380px);
-  max-inline-size: 94vw;
+  inline-size: min(94dvw, 1380px);
+  max-inline-size: 94dvw;
   block-size: min(90dvh, 920px);
   max-block-size: 90dvh;
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
@@ -1073,8 +1073,8 @@ dialog.qp-zoom-dialog::backdrop {
     inline-size: 100%;
   }
   dialog.qp-zoom-dialog {
-    inline-size: 98vw;
-    max-inline-size: 98vw;
+    inline-size: 98dvw;
+    max-inline-size: 98dvw;
     block-size: 92dvh;
     max-block-size: 92dvh;
     border-radius: 12px;

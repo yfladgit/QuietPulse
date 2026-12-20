@@ -1,43 +1,85 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 
 const dialogRef = ref<HTMLDialogElement | null>(null);
+const stageRef = ref<HTMLElement | null>(null);
+const zoomImgRef = ref<HTMLImageElement | null>(null);
 const imgSrc = ref("");
 const imgAlt = ref("");
 const zoomPct = ref(100);
+const baseFitWidth = ref(0);
 let lastTrigger: HTMLElement | null = null;
+let stageObserver: ResizeObserver | null = null;
 
 function clampZoom(val: number): number {
   return Math.min(250, Math.max(50, Math.round(val)));
 }
 
+function measureBaseFitWidth(): void {
+  const stage = stageRef.value;
+  const img = zoomImgRef.value;
+  if (!stage || !img || !img.naturalWidth || !img.naturalHeight) return;
+  const cs = window.getComputedStyle(stage);
+  const padX = (Number.parseFloat(cs.paddingLeft) || 0) + (Number.parseFloat(cs.paddingRight) || 0);
+  const padY = (Number.parseFloat(cs.paddingTop) || 0) + (Number.parseFloat(cs.paddingBottom) || 0);
+  const availW = Math.max(160, stage.clientWidth - padX);
+  const availH = Math.max(120, stage.clientHeight - padY);
+  const ratio = img.naturalWidth / img.naturalHeight;
+  const fittedW = Math.min(availW, availH * ratio, img.naturalWidth);
+  baseFitWidth.value = Math.max(120, Math.floor(fittedW));
+}
+
+const computedImgStyle = computed(() => {
+  if (baseFitWidth.value > 0) {
+    const targetW = Math.max(80, Math.round((baseFitWidth.value * zoomPct.value) / 100));
+    return {
+      inlineSize: `${targetW}px`,
+      blockSize: "auto",
+      maxInlineSize: "none",
+      maxBlockSize: "none",
+    };
+  }
+  return undefined;
+});
+
 function zoomIn() {
+  measureBaseFitWidth();
   zoomPct.value = clampZoom(zoomPct.value + 25);
 }
 
 function zoomOut() {
+  measureBaseFitWidth();
   zoomPct.value = clampZoom(zoomPct.value - 25);
 }
 
 function resetZoom() {
+  measureBaseFitWidth();
   zoomPct.value = 100;
 }
 
 function toggleDoubleClickZoom() {
+  measureBaseFitWidth();
   zoomPct.value = zoomPct.value > 110 ? 100 : 175;
 }
 
-function openImage(img: HTMLImageElement) {
+function onZoomImgLoad() {
+  measureBaseFitWidth();
+}
+
+async function openImage(img: HTMLImageElement) {
   const src = img.currentSrc || img.getAttribute("src") || "";
   if (!src) return;
   lastTrigger = img;
   imgSrc.value = src;
   imgAlt.value = img.getAttribute("alt") || "QuietPulse 高清示意图";
   zoomPct.value = 100;
+  baseFitWidth.value = 0;
   const dlg = dialogRef.value;
   if (dlg && !dlg.open) {
     dlg.showModal();
   }
+  await nextTick();
+  measureBaseFitWidth();
 }
 
 function closeDialog() {
@@ -49,6 +91,7 @@ function closeDialog() {
 
 function handleDialogClose() {
   zoomPct.value = 100;
+  baseFitWidth.value = 0;
   if (lastTrigger && typeof lastTrigger.focus === "function") {
     lastTrigger.focus({ preventScroll: true });
   }
@@ -71,7 +114,7 @@ function onDocumentClick(event: MouseEvent) {
   const target = event.target;
   if (isZoomableImage(target)) {
     event.preventDefault();
-    openImage(target);
+    void openImage(target);
     return;
   }
   // Support dedicated zoom trigger buttons next to diagrams
@@ -82,7 +125,7 @@ function onDocumentClick(event: MouseEvent) {
       const img = container?.querySelector<HTMLImageElement>("img");
       if (img) {
         event.preventDefault();
-        openImage(img);
+        void openImage(img);
       }
     }
   }
@@ -120,6 +163,7 @@ function onStageWheel(event: WheelEvent) {
   }
   if (event.ctrlKey || event.metaKey) {
     event.preventDefault();
+    measureBaseFitWidth();
     zoomPct.value = clampZoom(zoomPct.value + (event.deltaY < 0 ? 15 : -15));
   }
 }
@@ -142,11 +186,27 @@ function onKeyDown(event: KeyboardEvent) {
 onMounted(() => {
   document.addEventListener("click", onDocumentClick);
   window.addEventListener("keydown", onKeyDown);
+  if (typeof ResizeObserver !== "undefined" && stageRef.value) {
+    let rafId = 0;
+    stageObserver = new ResizeObserver(() => {
+      if (!dialogRef.value?.open) return;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        if (dialogRef.value?.open) {
+          measureBaseFitWidth();
+        }
+      });
+    });
+    stageObserver.observe(stageRef.value);
+  }
 });
 
 onBeforeUnmount(() => {
   document.removeEventListener("click", onDocumentClick);
   window.removeEventListener("keydown", onKeyDown);
+  stageObserver?.disconnect();
+  stageObserver = null;
 });
 </script>
 
@@ -209,14 +269,16 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
-      <div class="qp-zoom-stage" @click="onStageClick" @wheel="onStageWheel">
+      <div ref="stageRef" class="qp-zoom-stage" @click="onStageClick" @wheel="onStageWheel">
         <img
           v-if="imgSrc"
+          ref="zoomImgRef"
           :src="imgSrc"
           :alt="imgAlt"
           class="qp-zoom-img"
           :class="{ 'is-zoomed': zoomPct > 100 }"
-          :style="{ width: zoomPct === 100 ? 'auto' : `${zoomPct}%` }"
+          :style="computedImgStyle"
+          @load="onZoomImgLoad"
           @dblclick="toggleDoubleClickZoom"
         />
       </div>

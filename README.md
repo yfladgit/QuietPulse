@@ -76,7 +76,7 @@ pnpm run seed:local
    cd worker
    cp wrangler.example.jsonc wrangler.jsonc
    npx wrangler login
-   npx wrangler d1 create quietpulse-db
+   npx wrangler d1 create quietpulse-db --location apac
    ```
    将输出的 `database_id` 填入 `worker/wrangler.jsonc` 的 `d1_databases[0].database_id`，并将 `routes[0].pattern` 改为你的自定义监控域名（例如 `pulse.example.com`）。
 
@@ -92,13 +92,22 @@ pnpm run seed:local
    > - **方式 1（QuietPulse 面板直配，最省事）**：部署登录面板后，在「节点接入与告警配置」展开对应通道直接填写 Webhook URL / Bot Token / Chat ID（服务端使用基于 `SESSION_SECRET` 派生的 **AES-256-GCM** 加密存入 D1，只写不回显，后端强校验官方域名与防 SSRF 规则；随时可一键清除并回退到环境变量）。
    > - **方式 2（Cloudflare 网页控制台，免命令行）**：登录 [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → 选中 `quietpulse` → **Settings** → **Variables and Secrets** → **Add**，类型选 **Secret** 添加并保存部署。
    > - **方式 3（CLI 命令行）**：在 `worker/` 目录执行 `npx wrangler secret put <变量名>` 粘贴值即可。
-   - **Cloudflare 原生邮件 (`cf_email`)**：在 Cloudflare 控制台开启 Email Routing 并验证外部收件邮箱，保留 `wrangler.jsonc` 中的 `send_email` 绑定，部署后在面板「节点接入与告警配置」填写发件/收件邮箱即可。
+   - **Cloudflare 原生邮件 (`cf_email`)**：在 Cloudflare 控制台开启 Email Routing 并验证外部收件邮箱，保留 `wrangler.jsonc` 中的 `send_email` 绑定，部署后在面板「节点接入与告警配置」填写发件/收件邮箱即可。（注：若你的 CF 账号未开启 Email Routing 且仅用企微 / Telegram / Resend，可将 `wrangler.jsonc` 中的 `send_email` 块删除并将 `ALERT_EMAIL_PROVIDER` 设为 `none` 或 `resend`。）
    - **Resend / Brevo (`resend` / `brevo`)**：通过方式 2 或方式 3 配置 Secret `RESEND_API_KEY`（或 `BREVO_API_KEY`），不改动主域名 MX 记录。
    - **企业微信机器人 (`WECOM_WEBHOOK_URL`)**：在面板直接加密填写群机器人 Webhook 地址，或配置 Cloudflare Secret `WECOM_WEBHOOK_URL`，勾选启用并测试。
    - **Telegram Bot (`TG_BOT_TOKEN` + `TG_CHAT_ID`)**：在面板直接加密填写 Bot Token、Chat ID（以及可选公网 HTTPS 反代基址 `TG_API_BASE`），或配置 Cloudflare Secret，勾选启用（若不需要邮件，可将邮件驱动选为 `不启用邮件`）。
 
-4. **构建并发布上线**：
+4. **准备预编译 Linux Agent 二进制（免安装 Go，二选一）并发布上线**：
    ```bash
+   # 推荐（同源托管，国内/海外 VPS 拉取均稳定）：拉取官方 Release 双架构静态二进制并校验哈希
+   mkdir -p public/releases
+   BASE="https://github.com/yfladgit/QuietPulse/releases/latest/download"
+   curl -fsSL "$BASE/qp-agent-linux-amd64" -o public/releases/qp-agent-linux-amd64
+   curl -fsSL "$BASE/qp-agent-linux-arm64" -o public/releases/qp-agent-linux-arm64
+   curl -fsSL "$BASE/SHA256SUMS.txt"       -o public/releases/SHA256SUMS.txt
+   (cd public/releases && sha256sum -c SHA256SUMS.txt)
+   # 备选（免下载直连）：取消 wrangler.jsonc 中 AGENT_RELEASE_BASE_URL 的注释即可
+
    pnpm run typecheck
    pnpm test
    pnpm run deploy
@@ -110,9 +119,9 @@ pnpm run seed:local
 
 ## 三、构建与部署 Linux 只读 Agent
 
-1. **获取双架构静态二进制（`linux/amd64` & `linux/arm64`）**：
-   - 推送版本标签（如 `v1.3.0`）或在 GitHub Actions 手动运行 [`.github/workflows/build-agent.yml`](.github/workflows/build-agent.yml)，自动执行 `go vet`、`go test` 并产出 `qp-agent-linux-amd64`、`qp-agent-linux-arm64` 与 `SHA256SUMS.txt`。
-   - 将三份产物放入 `worker/public/releases/` 后执行 `pnpm run deploy`（由你自己的 Worker 域名同源托管），或在 `wrangler.jsonc` 中配置 `AGENT_RELEASE_BASE_URL` 指向 GitHub Release 下载基址。
+1. **获取或自行编译双架构静态二进制（`linux/amd64` & `linux/arm64`）**：
+   - **直接使用官方预编译产物（推荐，无需装 Go）**：按上方第二节第 4 步从 [GitHub Releases](https://github.com/yfladgit/QuietPulse/releases/latest) 拉取放入 `worker/public/releases/` 同源托管，或在 `wrangler.jsonc` 中配置 `AGENT_RELEASE_BASE_URL` 直连官方 Release。
+   - **自行从源码审计编译（可选）**：在 `agent/` 目录以 `CGO_ENABLED=0` 交叉编译，或在 Fork 仓库通过 [`.github/workflows/build-agent.yml`](.github/workflows/build-agent.yml) 自动执行 `go vet`、`go test` 并产出二进制与 `SHA256SUMS.txt`。
 
 2. **一键接入 Linux VPS（支持单次自动接入或独立 Token 接入）**：
    - **推荐（单次自动接入，用过即作废）**：在面板点击 `⚡ 单次自动接入` 生成命令并在目标 VPS 执行：

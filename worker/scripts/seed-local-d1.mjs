@@ -7,7 +7,8 @@ import { fileURLToPath } from "node:url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, "..");
 
-const GB = 1024 ** 3;
+const GB_BIN = 1024 ** 3;
+const GB_DEC = 1_000_000_000;
 const MB = 1024 ** 2;
 const nowSec = Math.floor(Date.now() / 1000);
 
@@ -19,9 +20,41 @@ function sqlStr(v) {
   return `'${String(v ?? "").replace(/'/g, "''")}'`;
 }
 
-function futureDate(days) {
-  const d = new Date((nowSec + days * 86400 + 8 * 3600) * 1000);
-  return d.toISOString().slice(0, 10);
+function bytesPerUnit(unitBase) {
+  return unitBase === 1000 ? GB_DEC : GB_BIN;
+}
+
+function offsetParts(tsSec, offsetMin = 480) {
+  const d = new Date((tsSec + offsetMin * 60) * 1000);
+  return {
+    y: d.getUTCFullYear(),
+    m: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+  };
+}
+
+function formatDateYMD(y, m, d) {
+  return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+function futureDate(days, offsetMin = 480) {
+  const p = offsetParts(nowSec + days * 86400, offsetMin);
+  return formatDateYMD(p.y, p.m, p.day);
+}
+
+function computeCycleKey(resetDay, tsSec, offsetMin = 480) {
+  const p = offsetParts(tsSec, offsetMin);
+  const clampDay = (y, m, day) => {
+    const maxD = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    return Math.min(Math.max(1, day), maxD);
+  };
+  const curReset = clampDay(p.y, p.m, resetDay);
+  if (p.day >= curReset) {
+    return formatDateYMD(p.y, p.m, curReset);
+  }
+  const prevY = p.m === 1 ? p.y - 1 : p.y;
+  const prevM = p.m === 1 ? 12 : p.m - 1;
+  return formatDateYMD(prevY, prevM, clampDay(prevY, prevM, resetDay));
 }
 
 const fleet = [
@@ -31,34 +64,40 @@ const fleet = [
     region_code: "JP",
     region_label: "东京 Lite",
     is_domestic: 0,
-    sort_order: 1,
+    sort_order: 10,
     primary_nic: "eth0",
     billing_mode: "bidirectional",
     billing_reset_day: 18,
     monthly_quota_gb: 1000,
-    cycle_key: "2026-12-18",
+    traffic_unit_base: 1000,
+    billing_tz_offset_min: 540,
+    exclude_from_total: 0,
     usedRxGB: 94.2,
     usedTxGB: 90.4,
-    expiry_date: futureDate(29),
+    expiry_date: futureDate(29, 540),
     price_label: "¥15.99/月",
     offline_threshold_sec: 180,
-    notes: "AI 专属 Reality 落地 · 禁拨测 · 零入站暴露",
+    notes: "AI 专属落地 · 禁拨测 · 零入站暴露（十进制 GB + UTC+9）",
     status: "online",
     os_info: "Debian GNU/Linux 12",
     kernel_info: "6.1.0-32-cloud-amd64",
     arch: "amd64",
     cpu_cores: 1,
+    cpu_model: "AMD EPYC 7763 64-Core Processor",
+    virt_type: "KVM",
+    agent_version: "1.3.0",
     uptimeDays: 18,
-    cpuBase: 4.2,
-    memUsed: 192 * MB,
+    cpuBase: 4.8,
+    cpuSteal: 0.4,
+    memUsed: 214 * MB,
     memTotal: 973 * MB,
     swapUsed: 0,
     swapTotal: 1024 * MB,
-    diskUsed: Math.round(0.72 * GB),
-    diskTotal: Math.round(9.7 * GB),
-    rxRate: 420 * 1024,
-    txRate: 395 * 1024,
-    lastSeenOffset: 16,
+    diskUsed: Math.round(1.18 * GB_BIN),
+    diskTotal: Math.round(9.7 * GB_BIN),
+    rxRate: 432 * 1024,
+    txRate: 408 * 1024,
+    lastSeenOffset: 14,
   },
   {
     id: "oracle-seoul",
@@ -66,33 +105,39 @@ const fleet = [
     region_code: "KR",
     region_label: "首尔 ARM",
     is_domestic: 0,
-    sort_order: 2,
+    sort_order: 20,
     primary_nic: "enp0s6",
     billing_mode: "tx_only",
     billing_reset_day: 1,
     monthly_quota_gb: 10000,
-    cycle_key: "2026-12-01",
+    traffic_unit_base: 1024,
+    billing_tz_offset_min: 0,
+    exclude_from_total: 0,
     usedRxGB: 410.0,
     usedTxGB: 612.4,
     expiry_date: "",
     price_label: "永久免费",
     offline_threshold_sec: 180,
-    notes: "主力 Docker 容器服务机 (4C24G)",
+    notes: "主力 Docker 容器服务机 (4C24G ARM64 · UTC+0 账单)",
     status: "online",
     os_info: "Ubuntu 24.04.1 LTS",
     kernel_info: "6.8.0-49-generic",
     arch: "arm64",
     cpu_cores: 4,
+    cpu_model: "Ampere Altra Neoverse-N1",
+    virt_type: "KVM",
+    agent_version: "1.3.0",
     uptimeDays: 146,
     cpuBase: 19.4,
-    memUsed: Math.round(6.4 * GB),
-    memTotal: 24 * GB,
+    cpuSteal: 0.1,
+    memUsed: Math.round(6.4 * GB_BIN),
+    memTotal: 24 * GB_BIN,
     swapUsed: 0,
-    swapTotal: 2 * GB,
-    diskUsed: Math.round(38.5 * GB),
-    diskTotal: 98 * GB,
+    swapTotal: 2 * GB_BIN,
+    diskUsed: Math.round(38.5 * GB_BIN),
+    diskTotal: 98 * GB_BIN,
     rxRate: Math.round(1.42 * MB),
-    txRate: 880 * 1024,
+    txRate: 885 * 1024,
     lastSeenOffset: 9,
   },
   {
@@ -101,15 +146,17 @@ const fleet = [
     region_code: "CN",
     region_label: "上海 BGP",
     is_domestic: 1,
-    sort_order: 3,
+    sort_order: 30,
     primary_nic: "eth0",
     billing_mode: "tx_only",
     billing_reset_day: 5,
     monthly_quota_gb: 1000,
-    cycle_key: "2026-12-05",
+    traffic_unit_base: 1024,
+    billing_tz_offset_min: 480,
+    exclude_from_total: 0,
     usedRxGB: 310.5,
     usedTxGB: 834.2,
-    expiry_date: futureDate(6),
+    expiry_date: futureDate(6, 480),
     price_label: "¥99/年",
     offline_threshold_sec: 720,
     notes: "国内主力业务 · 12m 晚高峰防抖缓存保护",
@@ -118,17 +165,21 @@ const fleet = [
     kernel_info: "6.1.0-28-amd64",
     arch: "amd64",
     cpu_cores: 2,
+    cpu_model: "Intel Xeon Platinum 8369B @ 2.70GHz",
+    virt_type: "KVM",
+    agent_version: "1.3.0",
     uptimeDays: 63,
     cpuBase: 13.8,
+    cpuSteal: 1.2,
     memUsed: 1190 * MB,
     memTotal: 2048 * MB,
     swapUsed: 64 * MB,
     swapTotal: 1024 * MB,
-    diskUsed: Math.round(16.4 * GB),
-    diskTotal: 40 * GB,
-    rxRate: 220 * 1024,
-    txRate: 365 * 1024,
-    lastSeenOffset: 28,
+    diskUsed: Math.round(16.4 * GB_BIN),
+    diskTotal: 40 * GB_BIN,
+    rxRate: 224 * 1024,
+    txRate: 368 * 1024,
+    lastSeenOffset: 24,
   },
   {
     id: "hk-bgp-mini",
@@ -136,33 +187,39 @@ const fleet = [
     region_code: "HK",
     region_label: "香港直连",
     is_domestic: 0,
-    sort_order: 4,
+    sort_order: 40,
     primary_nic: "eth0",
     billing_mode: "bidirectional",
     billing_reset_day: 12,
     monthly_quota_gb: 500,
-    cycle_key: "2026-12-12",
+    traffic_unit_base: 1000,
+    billing_tz_offset_min: 480,
+    exclude_from_total: 1,
     usedRxGB: 125.0,
     usedTxGB: 121.8,
-    expiry_date: futureDate(44),
+    expiry_date: futureDate(44, 480),
     price_label: "$12.9/年",
     offline_threshold_sec: 180,
-    notes: "轻量站点与低延迟跳板",
+    notes: "非特权 LXC + Alpine OpenRC · 已排除总流量池 · CPU Steal 超售观测",
     status: "online",
     os_info: "Alpine Linux v3.21",
     kernel_info: "6.12.4-0-virt",
     arch: "amd64",
     cpu_cores: 1,
+    cpu_model: "AMD EPYC 7443P 24-Core Processor",
+    virt_type: "LXC",
+    agent_version: "1.3.0",
     uptimeDays: 31,
-    cpuBase: 7.2,
-    memUsed: 148 * MB,
+    cpuBase: 7.6,
+    cpuSteal: 6.4,
+    memUsed: 156 * MB,
     memTotal: 512 * MB,
     swapUsed: 12 * MB,
     swapTotal: 512 * MB,
-    diskUsed: Math.round(2.1 * GB),
-    diskTotal: 10 * GB,
-    rxRate: 98 * 1024,
-    txRate: 94 * 1024,
+    diskUsed: Math.round(2.1 * GB_BIN),
+    diskTotal: 10 * GB_BIN,
+    rxRate: 108 * 1024,
+    txRate: 96 * 1024,
     lastSeenOffset: 11,
   },
   {
@@ -171,31 +228,37 @@ const fleet = [
     region_code: "US",
     region_label: "洛杉矶",
     is_domestic: 0,
-    sort_order: 5,
+    sort_order: 50,
     primary_nic: "eth0",
     billing_mode: "tx_only",
     billing_reset_day: 22,
     monthly_quota_gb: 2000,
-    cycle_key: "2026-11-22",
+    traffic_unit_base: 1000,
+    billing_tz_offset_min: -480,
+    exclude_from_total: 0,
     usedRxGB: 68.0,
     usedTxGB: 118.5,
-    expiry_date: futureDate(112),
+    expiry_date: futureDate(112, -480),
     price_label: "$10.99/年",
     offline_threshold_sec: 180,
-    notes: "异地归档冷备节点 (上游维护失联演示)",
+    notes: "异地冷备节点（上游维护离线 & 旧版 Agent v1.2.1 升级提示演示）",
     status: "offline",
     os_info: "Debian GNU/Linux 12",
     kernel_info: "6.1.0-31-amd64",
     arch: "amd64",
     cpu_cores: 1,
+    cpu_model: "Intel Xeon E5-2690 v4 @ 2.60GHz",
+    virt_type: "KVM",
+    agent_version: "1.2.1",
     uptimeDays: 89,
     cpuBase: 5.4,
+    cpuSteal: 0,
     memUsed: 315 * MB,
     memTotal: 1024 * MB,
     swapUsed: 0,
     swapTotal: 1024 * MB,
-    diskUsed: Math.round(8.4 * GB),
-    diskTotal: 20 * GB,
+    diskUsed: Math.round(8.4 * GB_BIN),
+    diskTotal: 20 * GB_BIN,
     rxRate: 0,
     txRate: 0,
     lastSeenOffset: 19 * 60,
@@ -206,34 +269,40 @@ const fleet = [
     region_code: "CN",
     region_label: "广州轻量",
     is_domestic: 1,
-    sort_order: 6,
+    sort_order: 60,
     primary_nic: "eth0",
     billing_mode: "tx_only",
     billing_reset_day: 1,
     monthly_quota_gb: 1000,
-    cycle_key: "2026-12-01",
+    traffic_unit_base: 1024,
+    billing_tz_offset_min: 480,
+    exclude_from_total: 0,
     usedRxGB: 142.0,
     usedTxGB: 312.5,
-    expiry_date: futureDate(205),
+    expiry_date: futureDate(205, 480),
     price_label: "¥68/年",
     offline_threshold_sec: 720,
-    notes: "国内定时任务与备份辅助机",
+    notes: "国内定时任务与备份辅助机（优选 CF IP 故障切换）",
     status: "online",
     os_info: "Ubuntu 22.04.5 LTS",
     kernel_info: "5.15.0-126-generic",
     arch: "amd64",
     cpu_cores: 2,
+    cpu_model: "AMD EPYC 7K62 48-Core Processor",
+    virt_type: "KVM",
+    agent_version: "1.3.0",
     uptimeDays: 120,
     cpuBase: 9.6,
+    cpuSteal: 0.6,
     memUsed: 890 * MB,
     memTotal: 2048 * MB,
     swapUsed: 0,
     swapTotal: 1024 * MB,
-    diskUsed: Math.round(19.8 * GB),
-    diskTotal: 50 * GB,
-    rxRate: 152 * 1024,
-    txRate: 215 * 1024,
-    lastSeenOffset: 36,
+    diskUsed: Math.round(19.8 * GB_BIN),
+    diskTotal: 50 * GB_BIN,
+    rxRate: 156 * 1024,
+    txRate: 218 * 1024,
+    lastSeenOffset: 31,
   },
 ];
 
@@ -251,6 +320,8 @@ for (const s of fleet) {
   const bootId = `${s.id.slice(0, 8)}-6240-4a9c-9f12`;
   const memPct = +((s.memUsed / s.memTotal) * 100).toFixed(1);
   const diskPct = +((s.diskUsed / s.diskTotal) * 100).toFixed(1);
+  const cycleKey = computeCycleKey(s.billing_reset_day, nowSec, s.billing_tz_offset_min);
+  const unitBytes = bytesPerUnit(s.traffic_unit_base);
 
   // Build 28-point sparkline
   const spark = [];
@@ -268,33 +339,45 @@ for (const s of fleet) {
 
   const lastSeen = nowSec - s.lastSeenOffset;
   const offlineSince = s.status === "offline" ? lastSeen : 0;
-  const rxBytes = Math.round(s.usedRxGB * GB);
-  const txBytes = Math.round(s.usedTxGB * GB);
+  const offlineNotified = s.status === "offline" ? 1 : 0;
+  const rxBytes = Math.round(s.usedRxGB * unitBytes);
+  const txBytes = Math.round(s.usedTxGB * unitBytes);
   const trafficAlert = s.id === "cn-shanghai" ? 80 : 0;
   const expiryAlert = s.id === "cn-shanghai" ? 7 : 0;
+  const load1 = s.status === "offline" ? 0 : +(s.cpuBase / 25).toFixed(2);
+  const load5 = s.status === "offline" ? 0 : +(s.cpuBase / 28).toFixed(2);
+  const load15 = s.status === "offline" ? 0 : +(s.cpuBase / 30).toFixed(2);
 
   lines.push(`INSERT INTO servers (
     id, name, region_code, region_label, is_domestic, token_hash, token_hint,
     sort_order, primary_nic, billing_mode, billing_reset_day, monthly_quota_gb,
+    traffic_unit_base, billing_tz_offset_min, exclude_from_total,
     current_cycle_key, cycle_rx_bytes, cycle_tx_bytes, traffic_alert_level,
     expiry_date, price_label, expiry_alert_level, offline_threshold_sec,
     report_interval_sec, notes, status, os_info, kernel_info, arch, cpu_cores,
-    boot_id, uptime_sec, cpu_pct, load_1, load_5, mem_used_bytes, mem_total_bytes,
-    swap_used_bytes, swap_total_bytes, disk_used_bytes, disk_total_bytes,
-    rx_rate_bps, tx_rate_bps, last_raw_rx_bytes, last_raw_tx_bytes, detected_nic,
-    sparkline_json, last_seen_at, offline_since, last_alert_at, created_at, updated_at
+    cpu_model, virt_type, agent_version,
+    boot_id, uptime_sec, cpu_pct, cpu_steal_pct, load_1, load_5, load_15,
+    mem_used_bytes, mem_total_bytes, swap_used_bytes, swap_total_bytes,
+    disk_used_bytes, disk_total_bytes, rx_rate_bps, tx_rate_bps,
+    last_raw_rx_bytes, last_raw_tx_bytes, detected_nic,
+    sparkline_json, last_seen_at, last_sample_ts, offline_since, offline_notified,
+    last_alert_at, created_at, updated_at
   ) VALUES (
     ${sqlStr(s.id)}, ${sqlStr(s.name)}, ${sqlStr(s.region_code)}, ${sqlStr(s.region_label)}, ${s.is_domestic},
     ${sqlStr(tokenHash)}, ${sqlStr(tokenHint)}, ${s.sort_order}, ${sqlStr(s.primary_nic)},
-    ${sqlStr(s.billing_mode)}, ${s.billing_reset_day}, ${s.monthly_quota_gb}, ${sqlStr(s.cycle_key)},
-    ${rxBytes}, ${txBytes}, ${trafficAlert}, ${sqlStr(s.expiry_date)}, ${sqlStr(s.price_label)},
-    ${expiryAlert}, ${s.offline_threshold_sec}, 60, ${sqlStr(s.notes)}, ${sqlStr(s.status)},
-    ${sqlStr(s.os_info)}, ${sqlStr(s.kernel_info)}, ${sqlStr(s.arch)}, ${s.cpu_cores},
-    ${sqlStr(bootId)}, ${s.uptimeDays * 86400}, ${s.status === "offline" ? 0 : s.cpuBase},
-    ${+(s.cpuBase / 25).toFixed(2)}, ${+(s.cpuBase / 28).toFixed(2)}, ${s.memUsed}, ${s.memTotal},
-    ${s.swapUsed}, ${s.swapTotal}, ${s.diskUsed}, ${s.diskTotal}, ${s.rxRate}, ${s.txRate},
-    ${rxBytes}, ${txBytes}, ${sqlStr(s.primary_nic)}, ${sqlStr(JSON.stringify(spark))},
-    ${lastSeen}, ${offlineSince}, ${offlineSince}, ${nowSec - 90 * 86400}, ${nowSec}
+    ${sqlStr(s.billing_mode)}, ${s.billing_reset_day}, ${s.monthly_quota_gb},
+    ${s.traffic_unit_base}, ${s.billing_tz_offset_min}, ${s.exclude_from_total},
+    ${sqlStr(cycleKey)}, ${rxBytes}, ${txBytes}, ${trafficAlert},
+    ${sqlStr(s.expiry_date)}, ${sqlStr(s.price_label)}, ${expiryAlert}, ${s.offline_threshold_sec},
+    60, ${sqlStr(s.notes)}, ${sqlStr(s.status)}, ${sqlStr(s.os_info)}, ${sqlStr(s.kernel_info)},
+    ${sqlStr(s.arch)}, ${s.cpu_cores}, ${sqlStr(s.cpu_model)}, ${sqlStr(s.virt_type)}, ${sqlStr(s.agent_version)},
+    ${sqlStr(bootId)}, ${s.uptimeDays * 86400}, ${s.status === "offline" ? 0 : s.cpuBase}, ${s.cpuSteal},
+    ${load1}, ${load5}, ${load15},
+    ${s.memUsed}, ${s.memTotal}, ${s.swapUsed}, ${s.swapTotal},
+    ${s.diskUsed}, ${s.diskTotal}, ${s.rxRate}, ${s.txRate},
+    ${rxBytes}, ${txBytes}, ${sqlStr(s.primary_nic)},
+    ${sqlStr(JSON.stringify(spark))}, ${lastSeen}, ${lastSeen}, ${offlineSince}, ${offlineNotified},
+    ${offlineSince}, ${nowSec - 90 * 86400}, ${nowSec}
   );`);
 
   // 7 days of raw metrics (every 15m = 672 points per server -> covers both 24h & 7d richly!)
@@ -339,14 +422,15 @@ for (const s of fleet) {
   }
 }
 
-// Seed realistic lifecycle & alert events
+// Seed realistic v1.3.0 lifecycle, billing, and anti-miner resource alert events
 const demoEvents = [
-  [nowSec - 16 * 60, "us-lax-backup", "US-LAX-Backup", "offline", "critical", "节点失联告警 (逾 3 分钟)", "连续 19 分钟无心跳上报，状态跃迁 online → offline。", 1, "cf_email"],
+  [nowSec - 16 * 60, "us-lax-backup", "US-LAX-Backup", "offline", "critical", "节点失联告警 (逾 3 分钟)", "连续 19 分钟无心跳上报，状态跃迁 online → offline。", 1, "cf_email, telegram"],
+  [nowSec - 2 * 3600 - 15 * 60, "oracle-seoul", "Oracle-Seoul-ARM", "resource", "ok", "CPU 持续高负载已恢复", "连续 6 分钟 CPU ≥ 90%（容器镜像构建峰值）现已回落至 19.4%，状态位清零，防挖矿边沿监测恢复正常。", 1, "telegram"],
   [nowSec - 3 * 3600, "cn-shanghai", "CN-Shanghai-ECS", "jitter_healed", "info", "网络抖动缓存补传自愈", "晚高峰链路恢复后一次性补传 9 条内存缓存采样（未超过 12 分钟离线告警阈值），历史曲线与月流量零丢失。", 0, ""],
-  [nowSec - 6 * 3600, "cn-shanghai", "CN-Shanghai-ECS", "traffic", "warn", "月流量跨过 80% 预警线", "本账单周期已消耗 834.20 / 1000 GB (83.4%)，距每月 5 日重置还有 17 天。", 1, "cf_email"],
-  [nowSec - 14 * 3600, "cn-shanghai", "CN-Shanghai-ECS", "expiry", "warn", "续费到期提醒 (剩余 6 天)", `到期日 ${futureDate(6)}，续费参考 ¥99/年。`, 1, "cf_email"],
+  [nowSec - 6 * 3600, "cn-shanghai", "CN-Shanghai-ECS", "traffic", "warn", "月流量跨过 80% 预警线", "本账单周期已消耗 834.20 / 1000 GiB (83.4%)，按单向出站 TX 口径统计。", 1, "cf_email, wecom"],
+  [nowSec - 14 * 3600, "cn-shanghai", "CN-Shanghai-ECS", "expiry", "warn", "续费到期提醒 (剩余 6 天)", `到期日 ${futureDate(6, 480)}，续费参考 ¥99/年（可在编辑弹窗点「+1年」一键续期）。`, 1, "cf_email"],
   [nowSec - 3 * 86400, "tokyo-edge-01", "Tokyo-Edge-01", "reboot", "info", "系统重启流量自动续算", "检测到内核 boot_id 变更 (tokyo-ed-6240)，已从新零点无损续算当月双向流量。", 0, ""],
-  [nowSec - 9 * 86400, "hk-bgp-mini", "HK-BGP-Mini", "recovery", "ok", "节点恢复在线 (历时 14分钟)", "状态跃迁 offline → online，批量补传缓存采样 14 条，流量已连续累加。", 1, "cf_email"],
+  [nowSec - 9 * 86400, "hk-bgp-mini", "HK-BGP-Mini", "recovery", "ok", "节点恢复在线 (历时 14 分钟)", "状态跃迁 offline → online，批量补传缓存采样 14 条，流量已连续累加。", 1, "cf_email, telegram"],
 ];
 
 for (const ev of demoEvents) {
@@ -366,4 +450,4 @@ execFileSync(
 );
 
 rmSync(sqlFile, { force: true });
-console.log("[QuietPulse] Seeded 6 servers + 7d raw + 90d hourly + events into local D1.");
+console.log("[QuietPulse] Seeded 6 v1.3.0 servers + 7d raw + 90d hourly + events into local D1.");

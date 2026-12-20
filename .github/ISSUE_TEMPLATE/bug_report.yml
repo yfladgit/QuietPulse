@@ -1,0 +1,55 @@
+name: "🐛 Bug 反馈 / Bug Report"
+description: "报告安装脚本、Go 只读 Agent、Cloudflare Worker 面板或计费告警中的异常问题"
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **隐私与安全提醒**：请勿在公开 Issue 中粘贴任何明文 `ADMIN_PASSWORD`、`SESSION_SECRET`、节点 `qp_*` Token、企微/TG 密钥或敏感生产域名/IP（请使用 `pulse.example.com` 脱敏替代）。安全漏洞请走私密通道 **[Security Advisories](https://github.com/yfladgit/QuietPulse/security/advisories/new)**。
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: "涉及模块 (Component)"
+      options:
+        - "Cloudflare Worker 后端 / D1 计费与告警 (worker/src)"
+        - "Web 管理看板 UI (worker/web)"
+        - "Linux 只读 Agent (agent/)"
+        - "安装/升级脚本 (install-agent.sh — systemd / LXC / OpenRC)"
+        - "官网文档 / 在线 Demo / AI 一键部署 (website/)"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: "版本号 (Worker / Agent Version)"
+      placeholder: "例如：v1.3.0"
+      value: "v1.3.0"
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: "运行环境 (OS / Arch / Virtualization / Browser)"
+      placeholder: "例如：Debian 12 amd64 (KVM) / Alpine 3.21 (LXC OpenRC) / Chrome 134"
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: "复现步骤与实际现象 (Steps to Reproduce & Actual Behavior)"
+      placeholder: |
+        1. 执行了什么操作或命令（已脱敏）...
+        2. 实际出现的报错或现象...
+        3. 预期的正常行为...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: "脱敏日志或截图 (Sanitized Logs / Screenshots)"
+      description: "如为 Linux Agent 问题，可附 `sudo journalctl -u qp-agent -n 20 --no-pager` 脱敏输出"
+      render: shell

@@ -3,9 +3,11 @@
   "name": "quietpulse",
   "main": "src/index.ts",
   "compatibility_date": "2025-02-14",
+  // Keep false so the panel is reachable ONLY via your custom domain below
   "workers_dev": false,
   "routes": [
     {
+      // Replace with your custom subdomain hosted on Cloudflare DNS
       "pattern": "pulse.example.com",
       "custom_domain": true
     }
@@ -23,7 +25,12 @@
     "ALERT_EMAIL_TO": "",
     "ALERT_COOLDOWN_MINUTES": "30",
     "SESSION_TTL_HOURS": "720"
+    // Optional: uncomment below if you prefer downloading qp-agent directly from GitHub Releases
+    // instead of placing binaries in worker/public/releases/
+    // ,"AGENT_RELEASE_BASE_URL": "https://github.com/yfladgit/QuietPulse/releases/latest/download"
   },
+  // Required only when ALERT_EMAIL_PROVIDER = "cf_email" (Cloudflare Email Routing enabled on account).
+  // If you only use Telegram / WeCom / Resend and have NOT enabled Email Routing, delete this block.
   "send_email": [
     {
       "name": "SEND_EMAIL"
@@ -33,6 +40,7 @@
     {
       "binding": "DB",
       "database_name": "quietpulse-db",
+      // Replace with the database_id output from: npx wrangler d1 create quietpulse-db --location apac
       "database_id": "YOUR_D1_DATABASE_ID",
       "migrations_dir": "migrations"
     }

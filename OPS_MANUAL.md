@@ -176,7 +176,7 @@ pnpm run db:migrate:local
    - `routes[0].pattern`: 填你的监控面板自定义子域名（如 `pulse.example.com`，`custom_domain: true`，Cloudflare 会自动签发 HTTPS 证书并创建 DNS 记录）。
    - `vars.ALERT_EMAIL_PROVIDER`: 推荐 `cf_email`（或 `resend` / `brevo` / `console` / `none`）。
    - `vars.ALERT_EMAIL_FROM`: 发件邮箱（如 `pulse@example.com`，域名需已在同账号 CF 启用 Email Routing，或在 Resend/Brevo 完成验证）。
-   - `send_email`: `[{ "name": "SEND_EMAIL" }]`（使用 `cf_email` 时保留）。
+   - `send_email`: `[{ "name": "SEND_EMAIL" }]`（使用 `cf_email` 时保留；若 CF 账号未开启 Email Routing 且仅用企微 / Telegram / Resend，删除此块即可）。
 
 2. **设置生产管理员强密码（密码盲输，不经聊天或配置文件）**：
 
@@ -266,9 +266,21 @@ npx wrangler secret put TG_CHAT_ID
 
 配置完成后在面板 **「节点接入与告警配置」** 勾选对应通道（若无需邮件可将邮件驱动选为「不启用邮件」），点击 **保存通知设置** → **发送测试通知** 即可一次验证全部已启用通道。
 
-### 2.6 构建双架构只读 Agent 二进制（同源托管）
+### 2.6 准备或构建双架构只读 Agent 二进制（同源托管）
 
-QuietPulse 默认通过你的 Worker 同源托管静态二进制（`https://<YOUR_DOMAIN>/releases/`），无需公开 GitHub 仓库。以下两种构建方式任选其一：
+QuietPulse 默认通过你的 Worker 同源托管静态二进制（`https://<YOUR_DOMAIN>/releases/`），国内与海外 VPS 安装均更快速稳定（也可在 `wrangler.jsonc` 配置 `AGENT_RELEASE_BASE_URL` 直连官方 Release）。以下三种方式任选其一：
+
+#### 方式 0（最简推荐，免安装 Go）：直接拉取官方公开 Release 预编译二进制
+
+```powershell
+$outDir = "<PROJECT_DIR>\worker\public\releases"
+New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+$base = "https://github.com/yfladgit/QuietPulse/releases/latest/download"
+curl.exe -fsSL "$base/qp-agent-linux-amd64" -o "$outDir\qp-agent-linux-amd64"
+curl.exe -fsSL "$base/qp-agent-linux-arm64" -o "$outDir\qp-agent-linux-arm64"
+curl.exe -fsSL "$base/SHA256SUMS.txt"       -o "$outDir\SHA256SUMS.txt"
+Get-Content "$outDir\SHA256SUMS.txt"
+```
 
 #### 方式 1：本机 Go 交叉编译（推荐，30 秒完成）
 
@@ -400,7 +412,7 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- \
 
 ### 3.3 已有节点无感原地升级 Agent（不更换 Token，通用一条命令）
 
-当你发布了新版 Agent（如升级到 `v1.2.1` 获取 WireGuard/VXLAN 虚拟网卡识别、多优选 IP 自动降级与对齐 `df` 的磁盘统计）时，**所有已接入机器无论 `amd64` 还是 `arm64` 都只需跑下面这同一条命令**，强制通过 ELF + SHA-256 校验、自动同步最新 systemd 只读沙箱，并**原封不动保留 `/etc/quietpulse/agent.env`（含独立 Token、优选 IP 与累计流量）**：
+当你发布了新版 Agent（如升级到 `v1.3.0` 获取 LXC/Alpine 容器自适应、`CPU Steal %` 超售观测、WireGuard/VXLAN 虚拟网卡排除与多优选 IP 自动降级）时，**所有已接入机器无论 `amd64` 还是 `arm64` 都只需跑下面这同一条命令**，强制通过 ELF + SHA-256 校验、自动同步最新 systemd/OpenRC 只读沙箱，并**原封不动保留 `/etc/quietpulse/agent.env`（含独立 Token、优选 IP 与累计流量）**：
 
 ```bash
 curl -fsSL https://pulse.example.com/install-agent.sh | sudo bash -s -- --upgrade-only
@@ -604,7 +616,7 @@ sudo ls -la /etc/quietpulse/agent.env
 - **排查**：点击节点卡片打开详情弹窗，查看右栏 **「采集网卡」**，或在 D1 查 `detected_nic`：
   - 若看到类似 `eth0,safeline-ce`、`eth0,xxx-br` 等多个网卡名，说明宿主机装了自定义命名的容器/WAF 网桥或 TUN 接口，且 Agent 仍是旧版本 `v1.0`。
 - **修复**：
-  1. 先按 **3.3 节**将主机 Agent 升级到 `v1.2.1`（已内置 Linux sysfs `/bridge`、`/tun_flags` 与 `uevent` 虚拟接口自动排除，覆盖自定义网桥、TUN 与 WireGuard/VXLAN 接口）。
+  1. 先按 **3.3 节**将主机 Agent 升级到 `v1.3.0`（已内置 Linux sysfs `/bridge`、`/tun_flags` 与 `uevent` 虚拟接口自动排除，覆盖自定义网桥、TUN 与 WireGuard/VXLAN 接口）。
   2. 若仍有双物理网卡（如公网 `eth0` + 内网 `eth1`）只想采公网口，在 `/etc/quietpulse/agent.env` 设置 `QP_IFACE=eth0` 并执行 `sudo systemctl restart qp-agent.service`。
   3. 后端检测到 `detected_nic` 变化会自动静默重设基线（不叠加历史流量），最后在面板「校准当前已用流量」按云商后台对齐一次即可。
 
@@ -634,7 +646,7 @@ sudo ls -la /etc/quietpulse/agent.env
 ### 5.10 详情弹窗里处理器显示「待升级 Agent 获取」或版本为 `v1.0`
 
 - **原因**：该主机运行的是早期 `v1.0` 二进制（只读请求头识别出 `v1.0`，尚未上报 `cpu_model`、`virt_type`、`load_15`）。
-- **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.2.1`，1 分钟内字段全部补齐。
+- **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.3.0`，1 分钟内字段全部补齐。
 
 ### 5.11 30 天 / 90 天历史图表为空，或怀疑 Cron 未执行
 

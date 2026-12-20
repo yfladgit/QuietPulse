@@ -14,12 +14,16 @@ export default defineConfig({
     "零远控、零入站端口的 Cloudflare Workers + D1 边缘静默 Linux VPS 监控探针 — 60s 无状态短连接、精准账单续算与防挖矿边沿告警。",
   cleanUrls: false,
   lastUpdated: true,
+  sitemap: {
+    hostname: siteOrigin ? `${siteOrigin}${base}` : "https://yfladgit.github.io/QuietPulse/",
+  },
 
   head: [
     ["meta", { name: "color-scheme", content: "light dark" }],
     ["meta", { name: "theme-color", content: "#070b12" }],
     ["link", { rel: "icon", type: "image/svg+xml", href: `${base}favicon.svg` }],
     ["meta", { property: "og:type", content: "website" }],
+    ["meta", { property: "og:site_name", content: "QuietPulse" }],
     ["meta", { property: "og:title", content: "QuietPulse — 零远控、零入站端口的边缘静默 VPS 探针" }],
     [
       "meta",

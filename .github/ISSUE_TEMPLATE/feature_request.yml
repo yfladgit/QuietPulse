@@ -1,0 +1,25 @@
+name: "💡 功能建议 / Feature Request"
+description: "在不违背零远控、零入站安全红线的前提下提出改进或新特性建议"
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **架构红线提示（Explicit Non-Goals）**：为保持极小攻击面与 Cloudflare 免费套餐零运维，QuietPulse **永久不引入**：WebSSH / 远程命令下发 / 自动更新、入站监听端口、主动 ICMP/TCP Ping 拨测、免登录公开状态页或常驻 WebSocket 长连接（详见 [设计哲学与架构取舍](https://yfladgit.github.io/QuietPulse/guide/comparison.html)）。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: "希望解决的使用场景或痛点 (Problem / Use Case)"
+      placeholder: "描述你在维护 Linux VPS 机群、流量计费或告警通知时遇到的具体痛点..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "建议方案 (Proposed Solution)"
+      placeholder: "你期望的交互方式、配置项或实现思路（如有对 D1 免费读写配额的影响评估更佳）..."
+    validations:
+      required: true

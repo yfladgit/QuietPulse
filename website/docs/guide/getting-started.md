@@ -80,7 +80,7 @@ npx wrangler d1 create quietpulse-db --location apac
 将输出的 `database_id` 填入 `worker/wrangler.jsonc` 的 `d1_databases[0].database_id`，同时核对：
 - `workers_dev`: 保持 `false`（关闭 `*.workers.dev` 默认入口）。
 - `routes[0].pattern`: 改为你的自定义监控子域名（如 `pulse.example.com`，`custom_domain: true`）。
-- `vars.ALERT_EMAIL_PROVIDER`: 推荐 `cf_email`（或 `resend` / `brevo` / `none`）。
+- `vars.ALERT_EMAIL_PROVIDER`: 推荐 `cf_email`（或 `resend` / `brevo` / `none`；若你的 CF 账号未开启 Email Routing 且仅用企微 / Telegram / Resend，请同时删除 `wrangler.jsonc` 中的 `send_email` 块）。
 - `vars.ALERT_EMAIL_FROM`: 发件邮箱（如 `pulse@example.com`）。
 
 3. 对远程与本地 D1 执行全部 6 份结构迁移（`0001`–`0006`）：

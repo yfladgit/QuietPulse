@@ -265,9 +265,12 @@ else
   TMP_BIN="$(mktemp /usr/local/bin/.qp-agent.XXXXXX)"
 
   echo "[QuietPulse] Downloading static agent binary (\${ARCH}) from \${BIN_URL} ..."
-  curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused --connect-timeout 10 --max-time 60 \\
+  if ! curl -fsSL --retry 3 --retry-delay 2 --retry-connrefused --connect-timeout 10 --max-time 60 \\
     \${CURL_AUTH_ARGS[@]+"\${CURL_AUTH_ARGS[@]}"} \\
-    "$BIN_URL" -o "$TMP_BIN"
+    "$BIN_URL" -o "$TMP_BIN"; then
+    echo "[QuietPulse] Error: failed to download \${BIN_URL}. Ensure qp-agent binaries are placed in worker/public/releases/ before 'pnpm run deploy', or set AGENT_RELEASE_BASE_URL in wrangler.jsonc." >&2
+    exit 1
+  fi
 
   # Verify ELF header & target architecture so HTML error pages or wrong-arch builds can never overwrite the binary
   verify_elf_binary "$TMP_BIN" "$ARCH"

@@ -1248,6 +1248,9 @@
             kernel_info: "",
             arch: "",
             cpu_cores: 0,
+            cpu_model: "",
+            virt_type: "",
+            agent_version: "",
             boot_id: "",
             uptime_sec: 0,
             cpu_pct: 0,
@@ -1255,6 +1258,7 @@
             resource_alert_mask: 0,
             load_1: 0,
             load_5: 0,
+            load_15: 0,
             mem_used_bytes: 0,
             mem_total_bytes: 0,
             swap_used_bytes: 0,
@@ -1360,10 +1364,25 @@
         }, 1400);
       });
 
+      const isEmbedded = (() => {
+        try {
+          return window.self !== window.top;
+        } catch {
+          return true;
+        }
+      })();
+
       const backLink = document.createElement("a");
       backLink.className = "qp-demo-action qp-demo-action-primary";
-      backLink.href = "../";
-      backLink.textContent = "← 返回官网与文档";
+      if (isEmbedded) {
+        backLink.href = window.location.href;
+        backLink.target = "_blank";
+        backLink.rel = "noopener";
+        backLink.textContent = "全屏打开 Demo ↗";
+      } else {
+        backLink.href = "../";
+        backLink.textContent = "← 返回官网与文档";
+      }
 
       actions.appendChild(resetBtn);
       actions.appendChild(backLink);
