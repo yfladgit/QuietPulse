@@ -353,9 +353,9 @@
               <label class="qp-field qp-enroll-ttl">
                 <span id="enroll-ttl-lbl">未使用有效期</span>
                 <select id="enroll-ttl">
-                  <option value="15">15 分钟</option>
-                  <option value="30" selected>30 分钟（推荐）</option>
-                  <option value="60">60 分钟</option>
+                  <option id="opt-ttl-15" value="15">15 分钟</option>
+                  <option id="opt-ttl-30" value="30" selected>30 分钟（推荐）</option>
+                  <option id="opt-ttl-60" value="60">60 分钟</option>
                 </select>
               </label>
               <button type="button" id="btn-create-enroll" class="qp-btn qp-btn-primary">
@@ -435,7 +435,7 @@
                 <label class="qp-field">
                   <span id="lbl-alert-locale">外发告警通知语言 (Alert Push Language)</span>
                   <select id="cfg-alert-locale" name="alertLocale">
-                    <option value="zh">简体中文 (默认)</option>
+                    <option id="opt-locale-zh" value="zh">简体中文 (默认)</option>
                     <option value="en">English (International / Discord / Ntfy)</option>
                   </select>
                 </label>
@@ -450,11 +450,11 @@
                   <label class="qp-field">
                     <span id="lbl-email-driver">主邮件发送驱动</span>
                     <select id="cfg-notify-provider" name="provider">
-                      <option value="cf_email">Cloudflare Email Sending (原生 send_email 绑定，零第三方依赖)</option>
-                      <option value="resend">Resend HTTP API (不改动主域名已有 MX 记录)</option>
-                      <option value="brevo">Brevo HTTP API (不改动主域名已有 MX 记录)</option>
-                      <option value="none">不启用邮件（仅用下方即时通讯 / App 推送通道）</option>
-                      <option value="console">仅记录事件日志 (本地调试 / 暂不外发)</option>
+                      <option id="opt-prov-cf" value="cf_email">Cloudflare Email Sending (原生 send_email 绑定，零第三方依赖)</option>
+                      <option id="opt-prov-resend" value="resend">Resend HTTP API (不改动主域名已有 MX 记录)</option>
+                      <option id="opt-prov-brevo" value="brevo">Brevo HTTP API (不改动主域名已有 MX 记录)</option>
+                      <option id="opt-prov-none" value="none">不启用邮件（仅用下方即时通讯 / App 推送通道）</option>
+                      <option id="opt-prov-console" value="console">仅记录事件日志 (本地调试 / 暂不外发)</option>
                     </select>
                   </label>
 
@@ -480,12 +480,12 @@
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
                         <input type="checkbox" id="cfg-notify-wecom" name="wecomEnabled" />
-                        <label for="cfg-notify-wecom">企业微信群机器人 Webhook</label>
+                        <label id="lbl-ch-wecom" for="cfg-notify-wecom">企业微信群机器人 Webhook</label>
                       </span>
                       <span id="tag-wecom-status" class="qp-tag">待检测</span>
                     </div>
                     <details id="wecom-cred-details" class="qp-im-details">
-                      <summary class="qp-im-summary">配置 Webhook 地址（面板加密存储 · 兼容 CF Secret）</summary>
+                      <summary id="sum-ch-wecom" class="qp-im-summary">配置 Webhook 地址（面板加密存储 · 兼容 CF Secret）</summary>
                       <div class="qp-im-body">
                         <div class="qp-field">
                           <label for="cfg-wecom-url">Webhook URL（只写不回显，留空保存保持原值）</label>
@@ -518,12 +518,12 @@
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
                         <input type="checkbox" id="cfg-notify-telegram" name="telegramEnabled" />
-                        <label for="cfg-notify-telegram">Telegram Bot 即时推送</label>
+                        <label id="lbl-ch-tg" for="cfg-notify-telegram">Telegram Bot 即时推送</label>
                       </span>
                       <span id="tag-tg-status" class="qp-tag">待检测</span>
                     </div>
                     <details id="tg-cred-details" class="qp-im-details">
-                      <summary class="qp-im-summary">配置 Bot Token / Chat ID（面板加密存储 · 兼容 CF Secret）</summary>
+                      <summary id="sum-ch-tg" class="qp-im-summary">配置 Bot Token / Chat ID（面板加密存储 · 兼容 CF Secret）</summary>
                       <div class="qp-im-body">
                         <div class="qp-field">
                           <label for="cfg-tg-token">Bot Token（只写不回显，留空保存保持原值）</label>
@@ -590,12 +590,12 @@
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
                         <input type="checkbox" id="cfg-notify-bark" name="barkEnabled" />
-                        <label for="cfg-notify-bark">Bark iOS 强提醒直推</label>
+                        <label id="lbl-ch-bark" for="cfg-notify-bark">Bark iOS 强提醒直推</label>
                       </span>
                       <span id="tag-bark-status" class="qp-tag">未配置</span>
                     </div>
                     <details id="bark-cred-details" class="qp-im-details">
-                      <summary class="qp-im-summary">配置 Bark 地址（支持官方 api.day.app 与自建公网 HTTPS）</summary>
+                      <summary id="sum-ch-bark" class="qp-im-summary">配置 Bark 地址（支持官方 api.day.app 与自建公网 HTTPS）</summary>
                       <div class="qp-im-body">
                         <div class="qp-field">
                           <label for="cfg-bark-url">Bark 推送地址（只写不回显，留空保持原值）</label>
@@ -627,12 +627,12 @@
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
                         <input type="checkbox" id="cfg-notify-feishu" name="feishuEnabled" />
-                        <label for="cfg-notify-feishu">飞书 / Lark 群机器人卡片推送</label>
+                        <label id="lbl-ch-feishu" for="cfg-notify-feishu">飞书 / Lark 群机器人卡片推送</label>
                       </span>
                       <span id="tag-feishu-status" class="qp-tag">未配置</span>
                     </div>
                     <details id="feishu-cred-details" class="qp-im-details">
-                      <summary class="qp-im-summary">配置飞书 Webhook 与可选 HMAC-SHA256 签名密钥</summary>
+                      <summary id="sum-ch-feishu" class="qp-im-summary">配置飞书 Webhook 与可选 HMAC-SHA256 签名密钥</summary>
                       <div class="qp-im-body">
                         <div class="qp-field">
                           <label for="cfg-feishu-url">飞书 / Lark Webhook URL（只写不回显）</label>
@@ -679,12 +679,12 @@
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
                         <input type="checkbox" id="cfg-notify-dingtalk" name="dingtalkEnabled" />
-                        <label for="cfg-notify-dingtalk">钉钉群机器人 Webhook</label>
+                        <label id="lbl-ch-dingtalk" for="cfg-notify-dingtalk">钉钉群机器人 Webhook</label>
                       </span>
                       <span id="tag-dingtalk-status" class="qp-tag">未配置</span>
                     </div>
                     <details id="dingtalk-cred-details" class="qp-im-details">
-                      <summary class="qp-im-summary">配置钉钉 Webhook 与可选 SEC 加签密钥</summary>
+                      <summary id="sum-ch-dingtalk" class="qp-im-summary">配置钉钉 Webhook 与可选 SEC 加签密钥</summary>
                       <div class="qp-im-body">
                         <div class="qp-field">
                           <label for="cfg-dingtalk-url">钉钉 Webhook URL（只写不回显）</label>
@@ -731,12 +731,12 @@
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
                         <input type="checkbox" id="cfg-notify-discord" name="discordEnabled" />
-                        <label for="cfg-notify-discord">Discord 频道 Webhook (Embed 卡片)</label>
+                        <label id="lbl-ch-discord" for="cfg-notify-discord">Discord 频道 Webhook (Embed 卡片)</label>
                       </span>
                       <span id="tag-discord-status" class="qp-tag">未配置</span>
                     </div>
                     <details id="discord-cred-details" class="qp-im-details">
-                      <summary class="qp-im-summary">配置官方 Discord Webhook 地址</summary>
+                      <summary id="sum-ch-discord" class="qp-im-summary">配置官方 Discord Webhook 地址</summary>
                       <div class="qp-im-body">
                         <div class="qp-field">
                           <label for="cfg-discord-url">Discord Webhook URL（只写不回显）</label>
@@ -768,12 +768,12 @@
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
                         <input type="checkbox" id="cfg-notify-ntfy" name="ntfyEnabled" />
-                        <label for="cfg-notify-ntfy">Ntfy 轻量推送（支持 ntfy.sh 与自建实例）</label>
+                        <label id="lbl-ch-ntfy" for="cfg-notify-ntfy">Ntfy 轻量推送（支持 ntfy.sh 与自建实例）</label>
                       </span>
                       <span id="tag-ntfy-status" class="qp-tag">未配置</span>
                     </div>
                     <details id="ntfy-cred-details" class="qp-im-details">
-                      <summary class="qp-im-summary">配置加密主题地址与可选 Bearer Token</summary>
+                      <summary id="sum-ch-ntfy" class="qp-im-summary">配置加密主题地址与可选 Bearer Token</summary>
                       <div class="qp-im-body">
                         <div class="qp-field">
                           <label for="cfg-ntfy-url">Ntfy 主题完整 URL（AES-256-GCM 加密保护随机主题名）</label>

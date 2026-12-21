@@ -149,6 +149,9 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
     en: "Preset Node Name (optional, defaults to hostname)",
   },
   "enroll-ttl-lbl": { zh: "未使用有效期", en: "Unused TTL" },
+  "opt-ttl-15": { zh: "15 分钟", en: "15 min" },
+  "opt-ttl-30": { zh: "30 分钟（推荐）", en: "30 min (Rec.)" },
+  "opt-ttl-60": { zh: "60 分钟", en: "60 min" },
   "btn-create-enroll": { zh: "生成单次接入命令", en: "Generate Auto-Enroll Cmd" },
   "enroll-box-title": {
     zh: "单次自动接入命令（仅限 1 台服务器 · 用过立即作废）",
@@ -181,13 +184,69 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
     zh: "外发告警通知语言 (Alert Push Language)",
     en: "Outbound Alert Push Language",
   },
+  "opt-locale-zh": { zh: "简体中文 (默认)", en: "Simplified Chinese (Default)" },
   "legend-email": { zh: "邮件通道（可选）", en: "Email Channel (Optional)" },
   "lbl-email-driver": { zh: "主邮件发送驱动", en: "Primary Email Provider" },
+  "opt-prov-cf": {
+    zh: "Cloudflare Email Sending (原生 send_email 绑定，零第三方依赖)",
+    en: "Cloudflare Email Sending (native send_email, zero third-party deps)",
+  },
+  "opt-prov-resend": {
+    zh: "Resend HTTP API (不改动主域名已有 MX 记录)",
+    en: "Resend HTTP API (keeps existing MX records untouched)",
+  },
+  "opt-prov-brevo": {
+    zh: "Brevo HTTP API (不改动主域名已有 MX 记录)",
+    en: "Brevo HTTP API (keeps existing MX records untouched)",
+  },
+  "opt-prov-none": {
+    zh: "不启用邮件（仅用下方即时通讯 / App 推送通道）",
+    en: "Disable Email (use IM / Push channels below only)",
+  },
+  "opt-prov-console": {
+    zh: "仅记录事件日志 (本地调试 / 暂不外发)",
+    en: "Console Log Only (local dev / no external email)",
+  },
   "lbl-email-from": { zh: "发件人地址 (From)", en: "Sender Email (From)" },
   "lbl-email-to": { zh: "接收告警邮箱 (To)", en: "Recipient Email (To)" },
   "legend-im": {
     zh: "即时通讯通道（可与邮件并行或独立使用）",
     en: "Instant Messaging & Push Channels (Parallel or Standalone)",
+  },
+  "lbl-ch-wecom": { zh: "企业微信群机器人 Webhook", en: "WeCom Group Robot Webhook" },
+  "sum-ch-wecom": {
+    zh: "配置 Webhook 地址（面板加密存储 · 兼容 CF Secret）",
+    en: "Configure Webhook URL (AES-256-GCM Vault · CF Secret fallback)",
+  },
+  "lbl-ch-tg": { zh: "Telegram Bot 即时推送", en: "Telegram Bot Instant Push" },
+  "sum-ch-tg": {
+    zh: "配置 Bot Token / Chat ID（面板加密存储 · 兼容 CF Secret）",
+    en: "Configure Bot Token / Chat ID (AES-256-GCM Vault · CF Secret fallback)",
+  },
+  "lbl-ch-bark": { zh: "Bark iOS 强提醒直推", en: "Bark iOS Direct Push" },
+  "sum-ch-bark": {
+    zh: "配置 Bark 地址（支持官方 api.day.app 与自建公网 HTTPS）",
+    en: "Configure Bark URL (api.day.app or self-hosted public HTTPS)",
+  },
+  "lbl-ch-feishu": { zh: "飞书 / Lark 群机器人卡片推送", en: "Feishu / Lark Bot Card Push" },
+  "sum-ch-feishu": {
+    zh: "配置飞书 Webhook 与可选 HMAC-SHA256 签名密钥",
+    en: "Configure Feishu / Lark Webhook & optional HMAC-SHA256 secret",
+  },
+  "lbl-ch-dingtalk": { zh: "钉钉群机器人 Webhook", en: "DingTalk Robot Webhook" },
+  "sum-ch-dingtalk": {
+    zh: "配置钉钉 Webhook 与可选 SEC 加签密钥",
+    en: "Configure DingTalk Webhook & optional SEC signing secret",
+  },
+  "lbl-ch-discord": { zh: "Discord 频道 Webhook (Embed 卡片)", en: "Discord Channel Webhook (Embed)" },
+  "sum-ch-discord": {
+    zh: "配置官方 Discord Webhook 地址",
+    en: "Configure official Discord Webhook URL",
+  },
+  "lbl-ch-ntfy": { zh: "Ntfy 轻量推送（支持 ntfy.sh 与自建实例）", en: "Ntfy Push (ntfy.sh or self-hosted)" },
+  "sum-ch-ntfy": {
+    zh: "配置加密主题地址与可选 Bearer Token",
+    en: "Configure encrypted topic URL & optional Bearer token",
   },
   "legend-weekly": {
     zh: "每周健康与续费摘要周报（存活巡检定心丸）",
