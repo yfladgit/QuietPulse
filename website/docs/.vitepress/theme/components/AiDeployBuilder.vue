@@ -60,7 +60,7 @@ ${domainLine}
 
 ### 阶段 2：确认缺失信息与 Cloudflare 授权
 - ${missingNote}
-- 在 worker/ 目录执行 pnpm install，并运行 npx wrangler whoami 检查登录状态；若未登录则运行 npx wrangler login 并提醒我在弹出的浏览器窗口点击授权（若遇网络连不上 CF API，询问我是否需要设置本地 HTTPS_PROXY）。
+- 在 worker/ 目录执行 pnpm install，并运行 npx wrangler whoami 检查登录状态；若未登录则运行 npx wrangler login 并提醒我在弹出的浏览器窗口点击授权（若遇网络连不上 CF API 或 GitHub，在 Windows 可检查系统代理并临时设置 $env:HTTPS_PROXY="http://127.0.0.1:<端口>"）。
 
 ### 阶段 3：自动建库、迁移、配置与发版
 1. 从 wrangler.example.jsonc 复制生成 worker/wrangler.jsonc（保持 workers_dev: false），写入我的自定义域名与对应告警 provider（以及按托管偏好配置 AGENT_RELEASE_BASE_URL；若我未选 cf_email 或 deploy 提示 CF 账号尚未开启 Email Routing，请移除 send_email 块并将 ALERT_EMAIL_PROVIDER 设为 none 或 resend）。
@@ -71,7 +71,7 @@ ${domainLine}
    - 暂停并给我一条可在本机终端盲输执行的 \`npx wrangler secret put ADMIN_PASSWORD\` 命令（同时提供 Cloudflare 网页端 Settings → Variables and Secrets 替代入口），等我确认「已设置好密码」后继续。
 5. ${
     binaryMode.value === "same-origin"
-      ? "从 https://github.com/yfladgit/QuietPulse/releases/latest/download/ 下载 qp-agent-linux-amd64、qp-agent-linux-arm64、SHA256SUMS.txt（如需接入 FreeBSD 节点可一并下载 freebsd 产物）放入 worker/public/releases/，并在本地按文件名校验 SHA-256 与 SHA256SUMS.txt 一致（若用 sha256sum 校验部分文件请加 --ignore-missing；全程无需安装 Go）。"
+      ? "推荐直接运行 `pnpm run upgrade -- --skip-git` 一键完成远程迁移、4 平台预编译二进制拉取校验、全量测试与发布；若手动执行，从 https://github.com/yfladgit/QuietPulse/releases/latest/download/ 下载 Linux（及按需 FreeBSD）二进制与 SHA256SUMS.txt 放入 worker/public/releases/ 并按文件名校验 SHA-256（部分文件校验加 --ignore-missing，全程无需装 Go）。"
       : "核对 worker/wrangler.jsonc 的 vars 中已正确写入 AGENT_RELEASE_BASE_URL=\"https://github.com/yfladgit/QuietPulse/releases/latest/download\"。"
   }
 6. 依次运行 pnpm run build:web、pnpm run typecheck、pnpm test（确保全部通过），然后执行 pnpm run deploy 完成上线。
@@ -84,12 +84,12 @@ ${domainLine}
 4. HEAD /install-agent.sh 返回 HTTP 200 且含 Cache-Control: no-store
 5. ${
     binaryMode.value === "same-origin"
-      ? "GET /releases/SHA256SUMS.txt 返回 HTTP 200 且包含 amd64/arm64 两个 64 位哈希"
+      ? "GET /releases/SHA256SUMS.txt 返回 HTTP 200 且包含 4 平台（Linux/FreeBSD × amd64/arm64）64 位哈希"
       : "GET /install-agent.sh 中 RELEASE_BASE 指向官方 GitHub Release"
   }
-6. GET /theme-init.js 返回 HTTP 200
+6. GET /theme-init.js 返回 HTTP 200，且未登录 GET /api/v1/system/update-check 返回 HTTP 401
 
-全部通过后，请输出一份简洁的《QuietPulse 生产交付卡片》，包含：我的面板访问地址、下一步在面板里配置告警通道与点击「⚡ 单次自动接入」接入第一台 Linux VPS 的 3 步指引。`;
+全部通过后，请输出一份简洁的《QuietPulse 生产交付卡片》，包含：我的面板访问地址、下一步在面板里配置告警通道/绑定 Passkey，以及点击「⚡ 单次自动接入」接入首台 Linux / OpenWrt / FreeBSD 主机的 3 步指引。`;
 });
 
 function resetDefaults() {

@@ -113,16 +113,16 @@ Worker 首次部署后，也可直接在 Cloudflare Dashboard → **Workers & Pa
 
 你可以通过以下方式之一向被监控 Linux / OpenWrt / FreeBSD 节点提供 `qp-agent` 静态二进制：
 
-- **推荐方式 1（一键自动化）**：在 `worker/` 目录直接运行 `pnpm run upgrade -- --skip-git`，自动拉取并校验 Linux 与 FreeBSD 全部静态二进制、执行远程 D1 迁移与全量测试并完成上线。
-- **推荐方式 2（手工同源托管，国内/海外 VPS 均快速稳定）**：直接从官方公开 Release 下载放入 `worker/public/releases/`，发布时自动随 Worker 托管在 `https://<你的域名>/releases/`：
+- **推荐方式 1（一键自动化）**：在 `worker/` 目录直接运行 `pnpm run upgrade -- --skip-git`，自动拉取并校验 Linux 与 FreeBSD 全部静态二进制、执行远程 D1 迁移与全量测试并完成上线。（国内 Windows 若开启了系统代理，先在终端设置 `$env:HTTPS_PROXY="http://127.0.0.1:<代理端口>"` 再执行。）
+- **推荐方式 2（手工同源托管，在当前 `worker/` 目录执行）**：直接从官方公开 Release 下载放入 `public/releases/`，发布时自动随 Worker 托管在 `https://<你的域名>/releases/`：
   ```bash
-  mkdir -p worker/public/releases
+  mkdir -p public/releases
   BASE="https://github.com/yfladgit/QuietPulse/releases/latest/download"
-  curl -fsSL "$BASE/qp-agent-linux-amd64" -o worker/public/releases/qp-agent-linux-amd64
-  curl -fsSL "$BASE/qp-agent-linux-arm64" -o worker/public/releases/qp-agent-linux-arm64
+  curl -fsSL "$BASE/qp-agent-linux-amd64" -o public/releases/qp-agent-linux-amd64
+  curl -fsSL "$BASE/qp-agent-linux-arm64" -o public/releases/qp-agent-linux-arm64
   # 如需同时接入 FreeBSD 节点，可一并拉取 qp-agent-freebsd-amd64 / qp-agent-freebsd-arm64
-  curl -fsSL "$BASE/SHA256SUMS.txt"       -o worker/public/releases/SHA256SUMS.txt
-  (cd worker/public/releases && sha256sum -c --ignore-missing SHA256SUMS.txt)
+  curl -fsSL "$BASE/SHA256SUMS.txt"       -o public/releases/SHA256SUMS.txt
+  (cd public/releases && sha256sum -c --ignore-missing SHA256SUMS.txt)
   ```
 - **备选（零下载，直连官方 GitHub Release）**：在 `worker/wrangler.jsonc` 的 `vars` 中增加一行：
   ```jsonc
@@ -131,10 +131,9 @@ Worker 首次部署后，也可直接在 Cloudflare Dashboard → **Workers & Pa
 
 ### 6. 发布上线与 6 项强制验收
 
-务必通过 `pnpm run deploy`（自动执行 `build:web` 打包前端）发布：
+继续在 `worker/` 目录通过 `pnpm run deploy`（自动执行 `build:web` 打包前端）发布：
 
 ```bash
-cd worker
 pnpm run build:web
 pnpm run typecheck
 pnpm test
@@ -149,8 +148,8 @@ pnpm run deploy
 | **鉴权配置状态** | `curl -sS https://pulse.example.com/api/v1/auth/check` | `password_configured: true` 且 `default_dev_password: false` |
 | **未登录拦截** | `curl -sS -o /dev/null -w "%{http_code}\n" https://pulse.example.com/api/v1/overview` | 必须返回 `401`（零 D1 读消耗） |
 | **安装脚本探活** | `curl -sSI https://pulse.example.com/install-agent.sh` | `HTTP 200` + `Cache-Control: no-store` |
-| **二进制校验文件** | `curl -fsSL https://pulse.example.com/releases/SHA256SUMS.txt` | 列出 `amd64` 与 `arm64` 两个 64 位 SHA-256（直连模式请核对脚本内 `RELEASE_BASE`） |
-| **登录与告警测试** | 浏览器打开域名登录面板 | 在「节点接入与告警配置」配置邮件 / 企微 / Telegram 并点 **发送测试通知** |
+| **二进制校验文件** | `curl -fsSL https://pulse.example.com/releases/SHA256SUMS.txt` | 列出 4 平台（Linux/FreeBSD × `amd64`/`arm64`）64 位 SHA-256（直连模式核对 `RELEASE_BASE`） |
+| **登录与告警测试** | 浏览器打开域名登录面板 | 在「节点接入与告警配置」配置告警通道并点 **发送测试通知**；在「系统健康与安全」可点 **检查新版本** |
 
 ### 7. 配置告警通道、Passkey 与后续一键升级
 
@@ -158,8 +157,8 @@ QuietPulse 支持 **8 大通道并行推送**，也可以纯用 IM / Webhook 不
 - **企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy（免命令行，面板直配）**：登录面板 → **节点接入与告警配置 → 告警通知通道**，勾选通道后直接填写 Webhook URL / Token / 加签密钥并保存（服务端用基于 `SESSION_SECRET` 派生的 **AES-256-GCM** 加密存入 D1，只写不回显；支持中/英双语模板与每周一健康周报）。
 - **Cloudflare 原生免费邮件 (`cf_email`)**：在 Cloudflare 控制台为发件域名开启 **Email Routing**，在 **目标地址** 添加并验证常用外部邮箱（如 QQ 邮箱 / Gmail），回到面板填好收发邮箱保存测试即可。
 - **Resend / Brevo**：在 Cloudflare Secret 添加 `RESEND_API_KEY`（或 `BREVO_API_KEY`），面板切到对应驱动即可。
-- **硬件 Passkey 免密解锁**：登录后在 **节点接入与告警配置 → 系统健康与运维** 绑定 Touch ID / Face ID / Windows Hello / YubiKey（最多 5 把）。
-- **后续版本一键升级**：新版本发布后只需在 `worker/` 目录执行 `pnpm run upgrade`，自动完成拉取 tag、远程 D1 增量迁移、静态二进制 SHA-256 校验、全量测试与发布。
+- **硬件 Passkey 免密解锁**：登录后在 **节点接入与告警配置 → 系统健康与安全** 绑定 Touch ID / Face ID / Windows Hello / YubiKey（最多 5 把）。
+- **版本检测与后续一键升级**：在面板 **系统健康与安全** 可按需点击「检查新版本」（边缘匿名查询、零浏览器外连，也可在 `wrangler.jsonc` 设 `UPDATE_CHECK_ENABLED="false"` 彻底关闭）；需要升级时在 `worker/` 执行 `pnpm run upgrade`，自动完成拉取 tag、远程 D1 增量迁移、静态二进制 SHA-256 校验、36 项全量测试与发布。
 
 ---
 

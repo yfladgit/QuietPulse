@@ -180,6 +180,8 @@ pnpm run db:migrate:local
    - `routes[0].pattern`: 填你的监控面板自定义子域名（如 `pulse.example.com`，`custom_domain: true`，Cloudflare 会自动签发 HTTPS 证书并创建 DNS 记录）。
    - `vars.ALERT_EMAIL_PROVIDER`: 推荐 `cf_email`（或 `resend` / `brevo` / `console` / `none`）。
    - `vars.ALERT_EMAIL_FROM`: 发件邮箱（如 `pulse@example.com`，域名需已在同账号 CF 启用 Email Routing，或在 Resend/Brevo 完成验证）。
+   - `vars.UPDATE_CHECK_ENABLED` / `vars.UPDATE_CHECK_REPO`（可选）：控制面板「检查 GitHub 新版本」与周报附带版本提醒；设为 `"false"` 可彻底关闭所有上游版本查询（内网/高隐私场景）；二次开发 Fork 仓库可将 `UPDATE_CHECK_REPO` 设为 `"<owner>/<repo>"`。
+   - `vars.AGENT_RELEASE_BASE_URL`（可选）：留空则由本 Worker `/releases/` 同源托管二进制；取消注释可改为直连官方 GitHub Release 下载。
    - `send_email`: `[{ "name": "SEND_EMAIL" }]`（使用 `cf_email` 时保留；若 CF 账号未开启 Email Routing 且仅用企微 / Telegram / Resend，删除此块即可）。
 
 2. **设置生产管理员强密码（密码盲输，不经聊天或配置文件）**：
@@ -235,56 +237,72 @@ npx wrangler secret put RESEND_API_KEY
 
 2. 在面板 **「节点接入与告警配置」** 将驱动切换为 `resend`（或 `brevo`），填写已验证的发件人与任意收件邮箱，保存并点 **发送测试通知**。
 
-#### 方案 C（可与邮件并行或独立使用）：企业微信群机器人 & Telegram Bot
+#### 方案 C（可与邮件并行或独立使用）：7 路 IM / Webhook 通道（企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy）
 
-支持 **面板加密直配** 与 **Cloudflare Secret** 双轨兼容（面板填入后优先使用；点「清除面板凭证」可一键回退到 Cloudflare Secret），以下三种方式任选其一：
+全部 7 路 IM / Webhook 通道均支持 **面板加密直配** 与 **Cloudflare Secret** 双轨兼容（面板填入后优先使用；点「清除面板凭证」可一键回退到 Cloudflare Secret），以下三种方式任选其一：
 
 1. **方式 1：直接在 QuietPulse 面板配置（免命令、即改即测，推荐）**
    1. 登录监控面板 → 进入 **「节点接入与告警配置」** → 切换顶部 **「告警通知通道」** 子标签。
-   2. 勾选「企业微信群机器人 Webhook」和/或「Telegram Bot 即时推送」，展开下方凭证配置区填入：
-      - 企业微信：官方 Webhook 地址（`https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...`）。
-      - Telegram：向 `@BotFather` 申请的 Bot Token、目标 Chat ID（数字 ID / `-100...` 群组 ID / `@频道名`），以及可选的公网 HTTPS 反代基址（变更自定义反代基址时需同次填写 Bot Token，防止旧 Token 被重定向外带）。
-   3. 点击 **保存通知设置** → **发送测试通知** 即可实时验证。
-   > **安全说明**：Webhook URL 与 Bot Token 由 Worker 基于 `SESSION_SECRET`（未配时回退 `ADMIN_PASSWORD`）派生的 **AES-256-GCM** 密钥加密后存入 D1，接口**只写不回显**（仅展示尾号掩码与来源标记）；后端强制校验企微官方域名、拦截私网/环回 SSRF 地址、禁止重定向跟随，并将环境变量 `TG_BOT_TOKEN` 与面板自定义反代基址严格隔离。建议务必按 2.4 节配置固定的 `SESSION_SECRET`，日后修改 `ADMIN_PASSWORD` 也不会导致面板密文失效。
+   2. 按需勾选对应通道并展开凭证折叠面板填入：
+      - **企业微信**：官方 Webhook 地址（`https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...`）。
+      - **Telegram**：`@BotFather` 申请的 Bot Token、目标 Chat ID（数字 ID / `-100...` 群组 ID / `@频道名`），以及可选公网 HTTPS 反代基址（变更自定义反代基址时需同次填写 Bot Token，防止旧 Token 被重定向外带）。
+      - **Bark (iOS 强提醒)**：推送基址（如 `https://api.day.app/<your_key>` 或自建 HTTPS Bark 地址，自动发送 `timeSensitive` 级别提醒）。
+      - **飞书 / Lark**：自定义机器人 Webhook 地址，及可选的 **签名校验 Secret**（自动计算 HMAC-SHA256 签名）。
+      - **钉钉**：自定义机器人 Webhook 地址，及可选的 **加签 Secret（`SEC...`）**（自动附加 `timestamp` 与 HMAC-SHA256 `sign`）。
+      - **Discord**：频道 Webhook 地址（`https://discord.com/api/webhooks/...`）。
+      - **Ntfy**：订阅主题 URL（如 `https://ntfy.sh/<topic>` 或自建 HTTPS 地址）及可选访问令牌（Bearer Token，JSON UTF-8 安全发送）。
+   3. 点击 **保存通知设置** → **发送测试通知** 即可并行验证全部已启用通道。
+   > **安全说明**：全部 7 路通道凭证均由 Worker 基于 `SESSION_SECRET`（未配时回退 `ADMIN_PASSWORD`）派生的 **AES-256-GCM** 密钥加密后存入 D1，接口**只写不回显**（仅展示尾号掩码与来源标记）；后端强制校验域名/协议白名单、拦截私网/环回 SSRF 地址、禁止重定向跟随，并将环境变量 `TG_BOT_TOKEN` 与面板自定义反代基址严格隔离。建议务必按 2.4 节配置固定的 `SESSION_SECRET`，日后修改 `ADMIN_PASSWORD` 也不会导致面板密文失效。
 
 2. **方式 2：Cloudflare 网页控制台配置 Secret（免命令 / 免 `npx`）**
    1. 登录 `https://dash.cloudflare.com/` → 左侧进入 **Workers & Pages** → 点击 `quietpulse`。
    2. 切到 **Settings（设置）** → **Variables and Secrets（变量和机密）** → 点击 **Add（添加）**。
    3. 类型选 **Secret（机密）**，按需添加以下条目并点击 **Deploy / Save**：
-      - `WECOM_WEBHOOK_URL`：企业微信群机器人的完整 Webhook 地址（`https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...`）。
-      - `TG_BOT_TOKEN`：向 `@BotFather` 申请的 Bot Token。
-      - `TG_CHAT_ID`：接收告警的个人或群组 Chat ID（纯数字，群组通常为负数如 `-100...`）。
-      - `TG_API_BASE`（可选，选 Text 即可）：自定义 Telegram Bot API 反向代理地址，留空默认直连 `https://api.telegram.org`。
+      - 企业微信：`WECOM_WEBHOOK_URL`
+      - Telegram：`TG_BOT_TOKEN`、`TG_CHAT_ID`、`TG_API_BASE`（可选反代基址，选 Text 即可，留空默认直连 `https://api.telegram.org`）
+      - Bark：`BARK_WEBHOOK_URL`
+      - 飞书 / Lark：`FEISHU_WEBHOOK_URL`、`FEISHU_SIGN_SECRET`（可选加签密钥）
+      - 钉钉：`DINGTALK_WEBHOOK_URL`、`DINGTALK_SIGN_SECRET`（可选加签密钥）
+      - Discord：`DISCORD_WEBHOOK_URL`
+      - Ntfy：`NTFY_TOPIC_URL`、`NTFY_TOKEN`（可选 Bearer 访问令牌）
 
 3. **方式 3：CLI 命令行（适合自动化/批量脚本）**
 
 ```powershell
 Set-Location "<PROJECT_DIR>\worker"
-# 企业微信群机器人 Webhook URL
+# 按需执行以下对应通道命令（粘贴值后回车）
 npx wrangler secret put WECOM_WEBHOOK_URL
-
-# Telegram Bot Token 与目标 Chat ID
 npx wrangler secret put TG_BOT_TOKEN
 npx wrangler secret put TG_CHAT_ID
+# 其他可选通道：BARK_WEBHOOK_URL / FEISHU_WEBHOOK_URL / FEISHU_SIGN_SECRET
+# DINGTALK_WEBHOOK_URL / DINGTALK_SIGN_SECRET / DISCORD_WEBHOOK_URL / NTFY_TOPIC_URL / NTFY_TOKEN
 ```
 
-配置完成后在面板 **「节点接入与告警配置」** 勾选对应通道（若无需邮件可将邮件驱动选为「不启用邮件」），点击 **保存通知设置** → **发送测试通知** 即可一次验证全部已启用通道。
+配置完成后在面板 **「节点接入与告警配置」→「告警通知通道」** 勾选对应通道（若无需邮件可将邮件驱动选为「不启用邮件」），点击 **保存通知设置** → **发送测试通知** 即可一次验证全部已启用通道。
 
-### 2.6 准备或构建双架构只读 Agent 二进制（同源托管）
+### 2.6 准备或构建 4 平台只读 Agent 二进制（同源托管）
 
-QuietPulse 默认通过你的 Worker 同源托管静态二进制（`https://<YOUR_DOMAIN>/releases/`），国内与海外 VPS 安装均更快速稳定（也可在 `wrangler.jsonc` 配置 `AGENT_RELEASE_BASE_URL` 直连官方 Release）。以下三种方式任选其一：
+QuietPulse 默认通过你的 Worker 同源托管 **4 平台静态二进制（`linux/freebsd` × `amd64/arm64`）**（`https://<YOUR_DOMAIN>/releases/`），国内与海外主机安装均更快速稳定（也可在 `wrangler.jsonc` 配置 `AGENT_RELEASE_BASE_URL` 直连官方 Release）。以下三种方式任选其一：
 
-#### 方式 0（最简推荐，免安装 Go）：直接拉取官方公开 Release 预编译二进制
+#### 方式 0（最简推荐，免安装 Go）：一键拉取并校验官方预编译二进制
 
+- **全自动（推荐，同时完成构建、36 项单测与部署）**：
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+pnpm run upgrade -- --skip-git
+```
+- **或仅手工拉取至 `worker/public/releases/` 并核验哈希**：
 ```powershell
 $outDir = "<PROJECT_DIR>\worker\public\releases"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $base = "https://github.com/yfladgit/QuietPulse/releases/latest/download"
-curl.exe -fsSL "$base/qp-agent-linux-amd64" -o "$outDir\qp-agent-linux-amd64"
-curl.exe -fsSL "$base/qp-agent-linux-arm64" -o "$outDir\qp-agent-linux-arm64"
-curl.exe -fsSL "$base/SHA256SUMS.txt"       -o "$outDir\SHA256SUMS.txt"
+foreach ($f in @("qp-agent-linux-amd64","qp-agent-linux-arm64","qp-agent-freebsd-amd64","qp-agent-freebsd-arm64","SHA256SUMS.txt")) {
+  curl.exe -fsSL "$base/$f" -o "$outDir\$f"
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 Get-Content "$outDir\SHA256SUMS.txt"
 ```
+> 若仅需 Linux 两平台，可只下载 `qp-agent-linux-amd64`、`qp-agent-linux-arm64` 与 `SHA256SUMS.txt`；在 Linux/macOS 终端校验部分文件时执行 `(cd public/releases && sha256sum -c --ignore-missing SHA256SUMS.txt)`。
 
 #### 方式 1：本机 Go 交叉编译（推荐，30 秒完成）
 
@@ -300,26 +318,30 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $outDir = "<PROJECT_DIR>\worker\public\releases"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-$env:GOOS = "linux"; $env:GOARCH = "amd64"
-go build -trimpath -ldflags="-s -w" -o "$outDir\qp-agent-linux-amd64" ./cmd/qp-agent
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-$env:GOARCH = "arm64"
-go build -trimpath -ldflags="-s -w" -o "$outDir\qp-agent-linux-arm64" ./cmd/qp-agent
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
+$targets = @(
+  @{ os = "linux";   arch = "amd64" },
+  @{ os = "linux";   arch = "arm64" },
+  @{ os = "freebsd"; arch = "amd64" },
+  @{ os = "freebsd"; arch = "arm64" }
+)
+$lines = @()
+foreach ($t in $targets) {
+  $env:GOOS = $t.os; $env:GOARCH = $t.arch
+  $name = "qp-agent-$($t.os)-$($t.arch)"
+  go build -trimpath -ldflags="-s -w" -o "$outDir\$name" ./cmd/qp-agent
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  $h = (Get-FileHash "$outDir\$name" -Algorithm SHA256).Hash.ToLower()
+  $lines += "$h  $name"
+}
 # 生成无 BOM、LF 换行的 SHA256SUMS.txt
-$hAmd = (Get-FileHash "$outDir\qp-agent-linux-amd64" -Algorithm SHA256).Hash.ToLower()
-$hArm = (Get-FileHash "$outDir\qp-agent-linux-arm64" -Algorithm SHA256).Hash.ToLower()
-$sums = "$hAmd  qp-agent-linux-amd64`n$hArm  qp-agent-linux-arm64`n"
-[System.IO.File]::WriteAllText("$outDir\SHA256SUMS.txt", $sums, (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText("$outDir\SHA256SUMS.txt", (($lines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
 Get-Content "$outDir\SHA256SUMS.txt"
 ```
 
 #### 方式 2：使用 GitHub Actions 构建（本机未装 Go 时）
 
 1. 将仓库推送到私有或公开 GitHub 仓库，手动触发 `.github/workflows/build-agent.yml`（或打 `v*` 标签）。
-2. 下载构建产物中的 `qp-agent-linux-amd64`、`qp-agent-linux-arm64`、`SHA256SUMS.txt`，放入 `<PROJECT_DIR>\worker\public\releases\`。
+2. 下载构建产物中的 4 平台二进制（`qp-agent-linux-*`、`qp-agent-freebsd-*`）与 `SHA256SUMS.txt`，放入 `<PROJECT_DIR>\worker\public\releases\`。
 
 ### 2.7 发布上线与 6 项强制验收
 
@@ -346,24 +368,27 @@ Write-Output "1. 首页安全头与 200:"
 curl.exe -sSI --max-time 25 "$domain/" | Select-String -Pattern "HTTP/|x-frame-options|x-content-type-options|content-security-policy|referrer-policy"
 Write-Output "2. 鉴权检查 (应返回 password_configured:true):"
 curl.exe -sS --max-time 25 "$domain/api/v1/auth/check"
-Write-Output "`n3. 未登录拦截 (必须返回 401):"
-curl.exe -sS -o NUL -w "HTTP %{http_code}`n" --max-time 25 "$domain/api/v1/overview"
+Write-Output "`n3. 未登录拦截 (均必须返回 401):"
+curl.exe -sS -o NUL -w "overview HTTP %{http_code}`n" --max-time 25 "$domain/api/v1/overview"
+curl.exe -sS -o NUL -w "update-check HTTP %{http_code}`n" --max-time 25 "$domain/api/v1/system/update-check"
 Write-Output "4. 安装脚本可达且含重启与校验:"
 curl.exe -fsSL --max-time 25 "$domain/install-agent.sh" | Select-String -Pattern "systemctl restart qp-agent.service|SHA256SUMS.txt"
 Write-Output "5. SHA256SUMS.txt:"
 curl.exe -fsSL --max-time 25 "$domain/releases/SHA256SUMS.txt"
-Write-Output "6. theme-init.js 状态:"
-curl.exe -sS -o NUL -w "HTTP %{http_code}`n" --max-time 25 "$domain/theme-init.js"
+Write-Output "6. theme-init.js 状态 & Passkey 同源拦截 (无 Origin 必须 403):"
+curl.exe -sS -o NUL -w "theme-init.js HTTP %{http_code}`n" --max-time 25 "$domain/theme-init.js"
+curl.exe -sS -X POST -o NUL -w "passkey(no-origin) HTTP %{http_code}`n" --max-time 25 "$domain/api/v1/auth/passkey/login-options"
 ```
 
 | 验收项 | 合格标准 |
 | :--- | :--- |
 | `GET /` | `HTTP 200`，响应头包含 `X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Content-Security-Policy` |
 | `GET /api/v1/auth/check` | `password_configured: true` 且 `default_dev_password: false` |
-| `GET /api/v1/overview`（无 Cookie） | 必须返回 `HTTP 401` |
+| `GET /api/v1/overview` / `/api/v1/system/update-check`（无 Cookie） | 必须返回 `HTTP 401`（零 D1 读） |
 | `GET /install-agent.sh` | `HTTP 200`，包含 `systemctl restart qp-agent.service` 与 `SHA256SUMS.txt` |
-| `GET /releases/SHA256SUMS.txt` | `HTTP 200`，列出 `amd64` 与 `arm64` 两个 64 位十六进制哈希 |
-| 浏览器登录面板 + 测试邮件 | 密码登录成功，点击「发送测试通知」在 10 秒内收到邮件 |
+| `GET /releases/SHA256SUMS.txt` | `HTTP 200`，列出 4 平台（`linux/freebsd` × `amd64/arm64`）64 位十六进制哈希 |
+| `GET /theme-init.js` & `POST /api/v1/auth/passkey/login-options` | 静态脚本 `HTTP 200`；无 `Origin` 的 Passkey 请求返回 `HTTP 403` |
+| 浏览器登录面板 + 测试通知 | 密码登录成功，点击「发送测试通知」在 10 秒内收到测试推送，点击「检查 GitHub 新版本」返回当前版本号 |
 
 ---
 
@@ -493,6 +518,16 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --uninstal
 
 > **防踩坑提示**：改过 `worker/web/*` 后务必用 `pnpm run deploy`（会自动先跑 `build:web` 同步 `worker/public/`），不要直接裸跑 `npx wrangler deploy`。
 
+- **日常跟随上游新版本一键升级（推荐）**：自动拉取最新代码、下载并校验 4 平台 Agent 二进制、执行 D1 增量迁移、运行全量 36 项自测并部署 Worker（仅改本地代码时可加 `-- --skip-git`）：
+
+```powershell
+Set-Location "<PROJECT_DIR>\worker"
+$env:WRANGLER_HIDE_BANNER = "true"
+pnpm run upgrade
+```
+
+- **手工分步发版（适合本地二次开发或精确排错）**：
+
 ```powershell
 $ErrorActionPreference = "Continue"
 Set-Location "<PROJECT_DIR>\worker"
@@ -572,7 +607,7 @@ Cloudflare D1 免费套餐硬限制：**每日 500 万行读（5M rows read） /
   2. `/api/v1/enroll`
   3. `/install-agent.sh`
   4. `/releases/*`（若二进制同源托管在 Worker 上）
-- [ ] **建议初始化本地 Git 仓库**：在 `<PROJECT_DIR>` 执行 `git init` 做版本控制（`.gitignore` 已屏蔽 `.wrangler/`、`node_modules/`、`worker/public/`、`worker/wrangler.jsonc`、`worker/.dev.vars`）。
+- [ ] **严禁将个人配置与数据备份提交到 Git**：`.gitignore` 已默认忽略 `worker/wrangler.jsonc`、`worker/.dev.vars`、`worker/public/`、`quietpulse-backup-*.sql` 与 `.wrangler/`；每次 `git push` 前请执行 `git status` 确认无敏感文件被跟踪。
 
 ---
 
@@ -664,7 +699,14 @@ sudo ls -la /etc/quietpulse/agent.env
 - **`&&` 报错**：PowerShell 5.1 不支持 `&&`，改用分号 `;` 或分行写，每步后判断 `if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`。
 - **`$ErrorActionPreference = "Stop"` 导致 `npx` / `pnpm` 误中断**：PowerShell 5.1 中 `npx` 输出的 `npm notice` 走 stderr，若开了 `"Stop"` 并合并 `2>&1` 会被当成致命异常中断；保持默认 `"Continue"` 并检查 `$LASTEXITCODE` 即可。
 - **把脚本通过管道传给 `ssh ... bash -s` 报 `sudo: command not found`（前面带不可见字符）**：PowerShell 编码带 UTF-8 BOM；改用单行命令或先用 `[System.IO.File]::WriteAllText(..., [System.Text.UTF8Encoding]::new($false))` 写无 BOM 文件。
-- **Wrangler 偶发超时/连不上 CF API**：检查本机代理设置，必要时配置终端 `HTTPS_PROXY` 或切换直连；查看实时 Worker 日志用 `npx wrangler tail --format pretty`。
+- **Wrangler / `pnpm run upgrade` / `curl.exe` 偶发超时或连不上 CF / GitHub**：Windows 系统代理不会自动注入 PowerShell 环境变量；执行前可先一键从注册表读取系统代理并注入当前会话（不使用代理时直接跳过），查看实时 Worker 日志用 `npx wrangler tail --format pretty`：
+  ```powershell
+  $proxy = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings").ProxyServer
+  if ($proxy) {
+    if ($proxy -notmatch "^https?://") { $proxy = "http://$proxy" }
+    $env:HTTP_PROXY = $proxy; $env:HTTPS_PROXY = $proxy
+  }
+  ```
 - **改了前端页面但线上没变化**：确认改的是 `worker/web/*`（不是会被覆盖的 `worker/public/*`）并且用的是 `pnpm run deploy`（而非裸 `wrangler deploy`），浏览器按 `Ctrl + F5` 强刷。
 
 ---

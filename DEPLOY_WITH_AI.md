@@ -32,24 +32,24 @@
 4. Agent 二进制托管方式（默认推荐：自动下载官方 GitHub Release latest/download 的静态二进制与 SHA256SUMS.txt 校验后同源托管在 worker/public/releases/，国内 VPS 安装更快；也可选直连官方 GitHub Release）
 
 ### 阶段 3：自动建库、迁移、配置与发版
-1. 在 worker/ 执行 pnpm install，运行 npx wrangler whoami 检查登录；未登录则执行 npx wrangler login 并提醒我在浏览器点击授权（若连不上 CF API，询问是否需要设置本地 HTTPS_PROXY）。
+1. 在 worker/ 执行 pnpm install，运行 npx wrangler whoami 检查登录；未登录则执行 npx wrangler login 并提醒我在浏览器点击授权（若本机使用代理导致 wrangler / curl 超时，Windows PowerShell 5.1 请先读取系统代理或设置 `$env:HTTP_PROXY` / `$env:HTTPS_PROXY` 后再执行）。
 2. 复制 wrangler.example.jsonc 为 worker/wrangler.jsonc（保持 workers_dev: false），写入我的自定义域名与对应告警配置（若我选了纯 IM / Resend，或后续 deploy 提示我的 CF 账号尚未开启 Email Routing，请移除 wrangler.jsonc 中的 send_email 块并将 ALERT_EMAIL_PROVIDER 设为 none 或 resend）。
 3. 检查是否已有同名 D1 数据库，若无则执行 npx wrangler d1 create quietpulse-db --location <所选区域>，自动把输出的 database_id 填入 worker/wrangler.jsonc。
 4. 执行远程与本地全量表结构迁移：pnpm run db:migrate:remote 与 pnpm run db:migrate:local（确认 0001–0007 全部成功）。
 5. 安全写入 Secret：
    - 自动用 Node crypto 生成 256-bit 随机 SESSION_SECRET 并直接管道传入 npx wrangler secret put SESSION_SECRET（不落盘、不打印明文）。
    - 暂停并给我一条可在本机终端盲输执行的 `npx wrangler secret put ADMIN_PASSWORD` 命令（同时提供 Cloudflare 网页端 Settings → Variables and Secrets 替代入口），等我确认「已设置好密码」后继续。
-6. 按我选择的托管方式准备 Agent 二进制（同源托管则从 https://github.com/yfladgit/QuietPulse/releases/latest/download/ 下载 qp-agent-linux-amd64、qp-agent-linux-arm64、SHA256SUMS.txt — 如需 FreeBSD 一并下载 freebsd 产物 — 放入 worker/public/releases/ 并按文件名校验 SHA-256，若用 sha256sum 校验部分文件需加 --ignore-missing，全程无需安装 Go）。
-7. 依次运行 pnpm run build:web、pnpm run typecheck、pnpm test（全绿后才发布）→ pnpm run deploy。
+6. 按我选择的托管方式准备 Agent 二进制（同源托管优先运行 `pnpm run upgrade -- --skip-git` 自动拉取并校验 4 平台静态二进制；若手工拉取，则从 https://github.com/yfladgit/QuietPulse/releases/latest/download/ 下载 qp-agent-linux-amd64、qp-agent-linux-arm64、SHA256SUMS.txt — 如需 FreeBSD 一并下载 freebsd 产物 — 放入 worker/public/releases/ 并按文件名校验 SHA-256，使用 sha256sum 校验部分文件需加 --ignore-missing，全程无需安装 Go）。
+7. 若未使用 upgrade 助手直接发版，则依次运行 pnpm run build:web、pnpm run typecheck、pnpm test（全部 36 项测试全绿后才发布）→ pnpm run deploy。
 
 ### 阶段 4：线上 6 项实测验收与交付卡片
 用 curl 对我的生产域名逐一验证并汇报结果：
 1. GET / 返回 HTTP 200 且响应头含 X-Frame-Options: DENY 与 script-src 'self' CSP
 2. GET /api/v1/auth/check 返回 password_configured: true 且 default_dev_password: false
-3. 未登录 GET /api/v1/overview 返回 HTTP 401（零 D1 读）
+3. 未登录 GET /api/v1/overview 与 GET /api/v1/system/update-check 均返回 HTTP 401（零 D1 读）
 4. HEAD /install-agent.sh 返回 HTTP 200 且含 Cache-Control: no-store
-5. 二进制源可达（同源模式下 GET /releases/SHA256SUMS.txt 返回 HTTP 200；直连模式下核对 install-agent.sh 中 RELEASE_BASE 正确）
+5. 二进制源可达（同源模式下 GET /releases/SHA256SUMS.txt 返回 HTTP 200 且列出对应平台 64 位 SHA-256 哈希；直连模式下核对 install-agent.sh 中 RELEASE_BASE 正确）
 6. GET /theme-init.js 返回 HTTP 200
 
-全部通过后，请输出一份简洁的《QuietPulse 生产交付卡片》，包含我的面板地址、配置告警通道指引，以及点击「⚡ 单次自动接入」接入首台 Linux VPS 的 3 步说明。
+全部通过后，请输出一份简洁的《QuietPulse 生产交付卡片》，包含我的面板地址、配置告警通道指引、绑定硬件 Passkey 入口，以及点击「⚡ 单次自动接入」接入首台 Linux / OpenWrt / FreeBSD 主机的 3 步说明。
 ```

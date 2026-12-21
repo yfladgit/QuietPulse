@@ -19,7 +19,7 @@
 - **天生零远控、零入站端口、零主动拨测**：无 WebSSH、无远程命令下发、无自动更新、无 Ping/TCP 延迟拨测、无第三方 IP 地理查询（由 Cloudflare 边缘 `request.cf` 原生判别国内外与推荐离线防抖阈值）；每台服务器独立上报 `Token`（D1 仅存 SHA-256 哈希）；纯 POSIX `/bin/sh` 安装脚本自动兼容 `curl / wget / fetch` 并强制校验 ELF 魔数、架构 `e_machine` 与 SHA-256，全覆盖 **systemd（自动识别无 `CAP_SYS_ADMIN` 的非特权 LXC/Podman 容器，零 `226/NAMESPACE` 报错）、OpenRC（Alpine Linux）、procd（OpenWrt / ImmortalWrt 软路由）与 FreeBSD `rc.d`**。
 - **精准月流量续算、深度 `/proc` 只读透视与 FinOps 成本汇总**：自动排除 `lo / docker* / veth* / tun* / wg*` 及 Linux sysfs 任意自定义命名的网桥、TUN/TAP、WireGuard、VXLAN、MACVLAN、VLAN 虚拟接口；支持单节点 **1000 进制 (GB) / 1024 进制 (GiB)**（总览与详情图表全链路统一）、**自定义账单重置时区（调整重置日/时区自动从历史增量精确回溯重算）**、**中转/落地排除总流量池** 与 **离线汇率 FinOps 多币种月均/年总成本折算**；只读采集 `CPU Steal %`、容器 `--cgroup-cpu` 真实 CPU/内存配额、**内核/cgroup `oom_kill` 杀进程边沿告警**、**双栈 IPv4+IPv6 TCP `inuse/tw` 连接数** 与 **多磁盘挂载点（`QP_DISK_PATH=/,/data` 按设备号去重）**；60s 采样下免费版 10 万行/天 D1 写额度稳定承载 **20+ 台节点**。
 - **全场景零依赖推送、维护静音窗口与每周健康周报**：支持 **Cloudflare 原生 `send_email` / Resend / Brevo**，以及 **企业微信、Telegram、Bark (iOS 强提醒)、飞书/Lark (支持加签)、钉钉 (支持加签)、Discord、Ntfy** 多通道并行推送（面板 AES-256-GCM 加密金库 + 只写不回显 + 防 SSRF 校验）；支持 **节点维护静音窗口（1h / 6h / 24h，期间数据与计费 100% 照常入库，静音到期若仍异常自动补发告警）**、**每周健康与续费摘要周报**，并将离线防抖冷却与通道重试退避完全解耦，确保流量/磁盘/OOM 等独立告警零延迟触发。
-- **现代原生 Web / PWA 双语面板、WebAuthn 免密解锁与脱敏备份迁移**：零框架、零运行时第三方依赖，内置 **原生 WebAuthn / Passkey 硬件免密解锁（基于 Cloudflare Web Crypto 校验 Touch ID / Face ID / Windows Hello / YubiKey）**、**中 / 英双语界面与中英双语告警模板切换**、**PWA 主屏独立窗口安装（无缓存型 Service Worker，确保监控数据实时鲜活）**、严格 `script-src 'self'` CSP、防爆破登录限流、同源 CSRF 防护、原生 `<dialog>`、`light-dark()` 主题切换、手写交互式 SVG 双曲线、指针/键盘双模 FLIP 卡片排序、**`pnpm run upgrade` 一键版本升级助手** 与 **一键脱敏 JSON 配置导入/导出**（绝不导出 Token 或密钥密文）。
+- **现代原生 Web / PWA 双语面板、WebAuthn 免密解锁与脱敏备份迁移**：零框架、零运行时第三方依赖，内置 **原生 WebAuthn / Passkey 硬件免密解锁（基于 Cloudflare Web Crypto 校验 Touch ID / Face ID / Windows Hello / YubiKey）**、**中 / 英双语界面与中英双语告警模板切换**、**PWA 主屏独立窗口安装（无缓存型 Service Worker，确保监控数据实时鲜活）**、严格 `script-src 'self'` CSP、防爆破登录限流、同源 CSRF 防护、原生 `<dialog>`、`light-dark()` 主题切换、手写交互式 SVG 双曲线、指针/键盘双模 FLIP 卡片排序、**`pnpm run upgrade` 一键版本升级助手**、**隐私优先边缘版本检测**（仅在面板手动点击或用户显式开启周报附带检测时，由 Cloudflare 边缘匿名查询 GitHub Releases，零浏览器外连、零 Agent 自动更新，支持 `UPDATE_CHECK_ENABLED=false` 全局关闭）与 **一键脱敏 JSON 配置导入/导出**（绝不导出 Token 或密钥密文）。
 
 ## 设计哲学与适用边界（坚持做什么 / 刻意不做什么）
 
@@ -34,7 +34,7 @@
 
 ## 快速理解：为什么部署会用到 Node.js / pnpm？如何选最省心的部署方式？
 
-GitHub 仓库里存放的是 TypeScript 源码与 7 份 D1 SQL 建表图纸；**Node.js + pnpm + Wrangler 仅在「构建与部署那一分钟」作为一次性打包施工工具使用**，上线后彻底脱离你的电脑，Cloudflare 免费套餐 7×24 独立运行（全程无需安装 Go）。后续版本迭代只需在 `worker/` 目录执行一条 `pnpm run upgrade`，即可自动完成远程 D1 增量迁移、预编译双架构 Agent SHA-256 校验下载、全量自测与 Worker 部署。
+GitHub 仓库里存放的是 TypeScript 源码与 7 份 D1 SQL 建表图纸；**Node.js + pnpm + Wrangler 仅在「构建与部署那一分钟」作为一次性打包施工工具使用**，上线后彻底脱离你的电脑，Cloudflare 免费套餐 7×24 独立运行（全程无需安装 Go）。后续版本迭代只需在 `worker/` 目录执行一条 `pnpm run upgrade`，即可自动完成远程 D1 增量迁移、预编译 4 平台（Linux/FreeBSD × amd64/arm64）Agent SHA-256 校验下载、全量自测与 Worker 部署。
 
 ![QuietPulse 部署流水线示意图：从源码到 Cloudflare 上线的 3 种方式](docs/assets/deploy-workflow.png)
 

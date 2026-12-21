@@ -34,7 +34,7 @@ A **Zero-RCE, Zero-Inbound-Port** private server telemetry & billing monitor bui
    - Panel **AES-256-GCM** write-only encrypted vault + strict anti-SSRF validation, **Maintenance Mute Windows** (`1h / 6h / 24h` — mutes external pushes while keeping telemetry & billing 100% active), **Weekly Health & Renewal Digest**, and bilingual (`zh / en`) push templates.
 5. **Passwordless WebAuthn / Passkey + Bilingual Native Web / PWA + 1-Command Upgrade**
    - Native edge **WebAuthn / Passkey** verification (Touch ID, Face ID, Windows Hello, YubiKey via Web Crypto ES256 P-256 & Ed25519 — zero npm runtime packages).
-   - Instant `zh / en` UI toggle, `light-dark()` theme engine, installable **PWA** (without caching Service Workers so telemetry is always live), `pnpm run upgrade` helper, and sanitized JSON config backup/restore.
+   - Instant `zh / en` UI toggle, `light-dark()` theme engine, installable **PWA** (without caching Service Workers so telemetry is always live), `pnpm run upgrade` helper, **privacy-first edge release check** (on-demand or opt-in weekly digest check via Cloudflare edge only — zero browser external fetch, zero GitHub API rate-limit issues, disable anytime via `UPDATE_CHECK_ENABLED=false`), and sanitized JSON config backup/restore.
 
 ---
 

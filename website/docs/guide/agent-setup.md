@@ -44,7 +44,7 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --upgrade-
 
 ## 4. 全平台自适应（systemd / LXC / Alpine / OpenWrt / FreeBSD）
 
-`v1.4.0` 纯 POSIX `/bin/sh` 安装脚本自动检测操作系统、init 管理器与内核权限，彻底告别容器与精简固件报错：
+`v1.4.2` 纯 POSIX `/bin/sh` 安装脚本自动检测操作系统、init 管理器与内核权限，彻底告别容器与精简固件报错：
 
 - **systemd 完整沙箱（KVM / 物理机）**：检测到 `CAP_SYS_ADMIN` 时启用完整只读隔离（`ProtectSystem=strict`、`PrivateDevices=yes`、`CapabilityBoundingSet=`、`MemoryMax=32M`、`CPUQuota=5%`）。
 - **非特权 LXC / Podman 容器**：读取 `/proc/self/status` `CapEff` 自动识别无 `CAP_SYS_ADMIN`，降级为兼容安全单元（规避 `226/NAMESPACE` 与 `217/USER` 失败），仍保留 `User=qpagent`、`NoNewPrivileges=yes` 与 `MemoryMax=32M` 限制。
@@ -70,7 +70,7 @@ sudo systemctl restart qp-agent.service
 # Alpine OpenRC 使用: sudo rc-service qp-agent restart
 ```
 
-3. **独立上报域名与协议栈锁定**：在面板「系统设置」填写「自定义 Agent 上报域名（`customReportOrigin`）」可让国内备用上报域名与面板访问域名解耦；需要强制走 IPv4 或 IPv6 时传入 `--ip-family v4` / `--ip-family v6`。
+3. **独立上报域名与协议栈锁定**：在面板 **「节点接入与告警配置 → 告警通知通道」** 填写「自定义 Agent 上报基址（`customReportOrigin`）」可让国内备用上报域名与面板访问域名解耦；需要强制走 IPv4 或 IPv6 时传入 `--ip-family v4` / `--ip-family v6`。
 
 ## 6. 安全轮换单机 Token
 

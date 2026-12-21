@@ -214,6 +214,7 @@ onBeforeUnmount(() => {
   <dialog
     ref="dialogRef"
     class="qp-zoom-dialog"
+    role="dialog"
     closedby="any"
     aria-labelledby="qp-zoom-caption"
     @close="handleDialogClose"

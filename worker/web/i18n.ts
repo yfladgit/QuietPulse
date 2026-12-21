@@ -437,4 +437,17 @@ export function applyStaticDomTranslations(loc: UiLocale = activeLocale): void {
     authLangBtn.textContent = loc === "en" ? "中文" : "EN";
     authLangBtn.title = loc === "en" ? "切换为简体中文界面" : "Switch UI to English";
   }
+  const logoutBtn = document.getElementById("btn-logout");
+  if (logoutBtn) {
+    logoutBtn.title = loc === "en" ? "Lock & sign out" : "锁定并退出登录";
+    logoutBtn.setAttribute("aria-label", loc === "en" ? "Sign out" : "退出登录");
+  }
+  const refreshBtn = document.getElementById("btn-refresh");
+  if (refreshBtn) {
+    refreshBtn.title = loc === "en" ? "Refresh now" : "立即手动刷新一次";
+  }
+  const dismissDevBtn = document.getElementById("btn-dismiss-dev-warn");
+  if (dismissDevBtn) {
+    dismissDevBtn.setAttribute("aria-label", loc === "en" ? "Dismiss notice" : "关闭提示");
+  }
 }

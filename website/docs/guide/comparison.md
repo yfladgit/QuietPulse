@@ -9,9 +9,9 @@
 ### QuietPulse 坚持做好的 5 件事
 1. **天生零远控（Zero-RCE）**：Go 静态 Agent 仅执行只读指标采集与单向出站上报，从架构根部隔离管理面板与宿主机执行权限。
 2. **零入站端口与低网络指纹**：不监听任何端口，不发 ICMP/TCP 延迟拨测，不外连第三方 GeoIP；每 60s 发起一次无 Keep-Alive 短连接 HTTPS POST，断网自动内存缓冲 2–3 小时并在恢复后无损补传。
-3. **宿主最小权限与广泛兼容**：专用无登录 `qpagent` + 32MB systemd 只读沙箱，自动适配无 `CAP_SYS_ADMIN` 的非特权 LXC/Podman 容器与 Alpine Linux OpenRC。
-4. **贴近真实账单的流量与异常治理**：单节点 `1000 GB` / `1024 GiB` 双进制、独立账单时区、中转/落地排除总流量池、自动排除虚拟网桥/WireGuard、`CPU Steal %` 超售观测与防挖矿持续高载告警。
-5. **Cloudflare 免费套餐长期稳跑**：纯复合主键 `WITHOUT ROWID` 极简 D1 表结构 + 未登录零 D1 读隔离，60s 采样下免费 10 万写/天可承载 20+ 节点，并支持一键脱敏 JSON 配置迁移。
+3. **宿主最小权限与跨平台兼容**：专用无登录 `qpagent` + 32MB systemd 只读沙箱，纯 POSIX `/bin/sh` 安装脚本全覆盖非特权 LXC/Podman、Alpine Linux OpenRC、OpenWrt `procd` 与 FreeBSD `rc.d`。
+4. **贴近真实账单的流量、OOM 与异常治理**：单节点 `1000 GB` / `1024 GiB` 双进制、独立账单时区历史回溯重算、中转/落地排除总流量池、自动排除虚拟网桥/WireGuard、`CPU Steal %` 超售观测、内核 OOM 杀进程边沿告警、双栈 TCP、多磁盘挂载点与 FinOps 多币种成本折算。
+5. **Cloudflare 免费套餐长期稳跑与隐私克制**：纯复合主键 `WITHOUT ROWID` 极简 D1 表结构 + 未登录零 D1 读隔离 + 原生 WebAuthn Passkey 免密解锁，60s 采样下免费 10 万写/天可承载 20+ 节点，并支持一键脱敏 JSON 配置迁移与零越权按需版本更新检查。
 
 ### QuietPulse 刻意不做的 4 件事（Explicit Non-Goals）
 1. **不提供 WebSSH / 远程命令执行 / 自动更新**：一旦引入下发通道，探针就从「观测器」变成了高危远控入口；任何需要远程终端管理的场景，建议搭配专业 SSH/堡垒机或全功能运维面板。
@@ -39,11 +39,11 @@
   - 你维护 5–25 台国内外混合 Linux VPS，重视节点纯净度与隐私隔离；
   - 你不希望为了监控几台机器而专门再去维护一台监控中心服务器；
   - 你经常遇到云商双向/单向、`1000`/`1024` 进制、不同时区重置日、Docker/WAF 网桥导致流量翻倍等痛点；
-  - 你希望在机器异常离线、流量逼近上限、临近续费或疑似被挖矿时，通过邮件 / 企微 / Telegram 第一时间收到去重告警。
+  - 你希望在机器异常离线、流量逼近上限、内核 OOM 杀进程、临近续费或疑似被挖矿时，通过邮件 / 企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy 第一时间收到去重告警。
 - **建议优先考虑其他架构**：
   - 你需要向公众展示带有三网 Ping/TCP 延迟曲线的公开探针页；
   - 你希望直接通过监控 Web 界面打开 WebSSH 或批量执行 Shell 任务。
 
 ::: tip 先试再定，零成本体验
-无需部署即可打开 [⚡ QuietPulse 零后端交互式静态 Demo](/demo/index.html){target="_blank" rel="noopener"} 实测真实看板交互与 90 天双曲线；确认契合后再用 [🤖 AI Agent 一键自动部署](/guide/ai-deploy) 5 分钟完成上线。
+无需部署即可打开 [⚡ QuietPulse 零后端交互式静态 Demo](../demo/index.html){target="_blank" rel="noopener"} 实测真实看板交互与 90 天双曲线；确认契合后再用 [🤖 AI Agent 一键自动部署](/guide/ai-deploy) 5 分钟完成上线。
 :::

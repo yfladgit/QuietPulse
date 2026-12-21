@@ -25,6 +25,22 @@
     // Ignore storage/URL restrictions
   }
 
+  let langObserverSynced = false;
+  function isEnUiActive() {
+    try {
+      if (langObserverSynced) {
+        return (document.documentElement.lang || "").toLowerCase().startsWith("en");
+      }
+      const p = new URLSearchParams(window.location.search);
+      const q = (p.get("lang") || "").toLowerCase();
+      if (q.startsWith("en")) return true;
+      if (q.startsWith("zh")) return false;
+      return localStorage.getItem("qp-ui-lang") === "en";
+    } catch {
+      return false;
+    }
+  }
+
   function nowSec() {
     return Math.floor(Date.now() / 1000);
   }
@@ -1186,6 +1202,7 @@
     }
 
     if (path === "/api/v1/system/update-check" && method === "GET") {
+      const en = isEnUiActive();
       return jsonResponse({
         ok: true,
         enabled: true,
@@ -1201,7 +1218,9 @@
         release_url: `https://github.com/yfladgit/QuietPulse/releases/tag/v${WORKER_VERSION}`,
         release_name: `v${WORKER_VERSION}`,
         summary_lines: [
-          "零后端演示模式：正式部署后点击将由 Cloudflare 边缘匿名查询 GitHub Releases 最新稳定版（零浏览器外连、零 D1 消耗）",
+          en
+            ? "Zero-backend demo mode: on a real deployment, this button checks GitHub Releases anonymously from the Cloudflare edge (zero browser external requests, zero D1 reads)."
+            : "零后端演示模式：正式部署后点击将由 Cloudflare 边缘匿名查询 GitHub Releases 最新稳定版（零浏览器外连、零 D1 消耗）",
         ],
         checked_at: t,
         cached: false,
@@ -1544,10 +1563,25 @@
 
   // Mount non-intrusive Demo ribbon and Lock Screen hint once DOM is ready
   function mountDemoChrome() {
-    if (!document.querySelector(".qp-demo-ribbon")) {
+    const isEmbedded = (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
+
+    let ribbonEl = document.querySelector(".qp-demo-ribbon");
+    let badgeTextNode = null;
+    let descEl = null;
+    let resetBtn = null;
+    let backLink = null;
+    let resetFlashTimer = 0;
+
+    if (!ribbonEl) {
       const ribbon = document.createElement("aside");
       ribbon.className = "qp-demo-ribbon";
-      ribbon.setAttribute("aria-label", "交互式静态演示说明");
+      ribbonEl = ribbon;
 
       const inner = document.createElement("div");
       inner.className = "qp-demo-ribbon-inner";
@@ -1555,73 +1589,47 @@
       const left = document.createElement("div");
       left.className = "qp-demo-ribbon-left";
 
-      const isEnDemo = (() => {
-        try {
-          const p = new URLSearchParams(window.location.search);
-          if ((p.get("lang") || "").toLowerCase().startsWith("en")) return true;
-          return localStorage.getItem("qp-ui-lang") === "en";
-        } catch {
-          return false;
-        }
-      })();
-
       const badge = document.createElement("span");
       badge.className = "qp-demo-badge";
       const dot = document.createElement("span");
       dot.className = "qp-demo-dot";
       dot.setAttribute("aria-hidden", "true");
       badge.appendChild(dot);
-      badge.appendChild(
-        document.createTextNode(
-          isEnDemo ? "Zero-Backend Interactive Demo · v1.4.2" : "零后端交互式演示 · v1.4.2"
-        )
-      );
+      badgeTextNode = document.createTextNode("");
+      badge.appendChild(badgeTextNode);
 
-      const desc = document.createElement("span");
-      desc.className = "qp-demo-desc";
-      desc.textContent = isEnDemo
-        ? "In-browser simulation of 6 nodes & 90d telemetry: switch zh/en, light/dark, charts, drag-reorder & backup"
-        : "纯浏览器内存模拟 6 节点 90 天数据：可自由体验中英切换、切主题、点卡片看双曲线、拖拽排序、编辑与脱敏备份";
+      descEl = document.createElement("span");
+      descEl.className = "qp-demo-desc";
 
       left.appendChild(badge);
-      left.appendChild(desc);
+      left.appendChild(descEl);
 
       const actions = document.createElement("div");
       actions.className = "qp-demo-ribbon-actions";
 
-      const resetBtn = document.createElement("button");
+      resetBtn = document.createElement("button");
       resetBtn.type = "button";
       resetBtn.className = "qp-demo-action";
-      const resetOrigTxt = isEnDemo ? "Reset Demo" : "重置演示数据";
-      resetBtn.textContent = resetOrigTxt;
       resetBtn.addEventListener("click", () => {
         state = createInitialState();
         const refreshBtn = document.getElementById("btn-refresh");
         if (refreshBtn) refreshBtn.click();
-        resetBtn.textContent = isEnDemo ? "✓ Reset" : "✓ 已重置";
-        window.setTimeout(() => {
-          resetBtn.textContent = resetOrigTxt;
+        const enNow = isEnUiActive();
+        resetBtn.textContent = enNow ? "✓ Reset" : "✓ 已重置";
+        if (resetFlashTimer) window.clearTimeout(resetFlashTimer);
+        resetFlashTimer = window.setTimeout(() => {
+          resetFlashTimer = 0;
+          resetBtn.textContent = isEnUiActive() ? "Reset Demo" : "重置演示数据";
         }, 1400);
       });
 
-      const isEmbedded = (() => {
-        try {
-          return window.self !== window.top;
-        } catch {
-          return true;
-        }
-      })();
-
-      const backLink = document.createElement("a");
+      backLink = document.createElement("a");
       backLink.className = "qp-demo-action qp-demo-action-primary";
       if (isEmbedded) {
-        backLink.href = window.location.href;
         backLink.target = "_blank";
         backLink.rel = "noopener";
-        backLink.textContent = isEnDemo ? "Open Fullscreen ↗" : "全屏打开 Demo ↗";
       } else {
         backLink.href = "../";
-        backLink.textContent = isEnDemo ? "← Back to Docs" : "← 返回官网与文档";
       }
 
       actions.appendChild(resetBtn);
@@ -1634,20 +1642,79 @@
       document.body.insertBefore(ribbon, document.body.firstChild);
     }
 
+    let authNoteStrong = null;
+    let authNoteText = null;
     const authCard = document.querySelector(".qp-auth-card");
     if (authCard && !authCard.querySelector(".qp-demo-auth-note")) {
       const note = document.createElement("div");
       note.className = "qp-demo-auth-note";
-      const strong = document.createElement("strong");
-      strong.textContent = "演示模式提示：";
-      note.appendChild(strong);
-      note.appendChild(document.createTextNode("当前为纯静态演示，输入任意口令（如 quietpulse-demo）即可重新解锁看板。"));
+      authNoteStrong = document.createElement("strong");
+      authNoteText = document.createTextNode("");
+      note.appendChild(authNoteStrong);
+      note.appendChild(authNoteText);
       const foot = authCard.querySelector(".qp-auth-foot");
       if (foot) {
         authCard.insertBefore(note, foot);
       } else {
         authCard.appendChild(note);
       }
+    }
+
+    function syncDemoChromeLang() {
+      const en = isEnUiActive();
+      if (ribbonEl) {
+        ribbonEl.setAttribute(
+          "aria-label",
+          en ? "Interactive static demo notice" : "交互式静态演示说明"
+        );
+      }
+      if (badgeTextNode) {
+        badgeTextNode.nodeValue = en
+          ? `Zero-Backend Interactive Demo · v${WORKER_VERSION}`
+          : `零后端交互式演示 · v${WORKER_VERSION}`;
+      }
+      if (descEl) {
+        descEl.textContent = en
+          ? "In-browser simulation of 6 nodes & 90d telemetry: switch zh/en, light/dark, charts, drag-reorder & backup"
+          : "纯浏览器内存模拟 6 节点 90 天数据：可自由体验中英切换、切主题、点卡片看双曲线、拖拽排序、编辑与脱敏备份";
+      }
+      if (resetBtn && !resetFlashTimer) {
+        resetBtn.textContent = en ? "Reset Demo" : "重置演示数据";
+      }
+      if (backLink) {
+        if (isEmbedded) {
+          try {
+            const fullUrl = new URL(window.location.href);
+            if (en) fullUrl.searchParams.set("lang", "en");
+            else fullUrl.searchParams.delete("lang");
+            backLink.href = fullUrl.toString();
+          } catch {
+            backLink.href = window.location.href;
+          }
+          backLink.textContent = en ? "Open Fullscreen ↗" : "全屏打开 Demo ↗";
+        } else {
+          backLink.textContent = en ? "← Back to Docs" : "← 返回官网与文档";
+        }
+      }
+      if (authNoteStrong && authNoteText) {
+        authNoteStrong.textContent = en ? "Demo Mode: " : "演示模式提示：";
+        authNoteText.nodeValue = en
+          ? "Static in-browser simulation — enter any password (e.g. quietpulse-demo) to unlock the dashboard."
+          : "当前为纯静态演示，输入任意口令（如 quietpulse-demo）即可重新解锁看板。";
+      }
+    }
+
+    syncDemoChromeLang();
+
+    if (typeof MutationObserver === "function") {
+      const langObserver = new MutationObserver(() => {
+        langObserverSynced = true;
+        syncDemoChromeLang();
+      });
+      langObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["lang"],
+      });
     }
   }
 

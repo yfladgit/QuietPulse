@@ -772,27 +772,29 @@ function renderServersView(): void {
 
       return `
         <tr class="clickable" data-detail-id="${esc(s.id)}">
-          <td data-label="${tr("服务器 / 区域", "Server / Region")}">
-            <strong>${esc(s.name)}</strong>
-            <span style="color: var(--fg-muted); font-size: 0.75rem;"> (${esc(s.region_code)}${s.region_label ? `·${esc(s.region_label)}` : ""}${s.mem_total_bytes > 0 ? ` · ${s.cpu_cores || 1}C/${fmtBytesCompact(s.mem_total_bytes)}` : ""})</span>
-            ${s.notes ? `<div class="qp-muted-xs" style="margin-top: 0.12rem;">${esc(s.notes)}</div>` : ""}
+          <td data-label="${tr("服务器 / 区域", "Server / Region")}" class="qp-td-lead">
+            <div class="qp-td-main">
+              <strong>${esc(s.name)}</strong>
+              <span style="color: var(--fg-muted); font-size: 0.75rem;"> (${esc(s.region_code)}${s.region_label ? `·${esc(s.region_label)}` : ""}${s.mem_total_bytes > 0 ? ` · ${s.cpu_cores || 1}C/${fmtBytesCompact(s.mem_total_bytes)}` : ""})</span>
+              ${s.notes ? `<div class="qp-muted-xs" style="margin-top: 0.12rem;">${esc(s.notes)}</div>` : ""}
+            </div>
           </td>
-          <td data-label="${tr("状态 / 心跳", "Status / Heartbeat")}" class="qp-mono">
+          <td data-label="${tr("状态 / 心跳", "Status / Heartbeat")}" class="qp-mono qp-nowrap-cell">
             <span style="color: ${isOff ? "var(--c-rose)" : isPending ? "var(--fg-muted)" : "var(--c-emerald)"}">
               ${isOff ? tr("✕ 离线", "✕ Offline") : isPending ? tr("○ 待上报", "○ Pending") : tr("● 在线", "● Online")}
             </span>
             <span style="color: var(--fg-muted)"> · ${fmtAgo(s.last_seen_at, serverTimeSec)}</span>
           </td>
-          <td data-label="CPU (Load)" class="num qp-mono">${isOff || isPending ? "—" : `${s.cpu_pct.toFixed(1)}% (${s.load_1.toFixed(2)})`}</td>
-          <td data-label="${tr("内存", "Memory")}" class="num qp-mono">${isOff || isPending ? "—" : `${memPct}%`}</td>
-          <td data-label="${tr("磁盘", "Disk")}" class="num qp-mono">${isOff || isPending ? "—" : `${diskPct}%`}</td>
-          <td data-label="${tr("近1m均速", "1m Avg Rate")}" class="num qp-mono">↓${isOff || isPending ? "0 B/s" : fmtRate(s.rx_rate_bps)} ↑${isOff || isPending ? "0 B/s" : fmtRate(s.tx_rate_bps)}</td>
-          <td data-label="${tr("月度计费流量", "Monthly Quota")}" class="qp-mono">
+          <td data-label="CPU (Load)" class="num qp-mono qp-nowrap-cell">${isOff || isPending ? "—" : `${s.cpu_pct.toFixed(1)}% (${s.load_1.toFixed(2)})`}</td>
+          <td data-label="${tr("内存", "Memory")}" class="num qp-mono qp-nowrap-cell">${isOff || isPending ? "—" : `${memPct}%`}</td>
+          <td data-label="${tr("磁盘", "Disk")}" class="num qp-mono qp-nowrap-cell">${isOff || isPending ? "—" : `${diskPct}%`}</td>
+          <td data-label="${tr("近1m均速", "1m Avg Rate")}" class="num qp-mono qp-rate-cell">↓${isOff || isPending ? "0 B/s" : fmtRate(s.rx_rate_bps)} ↑${isOff || isPending ? "0 B/s" : fmtRate(s.tx_rate_bps)}</td>
+          <td data-label="${tr("月度计费流量", "Monthly Quota")}" class="qp-mono qp-nowrap-cell">
             <span style="color: ${s.traffic_pct >= 80 ? "var(--c-amber)" : "var(--fg)"}">
               ${fmtGB(s.cycle_billable_bytes, s.traffic_unit_base)} / ${s.monthly_quota_gb} ${trafficUnitLabel(s.traffic_unit_base)} (${s.traffic_pct}%)
             </span>
           </td>
-          <td data-label="${tr("续费到期", "Expiry")}" class="num qp-mono" style="${s.days_until_expiry !== null && s.days_until_expiry <= 7 ? "color: var(--c-amber); font-weight: 700;" : ""}">${expStr}</td>
+          <td data-label="${tr("续费到期", "Expiry")}" class="num qp-mono qp-nowrap-cell" style="${s.days_until_expiry !== null && s.days_until_expiry <= 7 ? "color: var(--c-amber); font-weight: 700;" : ""}">${expStr}</td>
           <td data-label="${tr("操作", "Actions")}" class="num">
             <div class="qp-table-actions">
               <button type="button" class="qp-mini-action" data-edit-id="${esc(s.id)}" aria-label="${tr(`配置 ${esc(s.name)}`, `Edit ${esc(s.name)}`)}">${tr("配置", "Edit")}</button>
@@ -1193,7 +1195,7 @@ async function loadAndRenderEvents(): Promise<void> {
             <td data-label="${tr("事件类别", "Category")}" style="white-space: nowrap;">
               <span class="qp-tag" style="color: ${sevColor}; border-color: ${sevColor};">${esc(e.title)}</span>
             </td>
-            <td data-label="${tr("事件详情", "Details")}" style="color: var(--fg-muted);">${esc(e.detail)}</td>
+            <td data-label="${tr("事件详情", "Details")}" class="qp-event-detail-cell" style="color: var(--fg-muted);">${esc(e.detail)}</td>
             <td data-label="${tr("告警投递", "Delivery")}" class="num qp-mono" style="white-space: nowrap;">${mailText}</td>
           </tr>
         `;
@@ -2307,6 +2309,7 @@ function switchTab(
   tab: "overview" | "events" | "manage",
   manageSubtab?: "nodes" | "notify" | "system"
 ): void {
+  const changed = activeTab !== tab;
   activeTab = tab;
   document.querySelectorAll<HTMLButtonElement>('[role="tab"][data-tab]').forEach((btn) => {
     const sel = btn.dataset.tab === tab;
@@ -2315,6 +2318,10 @@ function switchTab(
   $("panel-overview").hidden = tab !== "overview";
   $("panel-events").hidden = tab !== "events";
   $("panel-manage").hidden = tab !== "manage";
+
+  if (changed && window.scrollY > 80) {
+    window.scrollTo(0, 0);
+  }
 
   if (tab === "events") void loadAndRenderEvents();
   if (tab === "manage") {
