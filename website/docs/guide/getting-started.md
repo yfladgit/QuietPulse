@@ -1,6 +1,6 @@
 # 图解从 0 到 1 免费部署指南
 
-> **适用版本**：QuietPulse Worker `v1.4.0`（D1 Migrations `0001`–`0007`） / Go Agent `v1.4.0`
+> **适用版本**：QuietPulse Worker `v1.4.1`（D1 Migrations `0001`–`0007`） / Go Agent `v1.4.1`
 
 ## 先搞懂一件事：为什么不能直接把 GitHub 源码上传到 Cloudflare？
 

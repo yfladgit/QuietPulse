@@ -28,7 +28,7 @@ sudo ls -la /etc/quietpulse/agent.env
 
 ### ⑤ 月流量统计翻倍或异常暴涨
 在节点详情弹窗查看 **「采集网卡」**：
-1. 若运行旧版 Agent 混入了自定义网桥/WAF/WireGuard 接口，执行 `--upgrade-only` 升至 `v1.3.0` 自动通过 Linux sysfs 排除。
+1. 若运行旧版 Agent 混入了自定义网桥/WAF/WireGuard 接口，执行 `--upgrade-only` 升至 `v1.4.1` 自动通过 Linux sysfs 排除。
 2. 若主机有双物理网卡只想采公网口，在 `/etc/quietpulse/agent.env` 设置 `QP_IFACE=eth0` 后重启，并在面板「校准当前已用流量」对齐一次。
 
 ### ⑥ 修改重置日或校准已用流量后数值异常
@@ -114,8 +114,8 @@ FROM events ORDER BY ts DESC LIMIT 20;
 
 | 路径 | 方法 | 鉴权方式 | 用途 |
 | :--- | :--- | :--- | :--- |
-| `/install-agent.sh` | `GET` / `HEAD` | 公开 | 动态生成 Linux 安装/升级脚本 |
-| `/releases/*` | `GET` | 公开静态资产 | 托管双架构静态二进制与 `SHA256SUMS.txt` |
+| `/install-agent.sh` | `GET` / `HEAD` | 公开 | 动态生成 Linux / OpenWrt / FreeBSD 安装与升级脚本 |
+| `/releases/*` | `GET` | 公开静态资产 | 托管 4 平台静态二进制（Linux/FreeBSD × `amd64`/`arm64`）与 `SHA256SUMS.txt` |
 | `/api/v1/report` | `POST` | `Bearer <节点Token>` | Agent 60s 心跳与断网批量补传 |
 | `/api/v1/enroll` | `POST` | `Bearer <qpe_单次码>` | 单次自动注册建档（原子销毁） |
 | `/api/v1/auth/check` | `GET` | 公开（零 D1 读） | 登录态与密码配置状态检查 |

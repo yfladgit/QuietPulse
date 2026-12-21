@@ -15,8 +15,8 @@ body:
       options:
         - "Cloudflare Worker 后端 / D1 计费与告警 (worker/src)"
         - "Web 管理看板 UI (worker/web)"
-        - "Linux 只读 Agent (agent/)"
-        - "安装/升级脚本 (install-agent.sh — systemd / LXC / OpenRC)"
+        - "Linux / OpenWrt / FreeBSD 只读 Agent (agent/)"
+        - "安装/升级脚本 (install-agent.sh — systemd / LXC / OpenRC / procd / FreeBSD)"
         - "官网文档 / 在线 Demo / AI 一键部署 (website/)"
     validations:
       required: true
@@ -25,8 +25,8 @@ body:
     id: version
     attributes:
       label: "版本号 (Worker / Agent Version)"
-      placeholder: "例如：v1.4.0"
-      value: "v1.4.0"
+      placeholder: "例如：v1.4.1"
+      value: "v1.4.1"
     validations:
       required: true
 

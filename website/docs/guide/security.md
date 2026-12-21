@@ -20,7 +20,7 @@ QuietPulse 专为私有及对网络指纹高度敏感的 Linux VPS 机群打造�
 ### ④ 宿主机最小权限沙箱
 - 专用无登录账号 `qpagent` 运行，`/etc/quietpulse/agent.env` 以原子方式写入并严格锁定 `0640 root:qpagent`。
 - **systemd**：`ProtectSystem=strict`、`CapabilityBoundingSet=`、`RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX`、`MemoryMax=32M`、`CPUQuota=5%`（非特权 LXC/Podman 容器自动降级规避 `226/NAMESPACE` 仍保留低权与内存硬上限）。
-- **OpenRC（Alpine）**：采用逐行白名单读取 `QP_*` 键值，杜绝 Shell `source` 注入风险。
+- **OpenRC（Alpine）/ procd（OpenWrt）/ FreeBSD `rc.d`**：纯 POSIX `/bin/sh` 服务管理，采用逐行白名单读取 `QP_*` 键值，杜绝 Shell `source` 注入风险。
 
 ### ⑤ Fail-Closed 安装校验
 - `install-agent.sh` 在替换 `/usr/local/bin/qp-agent` 前，强制校验 `\x7fELF` 魔数、64 位类别、`e_machine` 架构字节（`amd64` / `arm64`）及 `SHA256SUMS.txt` 完整摘要（离线 `--binary` 模式同样强校验）。
@@ -64,7 +64,7 @@ QuietPulse 专为私有及对网络指纹高度敏感的 Linux VPS 机群打造�
 - [ ] `worker/wrangler.jsonc` 中 `workers_dev` 保持 `false`
 - [ ] 已配置高强度 `ADMIN_PASSWORD` 与 256-bit 随机 `SESSION_SECRET`
 - [ ] `worker/web/_headers` 已随 `pnpm run deploy` 一并发布（确认响应头含严格 CSP）
-- [ ] （可选）在 Cloudflare 免费版 WAF 为 `/api/v1/auth/login` 与 `/api/v1/enroll` 增加单 IP 速率限制规则
+- [ ] （可选）在 Cloudflare 免费版 WAF 为 `/api/v1/auth/login`、`/api/v1/auth/passkey/login-options` 与 `/api/v1/enroll` 增加单 IP 速率限制规则
 - [ ] 定期通过面板导出脱敏 JSON 备份或 `wrangler d1 export` 保存加密离线快照
 
 ## 5. 安全漏洞披露
