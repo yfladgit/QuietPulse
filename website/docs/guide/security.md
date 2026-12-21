@@ -32,6 +32,7 @@ QuietPulse 专为私有及对网络指纹高度敏感的 Linux VPS 机群打造�
 - **内存态防爆破与挑战限流**：口令登录失败限流与 Passkey 登录挑战签发限流均运行于 Worker Isolate 内存（支持 `IPv4:port`、`[IPv6]:port` 与 IPv6 `/64` 归一化），零 D1 写放大。
 - **原生 WebAuthn / Passkey 硬件免密解锁**：基于 Cloudflare Web Crypto API 零依赖实现 ES256 (P-256) 与 Ed25519 公钥校验，注册/登录挑战经 D1 `DELETE ... RETURNING` 原子一次性消费，支持 `signCount` 克隆检测并强制同源 `Origin` 校验。
 - **严格包体上限与 CSRF 防护**：所有上报、接入、管理与备份导入接口均强制 `readBoundedJson`（`32 KiB`–`256 KiB`，超限返回 `413`）；写操作强制校验同源 `Origin` 与 `Sec-Fetch-Site`；前端静态资源携带严格 `script-src 'self'` CSP 与 `X-Frame-Options: DENY`。
+- **隐私优先的版本检查（只读、零越权）**：面板「检查新版本」与默认关闭的周报版本提醒仅通过 Cloudflare Worker 边缘匿名访问 GitHub Releases 稳定版接口（不携带域名/节点数、不放宽浏览器 `connect-src 'self'`、10 分钟 Isolate 内存缓存零 D1 消耗、绝不自动执行升级），并支持通过 `UPDATE_CHECK_ENABLED=false` 彻底关闭。
 
 ---
 

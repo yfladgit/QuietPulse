@@ -55,6 +55,10 @@ export interface Env {
 
   // Optional GitHub release base URL for binary download in install-agent.sh
   AGENT_RELEASE_BASE_URL?: string;
+
+  // Optional privacy/fork controls for on-demand & opt-in weekly upstream release checks
+  UPDATE_CHECK_ENABLED?: string; // default enabled; set "false" to disable all GitHub checks
+  UPDATE_CHECK_REPO?: string; // default "yfladgit/QuietPulse" (validated owner/repo)
 }
 
 export interface ServerRow {

@@ -2635,6 +2635,111 @@ dialog.qp-dialog[open][data-closing] {
   color: var(--fg);
 }
 
+.qp-field-indent {
+  padding-inline-start: 1.45rem;
+}
+
+.qp-project-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.76rem;
+}
+
+.qp-project-links a {
+  color: var(--c-cyan);
+  text-decoration: none;
+}
+
+.qp-project-links a:hover,
+.qp-project-links a:focus-visible {
+  text-decoration: underline;
+}
+
+.qp-update-panel {
+  margin-block-start: 0.75rem;
+  padding: 0.72rem 0.85rem;
+  border-radius: 0.7rem;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  font-size: 0.76rem;
+}
+
+.qp-update-panel[hidden] {
+  display: none;
+}
+
+.qp-update-panel.is-available {
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.qp-update-panel.is-error {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.qp-update-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.qp-update-title {
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.qp-update-panel.is-available .qp-update-title {
+  color: var(--c-emerald);
+}
+
+.qp-update-panel.is-error .qp-update-title {
+  color: var(--c-amber);
+}
+
+.qp-update-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--fg-muted);
+  font-size: 0.72rem;
+}
+
+.qp-update-meta a {
+  color: var(--c-cyan);
+  text-decoration: none;
+}
+
+.qp-update-meta a:hover,
+.qp-update-meta a:focus-visible {
+  text-decoration: underline;
+}
+
+.qp-update-notes {
+  margin: 0;
+  padding-inline-start: 1.05rem;
+  color: var(--fg-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  font-size: 0.72rem;
+  line-height: 1.45;
+}
+
+.qp-update-cmds {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-block-start: 0.2rem;
+  border-top: 1px dashed var(--border);
+}
+
 .qp-renew-pills {
   display: inline-flex;
   align-items: center;

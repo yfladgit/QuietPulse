@@ -20,6 +20,7 @@ import {
   handleRotateToken,
   handleSendDigestNow,
   handleServerHistory,
+  handleSystemUpdateCheck,
   handleTestNotify,
   handleUpdateServer,
 } from "./api";
@@ -215,6 +216,9 @@ export default {
         if (pathname === "/api/v1/cron/run" && method === "POST") {
           const res = await runScheduledTasks(env);
           return withSecurityHeaders(Response.json({ ok: true, ...res }), true);
+        }
+        if (pathname === "/api/v1/system/update-check" && method === "GET") {
+          return withSecurityHeaders(await handleSystemUpdateCheck(url, env), true);
         }
 
         const histMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)\/history$/.exec(pathname);

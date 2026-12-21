@@ -184,11 +184,20 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
   "btn-save-notify": { zh: "保存通知设置", en: "Save Settings" },
   "btn-test-notify": { zh: "发送测试通知", en: "Send Test Alert" },
   "btn-send-digest": { zh: "立即推送一份周报", en: "Send Weekly Digest Now" },
+  "lbl-weekly-digest-updates": {
+    zh: "周报顺带检测 GitHub 上游最新稳定版（默认关闭 · 仅随周报由 CF 边缘匿名查询，发现新稳定版才附带提醒）",
+    en: "Check upstream GitHub stable release in weekly digest (opt-in · anonymous edge query, alerts only on new release)",
+  },
   "cron-card-title": { zh: "边缘 Cron 巡检与归档健康度", en: "Edge Cron & Rollup Health" },
+  "dt-sys-project": { zh: "开源项目", en: "Open Source" },
+  "link-proj-github": { zh: "GitHub 仓库", en: "GitHub" },
+  "link-proj-releases": { zh: "更新日志", en: "Releases" },
+  "link-proj-docs": { zh: "运维文档", en: "Docs" },
   "btn-run-cron-manage": {
     zh: "立即执行一次巡检与小时归档",
     en: "Run Check & Hourly Rollup Now",
   },
+  "btn-check-update": { zh: "检查新版本", en: "Check Updates" },
   "cheatsheet-title": { zh: "通用 Agent 运维命令速查", en: "Fleet Agent CLI Cheatsheet" },
   "cheatsheet-upg-lbl": {
     zh: "无感原地升级（保留现有 Token 与优选 IP）",

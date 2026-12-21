@@ -24,6 +24,7 @@ await build({
     resolve(root, "src/ingest.ts"),
     resolve(root, "src/cron.ts"),
     resolve(root, "src/installer.ts"),
+    resolve(root, "src/updates.ts"),
     resolve(root, "web/format.ts"),
     resolve(root, "web/i18n.ts"),
   ],
@@ -45,6 +46,7 @@ const api = await import(pathToFileURL(join(tmp, "src/api.js")).href);
 const ingest = await import(pathToFileURL(join(tmp, "src/ingest.js")).href);
 const cron = await import(pathToFileURL(join(tmp, "src/cron.js")).href);
 const installer = await import(pathToFileURL(join(tmp, "src/installer.js")).href);
+const updates = await import(pathToFileURL(join(tmp, "src/updates.js")).href);
 const webFormat = await import(pathToFileURL(join(tmp, "web/format.js")).href);
 const upgradeHelper = await import(pathToFileURL(resolve(root, "scripts/upgrade.mjs")).href);
 
@@ -3647,4 +3649,212 @@ test("Zero-dependency WebAuthn / Passkey end-to-end registration, cryptographic 
   assert.equal(localhostRp.ok, true);
   assert.equal(localhostRp.rpId, "localhost");
 });
+
+test("Privacy-first upstream update check: SSRF-safe repo validation, anonymous edge proxy, Isolate cache, auth guard & opt-in weekly digest hook", async () => {
+  updates.resetUpdateCheckCache();
+
+  // 1. Env controls & repo validation (blocks path traversal / URL injection)
+  assert.equal(updates.isUpdateCheckEnabled({}), true);
+  assert.equal(updates.isUpdateCheckEnabled({ UPDATE_CHECK_ENABLED: "false" }), false);
+  assert.equal(updates.isUpdateCheckEnabled({ UPDATE_CHECK_ENABLED: "0" }), false);
+  assert.equal(updates.resolveUpstreamRepo({}), "yfladgit/QuietPulse");
+  assert.equal(updates.resolveUpstreamRepo({ UPDATE_CHECK_REPO: "acme/my-fork" }), "acme/my-fork");
+  assert.equal(updates.resolveUpstreamRepo({ UPDATE_CHECK_REPO: "evil.com/a/b" }), "yfladgit/QuietPulse");
+  assert.equal(updates.resolveUpstreamRepo({ UPDATE_CHECK_REPO: "../etc/passwd" }), "yfladgit/QuietPulse");
+  assert.equal(updates.isStableSemverTag("v1.5.0"), true);
+  assert.equal(updates.isStableSemverTag("v1.5.0-beta.1"), false);
+  assert.equal(updates.compareSemver("v1.5.0", "1.4.1"), 1);
+  assert.equal(updates.compareSemver("1.4.1", "v1.4.1"), 0);
+
+  // HTML/XSS stripping on untrusted release notes
+  const cleanLines = updates.sanitizeReleaseNotesSummary(
+    "## What's Changed\n- <script>alert(1)</script>**Passkey** hardening\n- Fix `upgrade.mjs`\nFull Changelog: https://example.com"
+  );
+  assert.equal(cleanLines.length, 2);
+  assert.ok(!cleanLines[0].includes("<script>"));
+  assert.ok(cleanLines[0].includes("Passkey hardening"));
+
+  // 2. Disabled via env -> strictly zero outbound fetch calls
+  let fetchCalls = 0;
+  const disabledRes = await updates.checkUpstreamRelease(
+    { UPDATE_CHECK_ENABLED: "false" },
+    {
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        throw new Error("must not fetch when disabled");
+      },
+    }
+  );
+  assert.equal(disabledRes.ok, true);
+  assert.equal(disabledRes.enabled, false);
+  assert.equal(fetchCalls, 0);
+
+  // 3. Stable newer release -> update_available=true, spoofed html_url rewritten to safe GitHub URL, 10m Isolate cache hit
+  let capturedUrl = "";
+  let capturedHeaders = null;
+  const mockFetchNewer = async (url, init) => {
+    fetchCalls += 1;
+    capturedUrl = String(url);
+    capturedHeaders = init?.headers || {};
+    return new Response(
+      JSON.stringify({
+        tag_name: "v9.9.9",
+        name: "QuietPulse v9.9.9",
+        draft: false,
+        prerelease: false,
+        published_at: "2026-12-30T12:00:00Z",
+        html_url: "https://evil.example/phish",
+        body: "## Highlights\n- <b>Zero-RCE</b> edge update check\n- Improved FinOps",
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+  const t0 = 1_800_000_000_000;
+  const fresh = await updates.checkUpstreamRelease({}, { fetchImpl: mockFetchNewer, nowMs: t0 });
+  assert.equal(fresh.ok, true);
+  assert.equal(fresh.update_available, true);
+  assert.equal(fresh.latest_version, "9.9.9");
+  assert.equal(fresh.cached, false);
+  assert.equal(capturedUrl, "https://api.github.com/repos/yfladgit/QuietPulse/releases/latest");
+  assert.equal(capturedHeaders["User-Agent"], "QuietPulse-UpdateCheck");
+  assert.equal(fresh.release_url, "https://github.com/yfladgit/QuietPulse/releases/tag/v9.9.9");
+  assert.ok(!fresh.summary_lines[0].includes("<b>"));
+  assert.equal(fetchCalls, 1);
+
+  const cachedRes = await updates.checkUpstreamRelease({}, { fetchImpl: mockFetchNewer, nowMs: t0 + 60_000 });
+  assert.equal(cachedRes.cached, true);
+  assert.equal(fetchCalls, 1);
+
+  // Prerelease tag is rejected
+  updates.resetUpdateCheckCache();
+  const preRes = await updates.checkUpstreamRelease(
+    {},
+    {
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ tag_name: "v9.9.9-rc.1", draft: false, prerelease: true }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        ),
+    }
+  );
+  assert.equal(preRes.ok, false);
+  assert.equal(preRes.update_available, false);
+
+  // 4. Router auth protection (401 with zero D1 reads) + settings project meta + backup roundtrip
+  const db = createTestD1();
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: "upd-test-password-2026",
+    SESSION_SECRET: "upd-session-secret-0123456789abcdef0123456789abcdef",
+    ALERT_EMAIL_PROVIDER: "console",
+    UPDATE_CHECK_ENABLED: "false",
+    UPDATE_CHECK_REPO: "acme/quietpulse-fork",
+  };
+  const unauthResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/system/update-check"),
+    env
+  );
+  assert.equal(unauthResp.status, 401);
+
+  const loginResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/login", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: JSON.stringify({ password: env.ADMIN_PASSWORD }),
+    }),
+    env
+  );
+  const cookie = (loginResp.headers.get("Set-Cookie") || "").split(";")[0];
+
+  const getSetResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/settings", { headers: { Cookie: cookie } }),
+    env
+  );
+  assert.equal(getSetResp.status, 200);
+  const setJson = await getSetResp.json();
+  assert.equal(setJson.project.update_check_enabled, false);
+  assert.equal(setJson.project.repo, "acme/quietpulse-fork");
+  assert.equal(setJson.notify.weeklyDigestCheckUpdates, false);
+
+  const authedUpdResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/system/update-check", { headers: { Cookie: cookie } }),
+    env
+  );
+  assert.equal(authedUpdResp.status, 200);
+  const authedUpd = await authedUpdResp.json();
+  assert.equal(authedUpd.enabled, false);
+
+  // Save weeklyDigestCheckUpdates=true and confirm backup export/import preserves it
+  const putResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      headers: { Cookie: cookie, Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        provider: "console",
+        enabled: true,
+        weeklyDigestEnabled: true,
+        weeklyDigestCheckUpdates: true,
+      }),
+    }),
+    env
+  );
+  assert.equal(putResp.status, 200);
+  const putJson = await putResp.json();
+  assert.equal(putJson.notify.weeklyDigestCheckUpdates, true);
+
+  const expResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/backup/export", { headers: { Cookie: cookie } }),
+    env
+  );
+  const expJson = await expResp.json();
+  assert.equal(expJson.notify.weeklyDigestCheckUpdates, true);
+
+  // 5. Weekly digest opt-in update check: zero GitHub fetch when disabled; appends notice when enabled
+  const origFetch = globalThis.fetch;
+  let globalGhCalls = 0;
+  try {
+    globalThis.fetch = async (url, init) => {
+      if (String(url).startsWith("https://api.github.com/")) {
+        globalGhCalls += 1;
+        return new Response(
+          JSON.stringify({
+            tag_name: "v9.9.9",
+            name: "v9.9.9",
+            draft: false,
+            prerelease: false,
+            published_at: "2026-12-30T00:00:00Z",
+            html_url: "https://github.com/yfladgit/QuietPulse/releases/tag/v9.9.9",
+            body: "- New release",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return origFetch(url, init);
+    };
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    await db
+      .prepare(
+        `INSERT INTO servers (id, name, region_code, token_hash, status, last_seen_at, created_at, updated_at)
+         VALUES ('upd-node', 'Upd-Node', 'JP', 'hash_upd_node', 'online', ?, ?, ?)`
+      )
+      .bind(nowSec - 20, nowSec - 3600, nowSec)
+      .run();
+
+    // Case A: UPDATE_CHECK_ENABLED="false" -> 0 GitHub calls even though weeklyDigestCheckUpdates=true
+    updates.resetUpdateCheckCache();
+    await cron.dispatchWeeklyHealthDigest(env, undefined, nowSec, true);
+    assert.equal(globalGhCalls, 0);
+
+    // Case B: enabled in env + opted in -> 1 anonymous GitHub call during weekly digest
+    updates.resetUpdateCheckCache();
+    const envEnabled = { ...env, UPDATE_CHECK_ENABLED: "true", UPDATE_CHECK_REPO: "yfladgit/QuietPulse" };
+    await cron.dispatchWeeklyHealthDigest(envEnabled, undefined, nowSec, true);
+    assert.equal(globalGhCalls, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+    updates.resetUpdateCheckCache();
+  }
+});
+
 

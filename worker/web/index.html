@@ -825,6 +825,10 @@
                     <input type="checkbox" id="cfg-weekly-digest" name="weeklyDigestEnabled" />
                     <span>每周一 09:00 (UTC+8) 自动推送「近 7 日真实采样可用率 + 流量池汇总 + 30 天内待续费清单」（复用每日 Cron 游标，零额外定时开销）</span>
                   </label>
+                  <label class="qp-field-inline qp-field-indent" id="wrap-weekly-digest-updates">
+                    <input type="checkbox" id="cfg-weekly-digest-updates" name="weeklyDigestCheckUpdates" />
+                    <span id="lbl-weekly-digest-updates">周报顺带检测 GitHub 上游最新稳定版（默认关闭 · 仅随周报由 CF 边缘匿名查询，发现新稳定版才附带提醒）</span>
+                  </label>
                 </div>
               </fieldset>
 
@@ -912,12 +916,26 @@
                 <dd id="sys-worker-ver" class="qp-mono">—</dd>
                 <dt>Agent 集群版本</dt>
                 <dd id="sys-agent-fleet-ver" class="qp-mono">—</dd>
+                <dt id="dt-sys-project">开源项目</dt>
+                <dd id="sys-project-links" class="qp-project-links">
+                  <a id="link-proj-github" href="https://github.com/yfladgit/QuietPulse" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
+                  <span aria-hidden="true">·</span>
+                  <a id="link-proj-releases" href="https://github.com/yfladgit/QuietPulse/releases" target="_blank" rel="noopener noreferrer">更新日志</a>
+                  <span aria-hidden="true">·</span>
+                  <a id="link-proj-docs" href="https://yfladgit.github.io/QuietPulse/" target="_blank" rel="noopener noreferrer">运维文档</a>
+                  <span aria-hidden="true">·</span>
+                  <span class="qp-mono">MIT</span>
+                </dd>
               </dl>
               <div class="qp-btn-row qp-system-actions">
                 <button type="button" id="btn-run-cron-manage" class="qp-btn qp-btn-ghost qp-btn-sm">
                   立即执行一次巡检与小时归档
                 </button>
+                <button type="button" id="btn-check-update" class="qp-btn qp-btn-ghost qp-btn-sm">
+                  检查新版本
+                </button>
               </div>
+              <div id="sys-update-panel" class="qp-update-panel" role="status" aria-live="polite" hidden></div>
             </div>
 
             <div class="qp-surface-card qp-guardrail-card">

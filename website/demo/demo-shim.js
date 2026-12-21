@@ -659,6 +659,7 @@
         discordEnabled: false,
         ntfyEnabled: false,
         weeklyDigestEnabled: true,
+        weeklyDigestCheckUpdates: false,
         tgChatId: "-1001987654321",
         tgApiBase: "",
         resourceAlertsEnabled: true,
@@ -1169,10 +1170,41 @@
       return jsonResponse({
         ok: true,
         worker_version: WORKER_VERSION,
+        project: {
+          update_check_enabled: true,
+          repo: "yfladgit/QuietPulse",
+          repo_url: "https://github.com/yfladgit/QuietPulse",
+          releases_url: "https://github.com/yfladgit/QuietPulse/releases",
+          docs_url: "https://yfladgit.github.io/QuietPulse/",
+          license: "MIT",
+        },
         notify: { ...state.notify },
         notify_status: { ready: true, issue: "" },
         bindings: { ...state.bindings },
         cron_health: { ...state.cronHealth },
+      });
+    }
+
+    if (path === "/api/v1/system/update-check" && method === "GET") {
+      return jsonResponse({
+        ok: true,
+        enabled: true,
+        repo: "yfladgit/QuietPulse",
+        repo_url: "https://github.com/yfladgit/QuietPulse",
+        releases_url: "https://github.com/yfladgit/QuietPulse/releases",
+        docs_url: "https://yfladgit.github.io/QuietPulse/",
+        current_version: WORKER_VERSION,
+        latest_version: WORKER_VERSION,
+        latest_tag: `v${WORKER_VERSION}`,
+        update_available: false,
+        published_at: new Date().toISOString(),
+        release_url: `https://github.com/yfladgit/QuietPulse/releases/tag/v${WORKER_VERSION}`,
+        release_name: `v${WORKER_VERSION}`,
+        summary_lines: [
+          "零后端演示模式：正式部署后点击将由 Cloudflare 边缘匿名查询 GitHub Releases 最新稳定版（零浏览器外连、零 D1 消耗）",
+        ],
+        checked_at: t,
+        cached: false,
       });
     }
 
@@ -1206,6 +1238,7 @@
         "discordEnabled",
         "ntfyEnabled",
         "weeklyDigestEnabled",
+        "weeklyDigestCheckUpdates",
         "tgChatId",
         "tgApiBase",
         "resourceAlertsEnabled",
@@ -1367,6 +1400,8 @@
           wecomEnabled: n.wecomEnabled,
           telegramEnabled: n.telegramEnabled,
           tgChatId: n.tgChatId,
+          weeklyDigestEnabled: n.weeklyDigestEnabled,
+          weeklyDigestCheckUpdates: n.weeklyDigestCheckUpdates,
           resourceAlertsEnabled: n.resourceAlertsEnabled,
           cpuAlertPct: n.cpuAlertPct,
           cpuAlertMinutes: n.cpuAlertMinutes,

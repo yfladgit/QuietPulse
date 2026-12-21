@@ -134,3 +134,4 @@ FROM events ORDER BY ts DESC LIMIT 20;
 | `/api/v1/notify/test` / `digest` | `POST` | 会话 Cookie | 全通道并行自检 / 立即触发健康汇总周报 |
 | `/api/v1/backup/export` / `import` | `GET` / `POST` | 会话 Cookie | 一键脱敏 JSON 配置备份与恢复 |
 | `/api/v1/cron/run` | `POST` | 会话 Cookie | 手动触发离线巡检与小时归档 |
+| `/api/v1/system/update-check` | `GET` | 会话 Cookie | 边缘匿名只读检查 GitHub 最新稳定版（零浏览器外连、零 D1 消耗，可配 `UPDATE_CHECK_ENABLED=false` 关闭） |

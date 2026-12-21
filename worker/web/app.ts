@@ -50,7 +50,9 @@ import type {
   NotifyBindings,
   OverviewResponse,
   PasskeyPublicItem,
+  ProjectMeta,
   SettingsResponse,
+  UpdateCheckResponse,
 } from "./types";
 
 // Application State
@@ -60,6 +62,15 @@ let passkeysCache: PasskeyPublicItem[] = [];
 const PASSKEY_HINT_STORAGE_KEY = "qp-passkey-bound";
 let serverTimeSec = Math.floor(Date.now() / 1000);
 let workerVersion = "1.4.1";
+let projectMeta: ProjectMeta = {
+  update_check_enabled: true,
+  repo: "yfladgit/QuietPulse",
+  repo_url: "https://github.com/yfladgit/QuietPulse",
+  releases_url: "https://github.com/yfladgit/QuietPulse/releases",
+  docs_url: "https://yfladgit.github.io/QuietPulse/",
+  license: "MIT",
+};
+let lastUpdateCheck: UpdateCheckResponse | null = null;
 let customReportOrigin = "";
 let lastOverviewFetchedAtMs = 0;
 let activeTab: "overview" | "events" | "manage" = "overview";
@@ -1378,24 +1389,229 @@ function renderSystemCheatsheet(): void {
 
 function renderSystemVersionStatus(): void {
   $("sys-worker-ver").textContent = `v${workerVersion}`;
+  renderProjectLinks();
   const fleetEl = $("sys-agent-fleet-ver");
   if (serversCache.length === 0) {
-    fleetEl.textContent = "尚未接入节点";
+    fleetEl.textContent = tr("尚未接入节点", "No nodes yet");
     return;
   }
   const reported = serversCache.filter((s) => Boolean((s.agent_version || "").trim()));
   if (reported.length === 0) {
-    fleetEl.textContent = `0/${serversCache.length} 已上报版本`;
+    fleetEl.textContent = tr(
+      `0/${serversCache.length} 已上报版本`,
+      `0/${serversCache.length} reported`
+    );
     return;
   }
   const outdated = reported.filter(
     (s) => compareSemver(s.agent_version || "0.0.0", workerVersion) < 0
   );
   if (outdated.length === 0) {
-    fleetEl.textContent = `✓ ${reported.length}/${serversCache.length} 已对齐 v${workerVersion}`;
+    fleetEl.textContent = tr(
+      `✓ ${reported.length}/${serversCache.length} 已对齐 v${workerVersion}`,
+      `✓ ${reported.length}/${serversCache.length} on v${workerVersion}`
+    );
   } else {
-    fleetEl.textContent = `⚠ ${outdated.length} 台可升级至 v${workerVersion}（共 ${reported.length} 台已上报）`;
+    fleetEl.textContent = tr(
+      `⚠ ${outdated.length} 台可升级至 v${workerVersion}（共 ${reported.length} 台已上报）`,
+      `⚠ ${outdated.length} upgradable to v${workerVersion} (${reported.length} reported)`
+    );
   }
+}
+
+function isSafeHttpsUrl(raw: string, allowedPrefix: string): boolean {
+  return typeof raw === "string" && raw.startsWith(allowedPrefix) && raw.length <= 256;
+}
+
+function renderProjectLinks(): void {
+  const ghLink = $("link-proj-github") as HTMLAnchorElement;
+  const relLink = $("link-proj-releases") as HTMLAnchorElement;
+  const docsLink = $("link-proj-docs") as HTMLAnchorElement;
+  const checkBtn = $("btn-check-update") as HTMLButtonElement;
+
+  if (isSafeHttpsUrl(projectMeta.repo_url, "https://github.com/")) {
+    ghLink.href = projectMeta.repo_url;
+  }
+  if (isSafeHttpsUrl(projectMeta.releases_url, "https://github.com/")) {
+    relLink.href = projectMeta.releases_url;
+  }
+  if (isSafeHttpsUrl(projectMeta.docs_url, "https://")) {
+    docsLink.href = projectMeta.docs_url;
+  }
+  checkBtn.hidden = !projectMeta.update_check_enabled;
+}
+
+function renderUpdateCheckPanel(res: UpdateCheckResponse | null, loading = false): void {
+  const panel = $("sys-update-panel");
+  panel.classList.remove("is-available", "is-error");
+  panel.replaceChildren();
+
+  if (loading) {
+    const head = document.createElement("div");
+    head.className = "qp-update-head";
+    const title = document.createElement("span");
+    title.className = "qp-update-title";
+    title.textContent = tr(
+      "正在通过 Cloudflare 边缘匿名检查 GitHub 最新稳定版...",
+      "Checking latest stable GitHub release anonymously via Cloudflare Edge..."
+    );
+    head.appendChild(title);
+    panel.appendChild(head);
+    panel.hidden = false;
+    return;
+  }
+
+  if (!res) {
+    panel.hidden = true;
+    return;
+  }
+
+  if (!res.enabled) {
+    const head = document.createElement("div");
+    head.className = "qp-update-head";
+    const title = document.createElement("span");
+    title.className = "qp-update-title";
+    title.textContent = tr(
+      "已通过环境变量 UPDATE_CHECK_ENABLED=false 禁用更新检查",
+      "Update checks disabled via UPDATE_CHECK_ENABLED=false"
+    );
+    head.appendChild(title);
+    panel.appendChild(head);
+    panel.hidden = false;
+    return;
+  }
+
+  if (!res.ok) {
+    panel.classList.add("is-error");
+    const head = document.createElement("div");
+    head.className = "qp-update-head";
+    const title = document.createElement("span");
+    title.className = "qp-update-title";
+    title.textContent = tr(
+      `⚠ 检查更新失败：${res.error || "网络异常"}`,
+      `⚠ Update check failed: ${res.error || "Network error"}`
+    );
+    head.appendChild(title);
+    panel.appendChild(head);
+    panel.hidden = false;
+    return;
+  }
+
+  const head = document.createElement("div");
+  head.className = "qp-update-head";
+  const title = document.createElement("span");
+  title.className = "qp-update-title";
+
+  if (res.update_available) {
+    panel.classList.add("is-available");
+    title.textContent = tr(
+      `⬆ 发现新稳定版 v${res.latest_version}（当前 v${res.current_version}）`,
+      `⬆ New stable release v${res.latest_version} (current v${res.current_version})`
+    );
+  } else {
+    title.textContent = tr(
+      `✓ 当前已是最新稳定版 (v${res.current_version})`,
+      `✓ Up to date with latest stable release (v${res.current_version})`
+    );
+  }
+  head.appendChild(title);
+
+  const meta = document.createElement("div");
+  meta.className = "qp-update-meta";
+  if (res.published_at) {
+    const datePart = res.published_at.slice(0, 10);
+    const dateSpan = document.createElement("span");
+    dateSpan.className = "qp-mono";
+    dateSpan.textContent = tr(`发布于 ${datePart}`, `Published ${datePart}`);
+    meta.appendChild(dateSpan);
+  }
+  if (isSafeHttpsUrl(res.release_url, "https://github.com/")) {
+    const link = document.createElement("a");
+    link.href = res.release_url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = tr("查看 Release 详情 ↗", "View Release Notes ↗");
+    meta.appendChild(link);
+  }
+  if (res.cached) {
+    const cacheTag = document.createElement("span");
+    cacheTag.textContent = tr("· 边缘缓存", "· Cached");
+    meta.appendChild(cacheTag);
+  }
+  head.appendChild(meta);
+  panel.appendChild(head);
+
+  if (Array.isArray(res.summary_lines) && res.summary_lines.length > 0) {
+    const ul = document.createElement("ul");
+    ul.className = "qp-update-notes";
+    for (const line of res.summary_lines.slice(0, 5)) {
+      const li = document.createElement("li");
+      li.textContent = line;
+      ul.appendChild(li);
+    }
+    panel.appendChild(ul);
+  }
+
+  if (res.update_available) {
+    const cmds = document.createElement("div");
+    cmds.className = "qp-update-cmds";
+
+    const workerCmdText = "cd worker && pnpm run upgrade";
+    const workerBlock = document.createElement("div");
+    workerBlock.className = "qp-cmd-mini";
+    const workerHead = document.createElement("div");
+    workerHead.className = "qp-cmd-mini-head";
+    const workerLbl = document.createElement("span");
+    workerLbl.textContent = tr(
+      "步骤 1：升级 Worker 与同源二进制（自动先跑 D1 迁移与单测；CF Git 部署同步 Fork 即可）",
+      "Step 1: Upgrade Worker & binaries (auto D1 migrations + tests; or sync Fork on CF Git)"
+    );
+    const workerCopyBtn = document.createElement("button");
+    workerCopyBtn.type = "button";
+    workerCopyBtn.className = "qp-mini-action";
+    workerCopyBtn.textContent = tr("复制命令", "Copy");
+    workerCopyBtn.addEventListener("click", () => {
+      void copyTextWithFeedback(workerCopyBtn, workerCmdText);
+    });
+    workerHead.appendChild(workerLbl);
+    workerHead.appendChild(workerCopyBtn);
+    const workerPre = document.createElement("pre");
+    workerPre.className = "qp-code-block qp-code-compact";
+    workerPre.textContent = workerCmdText;
+    workerBlock.appendChild(workerHead);
+    workerBlock.appendChild(workerPre);
+    cmds.appendChild(workerBlock);
+
+    const agentCmdText = buildUpgradeCommand(getScriptOrigin());
+    const agentBlock = document.createElement("div");
+    agentBlock.className = "qp-cmd-mini";
+    const agentHead = document.createElement("div");
+    agentHead.className = "qp-cmd-mini-head";
+    const agentLbl = document.createElement("span");
+    agentLbl.textContent = tr(
+      "步骤 2：各节点无感原地升级 Agent（保留现有 Token 与配置）",
+      "Step 2: In-place upgrade Agent on hosts (preserves token & agent.env)"
+    );
+    const agentCopyBtn = document.createElement("button");
+    agentCopyBtn.type = "button";
+    agentCopyBtn.className = "qp-mini-action";
+    agentCopyBtn.textContent = tr("复制命令", "Copy");
+    agentCopyBtn.addEventListener("click", () => {
+      void copyTextWithFeedback(agentCopyBtn, agentCmdText);
+    });
+    agentHead.appendChild(agentLbl);
+    agentHead.appendChild(agentCopyBtn);
+    const agentPre = document.createElement("pre");
+    agentPre.className = "qp-code-block qp-code-compact";
+    agentPre.textContent = agentCmdText;
+    agentBlock.appendChild(agentHead);
+    agentBlock.appendChild(agentPre);
+    cmds.appendChild(agentBlock);
+
+    panel.appendChild(cmds);
+  }
+
+  panel.hidden = false;
 }
 
 function setBackupMsg(text: string, tone: "ok" | "warn" | "error" | "info" = "ok"): void {
@@ -1728,6 +1944,11 @@ function renderNotifyBindingWarning(): void {
   ($("cfg-notify-from") as HTMLInputElement).disabled = isNoEmail;
   ($("cfg-notify-to") as HTMLInputElement).disabled = isNoEmail;
 
+  const weeklyEnabled = ($("cfg-weekly-digest") as HTMLInputElement).checked;
+  const weeklyUpdateCheck = $("cfg-weekly-digest-updates") as HTMLInputElement;
+  weeklyUpdateCheck.disabled = !weeklyEnabled || !projectMeta.update_check_enabled;
+  $("wrap-weekly-digest-updates").hidden = !projectMeta.update_check_enabled;
+
   const resEnabled = ($("cfg-res-alerts-enabled") as HTMLInputElement).checked;
   (["cfg-res-cpu-pct", "cfg-res-cpu-min", "cfg-res-disk-pct", "cfg-res-swap-pct"] as const).forEach(
     (id) => {
@@ -1904,6 +2125,10 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
       if (!resp.ok) return;
       const data = (await resp.json()) as SettingsResponse;
       if (data.worker_version) workerVersion = data.worker_version;
+      if (data.project) {
+        projectMeta = data.project;
+        renderProjectLinks();
+      }
       customReportOrigin = (data.notify.customReportOrigin || "").trim().replace(/\/+$/, "");
       cachedBindings = data.bindings || null;
       savedTgApiBase = (data.notify.tgApiBase || "").trim().replace(/\/+$/, "");
@@ -1925,6 +2150,9 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
         ($("cfg-notify-ntfy") as HTMLInputElement).checked = Boolean(data.notify.ntfyEnabled);
         ($("cfg-weekly-digest") as HTMLInputElement).checked = Boolean(
           data.notify.weeklyDigestEnabled
+        );
+        ($("cfg-weekly-digest-updates") as HTMLInputElement).checked = Boolean(
+          data.notify.weeklyDigestCheckUpdates
         );
         ($("cfg-wecom-url") as HTMLInputElement).value = "";
         ($("cfg-tg-token") as HTMLInputElement).value = "";
@@ -2414,7 +2642,10 @@ function toggleUiLanguage(): void {
     renderServersView();
     if (activeTab === "manage") {
       renderManagePanel();
-      if (activeManageSubtab === "system") renderPasskeysList();
+      if (activeManageSubtab === "system") {
+        renderPasskeysList();
+        if (lastUpdateCheck) renderUpdateCheckPanel(lastUpdateCheck);
+      }
     }
     const detailDlg = $("detail-dialog") as HTMLDialogElement;
     if (detailDlg.open && detailServerId) {
@@ -2550,6 +2781,51 @@ async function bootstrap(): Promise<void> {
   });
   $("btn-copy-uninstall").addEventListener("click", () => {
     void copyTextWithFeedback($("btn-copy-uninstall"), buildUninstallCommand(getScriptOrigin()));
+  });
+
+  // On-demand anonymous upstream stable release check (via Cloudflare Worker edge, zero browser external fetch)
+  $("btn-check-update").addEventListener("click", async () => {
+    const btn = $("btn-check-update") as HTMLButtonElement;
+    if (btn.disabled) return;
+    btn.disabled = true;
+    renderUpdateCheckPanel(null, true);
+    try {
+      const resp = await fetch("/api/v1/system/update-check?force=1");
+      if (resp.status === 401) {
+        showAuthScreen();
+        return;
+      }
+      const data = (await resp.json().catch(() => ({
+        ok: false,
+        enabled: true,
+        error: `HTTP ${resp.status}`,
+      }))) as UpdateCheckResponse;
+      lastUpdateCheck = data;
+      renderUpdateCheckPanel(data, false);
+    } catch {
+      lastUpdateCheck = {
+        ok: false,
+        enabled: true,
+        repo: projectMeta.repo,
+        repo_url: projectMeta.repo_url,
+        releases_url: projectMeta.releases_url,
+        docs_url: projectMeta.docs_url,
+        current_version: workerVersion,
+        latest_version: "",
+        latest_tag: "",
+        update_available: false,
+        published_at: "",
+        release_url: projectMeta.releases_url,
+        release_name: "",
+        summary_lines: [],
+        checked_at: Math.floor(Date.now() / 1000),
+        cached: false,
+        error: tr("请求失败，请检查网络连接", "Request failed, please check your connection"),
+      };
+      renderUpdateCheckPanel(lastUpdateCheck, false);
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   // Config Backup Export / Import (sanitized JSON)
@@ -3033,6 +3309,7 @@ async function bootstrap(): Promise<void> {
     "cfg-notify-discord",
     "cfg-notify-ntfy",
     "cfg-weekly-digest",
+    "cfg-weekly-digest-updates",
     "cfg-wecom-url",
     "cfg-tg-token",
     "cfg-tg-chat-id",
@@ -3295,6 +3572,7 @@ async function bootstrap(): Promise<void> {
       discordEnabled: ($("cfg-notify-discord") as HTMLInputElement).checked,
       ntfyEnabled: ($("cfg-notify-ntfy") as HTMLInputElement).checked,
       weeklyDigestEnabled: ($("cfg-weekly-digest") as HTMLInputElement).checked,
+      weeklyDigestCheckUpdates: ($("cfg-weekly-digest-updates") as HTMLInputElement).checked,
       tgChatId,
       tgApiBase,
       resourceAlertsEnabled: ($("cfg-res-alerts-enabled") as HTMLInputElement).checked,
@@ -3367,6 +3645,9 @@ async function bootstrap(): Promise<void> {
           res.notify?.alertLocale === "en" ? "en" : "zh";
         ($("cfg-weekly-digest") as HTMLInputElement).checked = Boolean(
           res.notify?.weeklyDigestEnabled
+        );
+        ($("cfg-weekly-digest-updates") as HTMLInputElement).checked = Boolean(
+          res.notify?.weeklyDigestCheckUpdates
         );
         ($("cfg-res-alerts-enabled") as HTMLInputElement).checked = Boolean(
           res.notify?.resourceAlertsEnabled

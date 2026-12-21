@@ -48,6 +48,7 @@ export interface RuntimeNotifySettings {
   discordEnabled: boolean;
   ntfyEnabled: boolean;
   weeklyDigestEnabled: boolean;
+  weeklyDigestCheckUpdates: boolean;
   resourceAlertsEnabled: boolean;
   cpuAlertPct: number;
   cpuAlertMinutes: number;
@@ -635,6 +636,7 @@ export function defaultNotifySettings(env: Env): RuntimeNotifySettings {
     discordEnabled: Boolean((env.DISCORD_WEBHOOK_URL || "").trim()),
     ntfyEnabled: Boolean((env.NTFY_TOPIC_URL || "").trim()),
     weeklyDigestEnabled: false,
+    weeklyDigestCheckUpdates: false,
     resourceAlertsEnabled: false,
     cpuAlertPct: 90,
     cpuAlertMinutes: 5,
@@ -661,6 +663,7 @@ export function extractPublicNotifySettings(s: StoredNotifySettings): RuntimeNot
     discordEnabled: Boolean(s.discordEnabled),
     ntfyEnabled: Boolean(s.ntfyEnabled),
     weeklyDigestEnabled: Boolean(s.weeklyDigestEnabled),
+    weeklyDigestCheckUpdates: Boolean(s.weeklyDigestCheckUpdates),
     resourceAlertsEnabled: Boolean(s.resourceAlertsEnabled),
     cpuAlertPct: clampThreshold(s.cpuAlertPct, 90, 50, 100),
     cpuAlertMinutes: clampThreshold(s.cpuAlertMinutes, 5, 2, 30),
@@ -710,6 +713,10 @@ export function mergeStoredNotifySettings(
         typeof parsed.weeklyDigestEnabled === "boolean"
           ? parsed.weeklyDigestEnabled
           : defaults.weeklyDigestEnabled,
+      weeklyDigestCheckUpdates:
+        typeof parsed.weeklyDigestCheckUpdates === "boolean"
+          ? parsed.weeklyDigestCheckUpdates
+          : defaults.weeklyDigestCheckUpdates,
       resourceAlertsEnabled:
         typeof parsed.resourceAlertsEnabled === "boolean"
           ? parsed.resourceAlertsEnabled

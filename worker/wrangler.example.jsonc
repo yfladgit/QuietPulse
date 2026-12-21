@@ -28,6 +28,10 @@
     // Optional: uncomment below if you prefer downloading qp-agent directly from GitHub Releases
     // instead of placing binaries in worker/public/releases/
     // ,"AGENT_RELEASE_BASE_URL": "https://github.com/yfladgit/QuietPulse/releases/latest/download"
+    // Optional: set UPDATE_CHECK_ENABLED to "false" to disable all on-demand & weekly GitHub release checks,
+    // or set UPDATE_CHECK_REPO to "owner/repo" when maintaining your own fork
+    // ,"UPDATE_CHECK_ENABLED": "true"
+    // ,"UPDATE_CHECK_REPO": "yfladgit/QuietPulse"
   },
   // Required only when ALERT_EMAIL_PROVIDER = "cf_email" (Cloudflare Email Routing enabled on account).
   // If you only use Telegram / WeCom / Resend and have NOT enabled Email Routing, delete this block.

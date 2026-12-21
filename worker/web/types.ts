@@ -199,10 +199,40 @@ export interface PasskeyPublicItem {
   last_used_at: number;
 }
 
+export interface ProjectMeta {
+  update_check_enabled: boolean;
+  repo: string;
+  repo_url: string;
+  releases_url: string;
+  docs_url: string;
+  license: string;
+}
+
+export interface UpdateCheckResponse {
+  ok: boolean;
+  enabled: boolean;
+  repo: string;
+  repo_url: string;
+  releases_url: string;
+  docs_url: string;
+  current_version: string;
+  latest_version: string;
+  latest_tag: string;
+  update_available: boolean;
+  published_at: string;
+  release_url: string;
+  release_name: string;
+  summary_lines: string[];
+  checked_at: number;
+  cached: boolean;
+  error?: string;
+}
+
 export interface SettingsResponse {
 
   ok: boolean;
   worker_version?: string;
+  project?: ProjectMeta;
   notify: {
     provider: string;
     emailFrom: string;
@@ -219,6 +249,7 @@ export interface SettingsResponse {
     discordEnabled?: boolean;
     ntfyEnabled?: boolean;
     weeklyDigestEnabled?: boolean;
+    weeklyDigestCheckUpdates?: boolean;
     resourceAlertsEnabled?: boolean;
     cpuAlertPct?: number;
     cpuAlertMinutes?: number;

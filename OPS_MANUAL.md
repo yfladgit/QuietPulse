@@ -65,12 +65,13 @@
 | `worker/src/cron.ts` | 1 分钟乐观锁离线检测与并发恢复闭环、3h 回溯每小时汇总、每周健康周报、每日 09:00（UTC+8）续费提醒与主键范围清理 |
 | `worker/src/billing.ts` | 账单周期计算、开机重启 `boot_id` 续算、换网卡重设基线、单/双向计费与历史增量回溯重算 |
 | `worker/src/notify.ts` | 8 通道多路并行告警驱动（`cf_email` / `resend` / `brevo` / 企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy）与双语模板 |
+| `worker/src/updates.ts` | 隐私优先的 GitHub 稳定版只读检测（边缘匿名代理、10 分钟 Isolate 内存缓存、防 SSRF 与可禁用开关） |
 | `worker/src/installer.ts` | 动态生成纯 POSIX `/bin/sh` 安装脚本（systemd/LXC、OpenRC、OpenWrt procd、FreeBSD rc.d、Fail-Closed ELF + SHA-256 校验） |
 | `worker/web/*` | 模块化前端源码（`index.html`、`styles.css`、`types.ts`、`format.ts`、`charts.ts`、`reorder.ts`、`i18n.ts`、`app.ts`、`manifest.webmanifest`、`_headers`） |
 | `worker/scripts/build-web.mjs` | 使用 esbuild 将 `worker/web/*` 构建并复制到 `worker/public/`（含 PWA 图标生成） |
 | `worker/scripts/upgrade.mjs` | 一键跨平台版本升级助手（`pnpm run upgrade`：拉取 Tag、远程 D1 迁移、校验预编译二进制、全量测试并部署） |
 | `worker/public/releases/` | 同源托管的静态 Agent 二进制（Linux/FreeBSD × `amd64`/`arm64` 与 `SHA256SUMS.txt`，已被 `.gitignore` 忽略） |
-| `worker/test/core.test.mjs` | 35 项核心单测与 `node:sqlite` 集成测试（加载全部 7 份迁移 SQL，含 Passkey/i18n/POSIX 脚本/DOM 完整性校验） |
+| `worker/test/core.test.mjs` | 36 项核心单测与 `node:sqlite` 集成测试（加载全部 7 份迁移 SQL，含 Passkey/更新检测/i18n/POSIX 脚本/DOM 完整性校验） |
 | `agent/cmd/qp-agent/main.go` | Go Agent 主程序（无 Keep-Alive 短连接、停机信号排空补采、多优选 IP 故障切换与 DNS 回退、120–180 点内存缓冲） |
 | `agent/internal/collector/collector.go` | Linux/FreeBSD 只读采集器（sysfs 虚拟网卡过滤、`CPU Steal %`、OOM Kill、双栈 TCP、多挂载点磁盘与硬件规格） |
 | `agent/deploy/qp-agent.service` | 参考 systemd 最小权限沙箱服务单元文件 |
@@ -702,6 +703,7 @@ sudo ls -la /etc/quietpulse/agent.env
 | `/api/v1/backup/export` | `GET` | 会话 Cookie | 导出脱敏 JSON 配置备份（不含 Token 哈希与密钥密文） |
 | `/api/v1/backup/import` | `POST` | 会话 Cookie | 导入脱敏 JSON 配置（原地更新保留 Token/流量/密文，新建缺失节点） |
 | `/api/v1/cron/run` | `POST` | 会话 Cookie | 手动触发一次离线巡检、小时归档与每日维护 |
+| `/api/v1/system/update-check` | `GET` | 会话 Cookie | 由 CF 边缘匿名只读检查 GitHub 最新稳定版（内存缓存 10m，可通过 `UPDATE_CHECK_ENABLED=false` 禁用） |
 
 ### 6.2 生产 D1 只读诊断 SQL（在 `<PROJECT_DIR>\worker` 执行）
 

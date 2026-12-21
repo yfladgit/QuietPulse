@@ -28,6 +28,7 @@ import {
   normalizeTzOffsetMin,
 } from "./billing";
 import { dispatchWeeklyHealthDigest } from "./cron";
+import { checkUpstreamRelease, getProjectMeta } from "./updates";
 import {
   OFFICIAL_TELEGRAM_API_BASE,
   dispatchAlert,
@@ -1292,6 +1293,7 @@ export async function handleGetSettings(env: Env, req?: Request): Promise<Respon
   return Response.json({
     ok: true,
     worker_version: WORKER_VERSION,
+    project: getProjectMeta(env),
     notify: state.publicSettings,
     notify_status: notifyStatus,
     bindings: state.bindings,
@@ -1348,6 +1350,7 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     ntfyToken?: unknown;
     clearNtfyToken?: unknown;
     weeklyDigestEnabled?: unknown;
+    weeklyDigestCheckUpdates?: unknown;
     resourceAlertsEnabled?: unknown;
     cpuAlertPct?: unknown;
     cpuAlertMinutes?: unknown;
@@ -1675,6 +1678,10 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
       typeof body.weeklyDigestEnabled === "boolean"
         ? body.weeklyDigestEnabled
         : Boolean(cur.weeklyDigestEnabled),
+    weeklyDigestCheckUpdates:
+      typeof body.weeklyDigestCheckUpdates === "boolean"
+        ? body.weeklyDigestCheckUpdates
+        : Boolean(cur.weeklyDigestCheckUpdates),
     resourceAlertsEnabled:
       typeof body.resourceAlertsEnabled === "boolean"
         ? body.resourceAlertsEnabled
@@ -1814,6 +1821,7 @@ export async function handleBackupExport(env: Env, req?: Request): Promise<Respo
     discordEnabled: pub.discordEnabled,
     ntfyEnabled: pub.ntfyEnabled,
     weeklyDigestEnabled: pub.weeklyDigestEnabled,
+    weeklyDigestCheckUpdates: pub.weeklyDigestCheckUpdates,
     resourceAlertsEnabled: pub.resourceAlertsEnabled,
     cpuAlertPct: pub.cpuAlertPct,
     cpuAlertMinutes: pub.cpuAlertMinutes,
@@ -2034,6 +2042,10 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
         typeof n.weeklyDigestEnabled === "boolean"
           ? n.weeklyDigestEnabled
           : Boolean(cur.weeklyDigestEnabled),
+      weeklyDigestCheckUpdates:
+        typeof n.weeklyDigestCheckUpdates === "boolean"
+          ? n.weeklyDigestCheckUpdates
+          : Boolean(cur.weeklyDigestCheckUpdates),
       resourceAlertsEnabled:
         typeof n.resourceAlertsEnabled === "boolean"
           ? n.resourceAlertsEnabled
@@ -2057,4 +2069,10 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
   }
 
   return Response.json({ ok: true, updated, created, notify_restored: notifyRestored });
+}
+
+export async function handleSystemUpdateCheck(url: URL, env: Env): Promise<Response> {
+  const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
+  const result = await checkUpstreamRelease(env, { force });
+  return Response.json(result, { status: 200 });
 }

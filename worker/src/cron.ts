@@ -9,6 +9,7 @@ import {
 } from "./billing";
 import { dispatchAlert, loadRuntimeNotifySettings, type NotifyResult, type RuntimeNotifySettings } from "./notify";
 import type { Env, ServerRow } from "./types";
+import { checkUpstreamRelease, isUpdateCheckEnabled } from "./updates";
 
 const RAW_RETENTION_SEC = 8 * 86400; // 8 days of 1m raw samples (covers full 7d chart)
 const HOURLY_RETENTION_SEC = 180 * 86400; // 180 days of 1h aggregates (exceeds 1-3 month requirement)
@@ -175,6 +176,20 @@ export async function dispatchWeeklyHealthDigest(
         ? `Nodes needing attention: ${attentionItems.slice(0, 5).join("; ")}`
         : `需关注节点: ${attentionItems.slice(0, 5).join("；")}`
     );
+  }
+  if (notifyCfg.weeklyDigestCheckUpdates && isUpdateCheckEnabled(env)) {
+    try {
+      const upd = await checkUpstreamRelease(env);
+      if (upd.ok && upd.update_available) {
+        details.push(
+          isEn
+            ? `Upstream stable update available: v${upd.latest_version} (current v${upd.current_version}) · ${upd.release_url}`
+            : `发现上游新稳定版: v${upd.latest_version}（当前 v${upd.current_version}）· ${upd.release_url}`
+        );
+      }
+    } catch {
+      // Never allow an upstream GitHub network error to block or fail the weekly health digest
+    }
   }
 
   const res: NotifyResult = await dispatchAlert(
