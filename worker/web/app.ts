@@ -937,10 +937,12 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
       ? `${srv.tcp_inuse || 0} 活跃 <span class="qp-spec-muted">· ${srv.tcp_tw || 0} TIME_WAIT${srv.tcp_orphan ? ` · ${srv.tcp_orphan} Orphan` : ""}</span>`
       : `<span class="qp-spec-muted">0 (或待升级 v1.4 Agent)</span>`;
 
+  const verRaw = (srv.agent_version || "").trim();
+  const isPreV14 = Boolean(verRaw && compareSemver(verRaw, "1.4.0") < 0);
   const oomRaw = typeof srv.oom_kills === "number" ? srv.oom_kills : -1;
   const oomHtml = isOffOrPending
     ? `<span class="qp-spec-muted">—</span>`
-    : oomRaw < 0
+    : oomRaw < 0 || (isPreV14 && oomRaw === 0)
       ? `<span class="qp-spec-muted">${tr("待升级 v1.4+ Agent", "Upgrade to v1.4+ Agent")}</span>`
       : oomRaw > 0
         ? `<span class="qp-spec-warn">${tr(`⚠ 本次启动发生 ${oomRaw} 次内核 OOM Kill`, `⚠ ${oomRaw} kernel OOM Kill(s) since boot`)}</span>`
@@ -953,7 +955,6 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
     ? `<span class="qp-spec-muted">—</span>`
     : `${srv.load_1.toFixed(2)} / ${srv.load_5.toFixed(2)}${hasLoad15 ? ` / ${(srv.load_15 || 0).toFixed(2)}` : ""}`;
 
-  const verRaw = (srv.agent_version || "").trim();
   const canUpgradeInline =
     Boolean(verRaw && compareSemver(verRaw, workerVersion) < 0) ||
     (srv.status === "online" && !srv.cpu_model);
@@ -1826,16 +1827,16 @@ function renderNotifyBindingWarning(): void {
     // 1. WeCom badge + vault status bar
     wecomTag.classList.remove("qp-tag-ok", "qp-tag-warn");
     if (b.wecom_decrypt_error && !b.has_wecom) {
-      wecomTag.textContent = "⚠ 面板密文失效";
+      wecomTag.textContent = tr("⚠ 面板密文失效", "⚠ Vault Decrypt Err");
       wecomTag.classList.add("qp-tag-warn");
     } else if (b.has_wecom) {
       wecomTag.textContent =
         b.wecom_source === "panel"
-          ? `✓ 面板加密 (${b.wecom_hint || "已存"})`
-          : "✓ 环境变量 Secret";
+          ? tr(`✓ 面板加密 (${b.wecom_hint || "已存"})`, `✓ Vault (${b.wecom_hint || "saved"})`)
+          : tr("✓ 环境变量 Secret", "✓ CF Secret");
       wecomTag.classList.add("qp-tag-ok");
     } else {
-      wecomTag.textContent = "未配置";
+      wecomTag.textContent = tr("未配置", "Not set");
     }
 
     const showWecomVault = b.wecom_source === "panel" || Boolean(b.wecom_decrypt_error);
@@ -1850,25 +1851,25 @@ function renderNotifyBindingWarning(): void {
     // 2. Telegram badge + vault status bar
     tgTag.classList.remove("qp-tag-ok", "qp-tag-warn");
     if (b.tg_token_decrypt_error && !b.has_tg_token) {
-      tgTag.textContent = "⚠ 面板密文失效";
+      tgTag.textContent = tr("⚠ 面板密文失效", "⚠ Vault Decrypt Err");
       tgTag.classList.add("qp-tag-warn");
     } else if (b.has_telegram) {
       const tokSrc = b.tg_token_source || "env";
       const chatSrc = b.tg_chat_id_source || "env";
       if (tokSrc === "panel" && chatSrc === "panel") {
-        tgTag.textContent = `✓ 面板加密 (${b.tg_token_hint || "已存"})`;
+        tgTag.textContent = tr(`✓ 面板加密 (${b.tg_token_hint || "已存"})`, `✓ Vault (${b.tg_token_hint || "saved"})`);
       } else if (tokSrc === "env" && chatSrc === "env") {
-        tgTag.textContent = "✓ 环境变量 Secret";
+        tgTag.textContent = tr("✓ 环境变量 Secret", "✓ CF Secret");
       } else {
-        tgTag.textContent = "✓ 面板 + 环境变量";
+        tgTag.textContent = tr("✓ 面板 + 环境变量", "✓ Vault + CF Secret");
       }
       tgTag.classList.add("qp-tag-ok");
     } else if (!b.has_tg_token && !b.has_tg_chat_id) {
-      tgTag.textContent = "未配置";
+      tgTag.textContent = tr("未配置", "Not set");
     } else if (!b.has_tg_token) {
-      tgTag.textContent = "缺少 Bot Token";
+      tgTag.textContent = tr("缺少 Bot Token", "Missing Bot Token");
     } else {
-      tgTag.textContent = "缺少 Chat ID";
+      tgTag.textContent = tr("缺少 Chat ID", "Missing Chat ID");
     }
 
     tgChatInput.placeholder =
@@ -1914,22 +1915,22 @@ function renderNotifyBindingWarning(): void {
       const noteEl = $(item.noteId);
       tagEl.classList.remove("qp-tag-ok", "qp-tag-warn");
       if (!st) {
-        tagEl.textContent = "未配置";
+        tagEl.textContent = tr("未配置", "Not set");
         barEl.hidden = true;
         continue;
       }
       if (st.decrypt_error && !st.configured) {
-        tagEl.textContent = "⚠ 面板密文失效";
+        tagEl.textContent = tr("⚠ 面板密文失效", "⚠ Vault Decrypt Err");
         tagEl.classList.add("qp-tag-warn");
       } else if (st.configured) {
         const secPart = st.has_secret && item.secLabel ? ` + ${item.secLabel}` : "";
         tagEl.textContent =
           st.source === "panel"
-            ? `✓ 面板加密 (${st.hint || "已存"}${secPart})`
-            : `✓ 环境变量 Secret${secPart}`;
+            ? tr(`✓ 面板加密 (${st.hint || "已存"}${secPart})`, `✓ Vault (${st.hint || "saved"}${secPart})`)
+            : tr(`✓ 环境变量 Secret${secPart}`, `✓ CF Secret${secPart}`);
         tagEl.classList.add("qp-tag-ok");
       } else {
-        tagEl.textContent = "未配置";
+        tagEl.textContent = tr("未配置", "Not set");
       }
 
       const showVault =
