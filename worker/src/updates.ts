@@ -212,9 +212,31 @@ export async function checkUpstreamRelease(
         "User-Agent": "QuietPulse-UpdateCheck",
         "X-GitHub-Api-Version": "2022-11-28",
       },
-      redirect: "error",
+      redirect: "manual",
       signal: controller.signal,
     });
+
+    if (resp.status >= 300 && resp.status < 400) {
+      return {
+        ok: false,
+        enabled: true,
+        repo: meta.repo,
+        repo_url: meta.repo_url,
+        releases_url: meta.releases_url,
+        docs_url: meta.docs_url,
+        current_version: WORKER_VERSION,
+        latest_version: "",
+        latest_tag: "",
+        update_available: false,
+        published_at: "",
+        release_url: meta.releases_url,
+        release_name: "",
+        summary_lines: [],
+        checked_at: nowSec,
+        cached: false,
+        error: `上游接口返回重定向 (HTTP ${resp.status})，已按安全策略拒绝跟随`,
+      };
+    }
 
     if (!resp.ok) {
       const hint =

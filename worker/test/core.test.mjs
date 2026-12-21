@@ -3692,10 +3692,12 @@ test("Privacy-first upstream update check: SSRF-safe repo validation, anonymous 
   // 3. Stable newer release -> update_available=true, spoofed html_url rewritten to safe GitHub URL, 10m Isolate cache hit
   let capturedUrl = "";
   let capturedHeaders = null;
+  let capturedRedirect = "";
   const mockFetchNewer = async (url, init) => {
     fetchCalls += 1;
     capturedUrl = String(url);
     capturedHeaders = init?.headers || {};
+    capturedRedirect = init?.redirect || "";
     return new Response(
       JSON.stringify({
         tag_name: "v9.9.9",
@@ -3717,6 +3719,7 @@ test("Privacy-first upstream update check: SSRF-safe repo validation, anonymous 
   assert.equal(fresh.cached, false);
   assert.equal(capturedUrl, "https://api.github.com/repos/yfladgit/QuietPulse/releases/latest");
   assert.equal(capturedHeaders["User-Agent"], "QuietPulse-UpdateCheck");
+  assert.equal(capturedRedirect, "manual");
   assert.equal(fresh.release_url, "https://github.com/yfladgit/QuietPulse/releases/tag/v9.9.9");
   assert.ok(!fresh.summary_lines[0].includes("<b>"));
   assert.equal(fetchCalls, 1);
@@ -3724,6 +3727,18 @@ test("Privacy-first upstream update check: SSRF-safe repo validation, anonymous 
   const cachedRes = await updates.checkUpstreamRelease({}, { fetchImpl: mockFetchNewer, nowMs: t0 + 60_000 });
   assert.equal(cachedRes.cached, true);
   assert.equal(fetchCalls, 1);
+
+  // Redirect responses (3xx) MUST be rejected without following (Cloudflare Workers compatible redirect:"manual")
+  updates.resetUpdateCheckCache();
+  const redirRes = await updates.checkUpstreamRelease(
+    {},
+    {
+      fetchImpl: async () =>
+        new Response(null, { status: 302, headers: { Location: "https://evil.example/latest" } }),
+    }
+  );
+  assert.equal(redirRes.ok, false);
+  assert.ok(String(redirRes.error || "").includes("302"));
 
   // Prerelease tag is rejected
   updates.resetUpdateCheckCache();
