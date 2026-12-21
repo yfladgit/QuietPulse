@@ -181,6 +181,53 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
     zh: "外发告警通知语言 (Alert Push Language)",
     en: "Outbound Alert Push Language",
   },
+  "legend-email": { zh: "邮件通道（可选）", en: "Email Channel (Optional)" },
+  "lbl-email-driver": { zh: "主邮件发送驱动", en: "Primary Email Provider" },
+  "lbl-email-from": { zh: "发件人地址 (From)", en: "Sender Email (From)" },
+  "lbl-email-to": { zh: "接收告警邮箱 (To)", en: "Recipient Email (To)" },
+  "legend-im": {
+    zh: "即时通讯通道（可与邮件并行或独立使用）",
+    en: "Instant Messaging & Push Channels (Parallel or Standalone)",
+  },
+  "legend-weekly": {
+    zh: "每周健康与续费摘要周报（存活巡检定心丸）",
+    en: "Weekly Health & Renewal Digest",
+  },
+  "lbl-weekly-digest-main": {
+    zh: "每周一 09:00 (UTC+8) 自动推送「近 7 日真实采样可用率 + 流量池汇总 + 30 天内待续费清单」（复用每日 Cron 游标，零额外定时开销）",
+    en: "Auto-send every Mon 09:00 (UTC+8): 7d sample availability, traffic pool summary & 30d upcoming renewals",
+  },
+  "legend-resource": {
+    zh: "持续资源异常告警（防挖矿 / 爆盘 / Swap 压力）",
+    en: "Sustained Resource Anomaly Alerts (Anti-Miner / Disk / Swap)",
+  },
+  "lbl-res-enable": {
+    zh: "启用持续资源异常告警（仅触发与恢复各推一次 · 正常心跳零额外 D1 读）",
+    en: "Enable sustained resource alerts (edge-triggered once on alert/recovery · zero extra D1 reads)",
+  },
+  "lbl-res-cpu-pct": { zh: "CPU 持续阈值 (%)", en: "Sustained CPU Threshold (%)" },
+  "lbl-res-cpu-min": { zh: "CPU 持续时长 (分钟)", en: "CPU Sustain Duration (min)" },
+  "lbl-res-disk-pct": { zh: "磁盘空间告警阈值 (%)", en: "Disk Usage Threshold (%)" },
+  "lbl-res-swap-pct": {
+    zh: "Swap 压力阈值 (%, 需同步内存≥80%)",
+    en: "Swap Pressure Threshold (%, with RAM ≥80%)",
+  },
+  "hint-res-alerts": {
+    zh: "CPU 告警需连续多分钟超阈值才触发，屏蔽瞬时编译/备份尖峰；Swap 告警配合内存 ≥ 80% 过滤，屏蔽闲置冷 Swap 误报。",
+    en: "CPU alerts require sustained high load to ignore brief compile/backup spikes; Swap alerts require RAM ≥80% to avoid cold-swap noise.",
+  },
+  "legend-custom-origin": {
+    zh: "Agent 独立上报域名（可选 · 面板与上报解耦）",
+    en: "Dedicated Agent Report Origin (Optional)",
+  },
+  "lbl-custom-origin": {
+    zh: "自定义 Agent 上报基址 (HTTPS Origin)",
+    en: "Custom Agent Report Base Origin (HTTPS)",
+  },
+  "custom-report-origin-hint": {
+    zh: "留空默认使用当前面板域名。可填写绑定在同一 Worker 的备用公网 HTTPS 域名（如 <code>https://report.example.com</code>），安装/升级脚本将自动指向该域名，便于面板侧独立开启严格 CF Access 鉴权。",
+    en: "Leave empty to use the dashboard domain. Optionally set a second public HTTPS origin bound to the same Worker (e.g. <code>https://report.example.com</code>) to decouple Agent reporting from strict CF Access.",
+  },
   "btn-save-notify": { zh: "保存通知设置", en: "Save Settings" },
   "btn-test-notify": { zh: "发送测试通知", en: "Send Test Alert" },
   "btn-send-digest": { zh: "立即推送一份周报", en: "Send Weekly Digest Now" },
@@ -189,6 +236,11 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
     en: "Check upstream GitHub stable release in weekly digest (opt-in · anonymous edge query, alerts only on new release)",
   },
   "cron-card-title": { zh: "边缘 Cron 巡检与归档健康度", en: "Edge Cron & Rollup Health" },
+  "dt-cron-hourly": { zh: "最近整点归档", en: "Last Hourly Rollup" },
+  "dt-cron-daily": { zh: "最近每日维护", en: "Last Daily Maint" },
+  "dt-cron-weekly": { zh: "最近健康周报", en: "Last Weekly Digest" },
+  "dt-sys-worker": { zh: "Worker 版本", en: "Worker Version" },
+  "dt-sys-fleet": { zh: "Agent 集群版本", en: "Agent Fleet" },
   "dt-sys-project": { zh: "开源项目", en: "Open Source" },
   "link-proj-github": { zh: "GitHub 仓库", en: "GitHub" },
   "link-proj-releases": { zh: "更新日志", en: "Releases" },
@@ -203,10 +255,12 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
     zh: "无感原地升级（保留现有 Token 与优选 IP）",
     en: "In-place binary upgrade (preserves token & agent.env)",
   },
+  "btn-sys-copy-upgrade": { zh: "复制", en: "Copy" },
   "cheatsheet-uninst-lbl": {
     zh: "彻底卸载 Agent 与沙箱配置",
     en: "Cleanly uninstall Agent & service config",
   },
+  "btn-sys-copy-uninstall": { zh: "复制", en: "Copy" },
   "passkey-card-title": {
     zh: "WebAuthn / Passkey 硬件免密解锁（零第三方依赖）",
     en: "WebAuthn / Passkey Passwordless Unlock (Zero Dependencies)",
@@ -217,14 +271,34 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
   },
   "btn-register-passkey": {
     zh: "+ 绑定当前设备 Passkey",
-    en: "+ Register Passkey on This Device",
+    en: "+ Register Passkey",
   },
   "backup-card-title": {
     zh: "配置备份与恢复（安全脱敏 JSON）",
     en: "Sanitized Config Backup & Restore (JSON)",
   },
+  "backup-card-desc": {
+    zh: "用于跨账号迁移或批量配置归档。导出的 JSON 严格剔除节点 Token 哈希及所有 IM / Webhook（企微、Telegram、Bark、飞书、钉钉、Discord、Ntfy）加密密文，可安全存盘；导入时按节点 ID 原地更新非涉密参数并自动保留现有 Token、历史流量与通知密文。",
+    en: "Safe cross-account migration & config archive. Exports strip all node token hashes and all encrypted IM/Webhook vault secrets; imports update metadata in-place while preserving existing tokens, traffic counters, and vault credentials.",
+  },
   "btn-export-backup": { zh: "导出脱敏配置 JSON", en: "Export Sanitized JSON" },
   "btn-import-backup": { zh: "导入并恢复配置", en: "Import & Restore JSON" },
+  "sec-card-title": {
+    zh: "Cloudflare Access、防刷与凭证加密说明",
+    en: "Cloudflare Access, Anti-Abuse & Vault Encryption",
+  },
+  "sec-li-1": {
+    zh: "若整站叠加 Cloudflare Access (Zero Trust)，可将 <code>/api/v1/report</code>、<code>/api/v1/enroll</code>、<code>/install-agent.sh</code> 与 <code>/releases/*</code> 设为 <strong>Bypass</strong>，或安装时传入 <code>--cf-access-id</code> / <code>--cf-access-secret</code> 使用 Service Token 鉴权，亦可在「告警通知通道」配置独立上报域名实现面板与上报分离。",
+    en: "When protecting this domain with Cloudflare Access, set <code>/api/v1/report</code>, <code>/api/v1/enroll</code>, <code>/install-agent.sh</code>, and <code>/releases/*</code> to <strong>Bypass</strong>, pass <code>--cf-access-id</code> / <code>--cf-access-secret</code>, or configure a dedicated report origin.",
+  },
+  "sec-li-2": {
+    zh: "面板内置签名 Cookie 与原生 WebAuthn Passkey 鉴权、同源 CSRF 防护、请求体上限防护与内存态登录/挑战限流：未登录请求在接触 D1 前直接返回 <code>401</code>，爬虫无法消耗 D1 500 万行/天读额度。",
+    en: "Signed HttpOnly cookies, native WebAuthn Passkey verification, strict same-origin CSRF checks, bounded JSON parsing, and isolate-memory rate limits reject unauthenticated requests with <code>401</code> before touching D1.",
+  },
+  "sec-li-3": {
+    zh: "全部 7 路 IM / Webhook 通道凭证（企微、Telegram、Bark、飞书、钉钉、Discord、Ntfy）在面板中均采用 <strong>AES-256-GCM 加密存库 + 只写不回显</strong>，密钥优先由 <code>SESSION_SECRET</code> 派生，兼容 Cloudflare Dashboard Secret。",
+    en: "All 7 IM / Webhook channel credentials (WeCom, Telegram, Bark, Feishu, DingTalk, Discord, Ntfy) are encrypted at rest with <strong>AES-256-GCM (write-only, never echoed)</strong> using keys derived from <code>SESSION_SECRET</code>, with seamless fallback to Cloudflare Secrets.",
+  },
   "btn-detail-edit": { zh: "配置", en: "Edit" },
   "btn-detail-close": { zh: "关闭 (Esc)", en: "Close (Esc)" },
   "range-24h": { zh: "24 小时", en: "24 Hours" },
@@ -250,10 +324,10 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
 
 const PLACEHOLDER_MAP: Record<string, DomTextEntry> = {
   "auth-password": { zh: "输入面板访问口令...", en: "Enter admin password..." },
-  "node-search": { zh: "搜索节点名 / 地区 / 备注...", en: "Search name / region / notes..." },
+  "node-search": { zh: "搜索节点名 / 地区 / 备注...", en: "Search node / region..." },
   "manage-node-search": {
-    zh: "搜索节点名 / ID / 地区 / Agent 版本...",
-    en: "Search name / ID / region / version...",
+    zh: "搜索节点名 / ID / 地区 / 版本...",
+    en: "Search node / ID / version...",
   },
   "enroll-preset-name": {
     zh: "例如：Oracle-Seoul-ARM / OpenWrt-Home",
@@ -276,7 +350,7 @@ export function applyStaticDomTranslations(loc: UiLocale = activeLocale): void {
     const el = document.getElementById(id);
     if (!el) continue;
     const val = loc === "en" ? pair.en : pair.zh;
-    if (val.includes("<code>")) {
+    if (val.includes("<code>") || val.includes("<strong>")) {
       el.innerHTML = val;
     } else {
       el.textContent = val;

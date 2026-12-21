@@ -71,6 +71,8 @@ let projectMeta: ProjectMeta = {
   license: "MIT",
 };
 let lastUpdateCheck: UpdateCheckResponse | null = null;
+let lastCronHealth: CronHealthInfo | undefined;
+let eventsRequestSeq = 0;
 let customReportOrigin = "";
 let lastOverviewFetchedAtMs = 0;
 let activeTab: "overview" | "events" | "manage" = "overview";
@@ -761,40 +763,42 @@ function renderServersView(): void {
         s.disk_total_bytes > 0 ? Math.round((s.disk_used_bytes / s.disk_total_bytes) * 100) : 0;
       const expStr =
         s.days_until_expiry === null
-          ? "长期"
+          ? tr("长期", "Perpetual")
           : s.days_until_expiry < 0
-            ? `已过期 ${Math.abs(s.days_until_expiry)} 天`
+            ? tr(`已过期 ${Math.abs(s.days_until_expiry)} 天`, `Expired ${Math.abs(s.days_until_expiry)}d`)
             : s.days_until_expiry === 0
-              ? "今日到期"
-              : `${s.days_until_expiry} 天`;
+              ? tr("今日到期", "Due today")
+              : tr(`${s.days_until_expiry} 天`, `${s.days_until_expiry}d`);
 
       return `
         <tr class="clickable" data-detail-id="${esc(s.id)}">
-          <td data-label="服务器 / 区域">
+          <td data-label="${tr("服务器 / 区域", "Server / Region")}">
             <strong>${esc(s.name)}</strong>
             <span style="color: var(--fg-muted); font-size: 0.75rem;"> (${esc(s.region_code)}${s.region_label ? `·${esc(s.region_label)}` : ""}${s.mem_total_bytes > 0 ? ` · ${s.cpu_cores || 1}C/${fmtBytesCompact(s.mem_total_bytes)}` : ""})</span>
             ${s.notes ? `<div class="qp-muted-xs" style="margin-top: 0.12rem;">${esc(s.notes)}</div>` : ""}
           </td>
-          <td data-label="状态 / 心跳" class="qp-mono">
+          <td data-label="${tr("状态 / 心跳", "Status / Heartbeat")}" class="qp-mono">
             <span style="color: ${isOff ? "var(--c-rose)" : isPending ? "var(--fg-muted)" : "var(--c-emerald)"}">
-              ${isOff ? "✕ 离线" : isPending ? "○ 待上报" : "● 在线"}
+              ${isOff ? tr("✕ 离线", "✕ Offline") : isPending ? tr("○ 待上报", "○ Pending") : tr("● 在线", "● Online")}
             </span>
             <span style="color: var(--fg-muted)"> · ${fmtAgo(s.last_seen_at, serverTimeSec)}</span>
           </td>
           <td data-label="CPU (Load)" class="num qp-mono">${isOff || isPending ? "—" : `${s.cpu_pct.toFixed(1)}% (${s.load_1.toFixed(2)})`}</td>
-          <td data-label="内存" class="num qp-mono">${isOff || isPending ? "—" : `${memPct}%`}</td>
-          <td data-label="磁盘" class="num qp-mono">${isOff || isPending ? "—" : `${diskPct}%`}</td>
-          <td data-label="近1m均速" class="num qp-mono">↓${fmtRate(s.rx_rate_bps)} ↑${fmtRate(s.tx_rate_bps)}</td>
-          <td data-label="月度计费流量" class="qp-mono">
+          <td data-label="${tr("内存", "Memory")}" class="num qp-mono">${isOff || isPending ? "—" : `${memPct}%`}</td>
+          <td data-label="${tr("磁盘", "Disk")}" class="num qp-mono">${isOff || isPending ? "—" : `${diskPct}%`}</td>
+          <td data-label="${tr("近1m均速", "1m Avg Rate")}" class="num qp-mono">↓${isOff || isPending ? "0 B/s" : fmtRate(s.rx_rate_bps)} ↑${isOff || isPending ? "0 B/s" : fmtRate(s.tx_rate_bps)}</td>
+          <td data-label="${tr("月度计费流量", "Monthly Quota")}" class="qp-mono">
             <span style="color: ${s.traffic_pct >= 80 ? "var(--c-amber)" : "var(--fg)"}">
               ${fmtGB(s.cycle_billable_bytes, s.traffic_unit_base)} / ${s.monthly_quota_gb} ${trafficUnitLabel(s.traffic_unit_base)} (${s.traffic_pct}%)
             </span>
           </td>
-          <td data-label="续费到期" class="num qp-mono" style="${s.days_until_expiry !== null && s.days_until_expiry <= 7 ? "color: var(--c-amber); font-weight: 700;" : ""}">${expStr}</td>
-          <td data-label="操作" class="num">
-            <button type="button" class="qp-mini-action" data-edit-id="${esc(s.id)}" aria-label="编辑 ${esc(s.name)}">编辑</button>
-            <button type="button" class="qp-mini-action" data-script-id="${esc(s.id)}" aria-label="脚本 — ${esc(s.name)}">脚本</button>
-            <button type="button" class="qp-mini-action qp-mini-trend" data-trend-id="${esc(s.id)}" aria-label="趋势 — 查看 ${esc(s.name)} 历史图表">趋势</button>
+          <td data-label="${tr("续费到期", "Expiry")}" class="num qp-mono" style="${s.days_until_expiry !== null && s.days_until_expiry <= 7 ? "color: var(--c-amber); font-weight: 700;" : ""}">${expStr}</td>
+          <td data-label="${tr("操作", "Actions")}" class="num">
+            <div class="qp-table-actions">
+              <button type="button" class="qp-mini-action" data-edit-id="${esc(s.id)}" aria-label="${tr(`配置 ${esc(s.name)}`, `Edit ${esc(s.name)}`)}">${tr("配置", "Edit")}</button>
+              <button type="button" class="qp-mini-action" data-script-id="${esc(s.id)}" aria-label="${tr(`脚本 — ${esc(s.name)}`, `Script — ${esc(s.name)}`)}">${tr("脚本", "Script")}</button>
+              <button type="button" class="qp-mini-action qp-mini-trend" data-trend-id="${esc(s.id)}" aria-label="${tr(`趋势 — 查看 ${esc(s.name)} 历史图表`, `Charts — ${esc(s.name)}`)}">${tr("趋势", "Charts")}</button>
+            </div>
           </td>
         </tr>
       `;
@@ -933,12 +937,14 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
       ? `${srv.tcp_inuse || 0} 活跃 <span class="qp-spec-muted">· ${srv.tcp_tw || 0} TIME_WAIT${srv.tcp_orphan ? ` · ${srv.tcp_orphan} Orphan` : ""}</span>`
       : `<span class="qp-spec-muted">0 (或待升级 v1.4 Agent)</span>`;
 
-  const oomCount = srv.oom_kills || 0;
+  const oomRaw = typeof srv.oom_kills === "number" ? srv.oom_kills : -1;
   const oomHtml = isOffOrPending
     ? `<span class="qp-spec-muted">—</span>`
-    : oomCount > 0
-      ? `<span class="qp-spec-warn">⚠ 本次启动发生 ${oomCount} 次内核 OOM Kill</span>`
-      : `0 次 <span class="qp-spec-muted">(无异常杀进程)</span>`;
+    : oomRaw < 0
+      ? `<span class="qp-spec-muted">${tr("待升级 v1.4+ Agent", "Upgrade to v1.4+ Agent")}</span>`
+      : oomRaw > 0
+        ? `<span class="qp-spec-warn">${tr(`⚠ 本次启动发生 ${oomRaw} 次内核 OOM Kill`, `⚠ ${oomRaw} kernel OOM Kill(s) since boot`)}</span>`
+        : `${tr("0 次", "0")} <span class="qp-spec-muted">${tr("(无异常杀进程)", "(No OOM kills)")}</span>`;
 
   const hasLoad15 =
     typeof srv.load_15 === "number" &&
@@ -1138,20 +1144,26 @@ async function loadDetailHistory(): Promise<void> {
 
 async function loadAndRenderEvents(): Promise<void> {
   const tbody = $("events-tbody");
+  const reqId = ++eventsRequestSeq;
+  if (!tbody.children.length) {
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--fg-muted);">${tr("正在加载事件与告警流...", "Loading events and alerts...")}</td></tr>`;
+  }
   try {
     const resp = await fetch(`/api/v1/events?category=${encodeURIComponent(activeEventCat)}&limit=120`);
+    if (reqId !== eventsRequestSeq) return;
     if (resp.status === 401) {
       showAuthScreen();
       return;
     }
     if (!resp.ok) {
-      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--c-amber);">事件记录加载失败 (HTTP ${resp.status})</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--c-amber);">${tr(`事件记录加载失败 (HTTP ${resp.status})`, `Failed to load events (HTTP ${resp.status})`)}</td></tr>`;
       return;
     }
     const data = (await resp.json()) as { ok: boolean; events: EventRecord[] };
+    if (reqId !== eventsRequestSeq) return;
 
     if (!data.events || data.events.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2.5rem; color: var(--fg-muted);">暂无匹配的事件或告警日志</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2.5rem; color: var(--fg-muted);">${tr("暂无匹配的事件或告警日志", "No matching events or alerts")}</td></tr>`;
       return;
     }
 
@@ -1168,26 +1180,27 @@ async function loadAndRenderEvents(): Promise<void> {
 
         const mailText =
           e.notified === 1
-            ? `✉ 已推送 (${esc(e.notify_channel)})`
+            ? tr(`✉ 已推送 (${esc(e.notify_channel)})`, `✉ Sent (${esc(e.notify_channel)})`)
             : e.notified === -1
-              ? `⚠ 推送失败 (${esc(e.notify_channel)})`
-              : "静默归档";
+              ? tr(`⚠ 推送失败 (${esc(e.notify_channel)})`, `⚠ Failed (${esc(e.notify_channel)})`)
+              : tr("静默归档", "Archived");
 
         return `
           <tr>
-            <td data-label="发生时间" class="qp-mono" style="white-space: nowrap;">${fmtTimeCN(e.ts, true)}</td>
-            <td data-label="节点名称" style="font-weight: 600; white-space: nowrap;">${esc(e.server_name)}</td>
-            <td data-label="事件类别" style="white-space: nowrap;">
+            <td data-label="${tr("发生时间", "Time")}" class="qp-mono" style="white-space: nowrap;">${fmtTimeCN(e.ts, true)}</td>
+            <td data-label="${tr("节点名称", "Node")}" style="font-weight: 600; white-space: nowrap;">${esc(e.server_name)}</td>
+            <td data-label="${tr("事件类别", "Category")}" style="white-space: nowrap;">
               <span class="qp-tag" style="color: ${sevColor}; border-color: ${sevColor};">${esc(e.title)}</span>
             </td>
-            <td data-label="事件详情" style="color: var(--fg-muted);">${esc(e.detail)}</td>
-            <td data-label="告警投递" class="num qp-mono" style="white-space: nowrap;">${mailText}</td>
+            <td data-label="${tr("事件详情", "Details")}" style="color: var(--fg-muted);">${esc(e.detail)}</td>
+            <td data-label="${tr("告警投递", "Delivery")}" class="num qp-mono" style="white-space: nowrap;">${mailText}</td>
           </tr>
         `;
       })
       .join("");
   } catch {
-    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--c-amber);">网络连接异常，事件日志加载失败</td></tr>`;
+    if (reqId !== eventsRequestSeq) return;
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--c-amber);">${tr("网络连接异常，事件日志加载失败", "Network error loading events")}</td></tr>`;
   }
 }
 
@@ -1648,12 +1661,17 @@ function renderManagePanel(): void {
   listEl.innerHTML = visible
     .map((s) => {
       const hasFresh = freshPlainTokens.has(s.id);
-      const statusLabel = s.status === "online" ? "在线" : s.status === "offline" ? "离线" : "待接入";
+      const statusLabel =
+        s.status === "online"
+          ? tr("在线", "Online")
+          : s.status === "offline"
+            ? tr("离线", "Offline")
+            : tr("待接入", "Pending");
       const verBadge = s.agent_version
         ? `<span class="qp-mini-pill">${esc(s.agent_version)}</span>`
-        : `<span class="qp-mini-pill">未上报</span>`;
+        : `<span class="qp-mini-pill">${tr("未上报", "Pending")}</span>`;
       const freshBadge = hasFresh
-        ? `<span class="qp-mini-pill qp-mini-pill-fresh">新 Token 待复制</span>`
+        ? `<span class="qp-mini-pill qp-mini-pill-fresh">${tr("新 Token 待复制", "New Token")}</span>`
         : "";
       return `
         <div class="qp-manage-row ${hasFresh ? "selected" : ""}">
@@ -1673,8 +1691,8 @@ function renderManagePanel(): void {
             </div>
           </div>
           <div class="qp-btn-row">
-            <button type="button" class="qp-mini-action" data-open-script="${esc(s.id)}">部署 / 升级脚本</button>
-            <button type="button" class="qp-mini-action" data-edit-manage="${esc(s.id)}">编辑参数</button>
+            <button type="button" class="qp-mini-action" data-open-script="${esc(s.id)}">${tr("部署 / 升级脚本", "Install / Upgrade")}</button>
+            <button type="button" class="qp-mini-action" data-edit-manage="${esc(s.id)}">${tr("编辑参数", "Edit")}</button>
           </div>
         </div>
       `;
@@ -2080,34 +2098,44 @@ function renderNotifyBindingWarning(): void {
 }
 
 function renderCronHealth(health?: CronHealthInfo): void {
+  if (health) lastCronHealth = health;
+  const h = health ?? lastCronHealth;
   const hourlyEl = $("cron-last-hourly");
   const dailyEl = $("cron-last-daily");
   const badgeEl = $("cron-health-badge");
   if (!hourlyEl || !dailyEl || !badgeEl) return;
 
-  const lastHourly = health?.last_hourly_rollup || 0;
-  const lastDaily = (health?.last_daily_maint || "").trim();
+  const lastHourly = h?.last_hourly_rollup || 0;
+  const lastDaily = (h?.last_daily_maint || "").trim();
 
-  hourlyEl.textContent = lastHourly > 0 ? `${fmtTimeCN(lastHourly, true)} (UTC+8)` : "等待首个整点触发";
-  dailyEl.textContent = lastDaily || "等待每日 09:00 后触发";
+  hourlyEl.textContent =
+    lastHourly > 0
+      ? `${fmtTimeCN(lastHourly, true)} (UTC+8)`
+      : tr("等待首个整点触发", "Awaiting first hourly rollup");
+  dailyEl.textContent = lastDaily || tr("等待每日 09:00 后触发", "Awaiting daily 09:00 run");
   const weeklyEl = document.getElementById("cron-last-weekly");
   if (weeklyEl) {
-    const lastWeekly = (health?.last_weekly_digest || "").trim();
-    weeklyEl.textContent = lastWeekly ? `✓ 周一游标 ${lastWeekly}` : "待周一触发或手动发送";
+    const lastWeekly = (h?.last_weekly_digest || "").trim();
+    weeklyEl.textContent = lastWeekly
+      ? tr(`✓ 周一游标 ${lastWeekly}`, `✓ Mon cursor ${lastWeekly}`)
+      : tr("待周一触发或手动发送", "Awaiting Mon 09:00 or manual");
   }
 
   const staleSec = lastHourly > 0 ? Math.max(0, serverTimeSec - lastHourly) : Infinity;
   const subDot = document.getElementById("subtab-cron-dot");
   if (lastHourly > 0 && staleSec <= 7500) {
-    badgeEl.textContent = "● 运行正常";
+    badgeEl.textContent = tr("● 运行正常", "● Healthy");
     badgeEl.className = "qp-status-pill qp-status-online";
     if (subDot) subDot.className = "qp-subtab-dot is-ok";
   } else if (lastHourly > 0) {
-    badgeEl.textContent = `⚠ 距上次归档已 ${Math.round(staleSec / 3600)}h`;
+    badgeEl.textContent = tr(
+      `⚠ 距上次归档已 ${Math.round(staleSec / 3600)}h`,
+      `⚠ Stale (${Math.round(staleSec / 3600)}h ago)`
+    );
     badgeEl.className = "qp-status-pill qp-status-offline";
     if (subDot) subDot.className = "qp-subtab-dot is-warn";
   } else {
-    badgeEl.textContent = "○ 待首次归档";
+    badgeEl.textContent = tr("○ 待首次归档", "○ Pending first rollup");
     badgeEl.className = "qp-status-pill qp-status-pending";
     if (subDot) subDot.className = "qp-subtab-dot";
   }
@@ -2640,9 +2668,14 @@ function toggleUiLanguage(): void {
   if (lastOverviewData && !$("app-shell").hidden) {
     renderHeroKpis(lastOverviewData);
     renderServersView();
+    if (activeTab === "events") {
+      void loadAndRenderEvents();
+    }
     if (activeTab === "manage") {
       renderManagePanel();
+      renderNotifyBindingWarning();
       if (activeManageSubtab === "system") {
+        renderCronHealth();
         renderPasskeysList();
         if (lastUpdateCheck) renderUpdateCheckPanel(lastUpdateCheck);
       }

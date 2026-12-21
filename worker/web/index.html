@@ -445,10 +445,10 @@
 
               <!-- Section 1: Email Channel -->
               <fieldset class="qp-notify-group">
-                <legend class="qp-notify-legend">邮件通道（可选）</legend>
+                <legend id="legend-email" class="qp-notify-legend">邮件通道（可选）</legend>
                 <div class="qp-form-stack">
                   <label class="qp-field">
-                    <span>主邮件发送驱动</span>
+                    <span id="lbl-email-driver">主邮件发送驱动</span>
                     <select id="cfg-notify-provider" name="provider">
                       <option value="cf_email">Cloudflare Email Sending (原生 send_email 绑定，零第三方依赖)</option>
                       <option value="resend">Resend HTTP API (不改动主域名已有 MX 记录)</option>
@@ -460,11 +460,11 @@
 
                   <div id="email-addr-row" class="qp-field-row">
                     <label class="qp-field">
-                      <span>发件人地址 (From)</span>
+                      <span id="lbl-email-from">发件人地址 (From)</span>
                       <input type="email" id="cfg-notify-from" name="emailFrom" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="pulse@yourdomain.com" />
                     </label>
                     <label class="qp-field">
-                      <span>接收告警邮箱 (To)</span>
+                      <span id="lbl-email-to">接收告警邮箱 (To)</span>
                       <input type="email" id="cfg-notify-to" name="emailTo" autocomplete="email" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="you@example.com" />
                     </label>
                   </div>
@@ -473,7 +473,7 @@
 
               <!-- Section 2: Instant Messaging Channels (WeCom + Telegram) -->
               <fieldset class="qp-notify-group">
-                <legend class="qp-notify-legend">即时通讯通道（可与邮件并行或独立使用）</legend>
+                <legend id="legend-im" class="qp-notify-legend">即时通讯通道（可与邮件并行或独立使用）</legend>
                 <div class="qp-reserved-channels">
                   <!-- WeCom Robot Webhook Card -->
                   <div class="qp-im-card">
@@ -819,11 +819,11 @@
 
               <!-- Section 2.5: Weekly Health & Renewal Digest -->
               <fieldset class="qp-notify-group">
-                <legend class="qp-notify-legend">每周健康与续费摘要周报（存活巡检定心丸）</legend>
+                <legend id="legend-weekly" class="qp-notify-legend">每周健康与续费摘要周报（存活巡检定心丸）</legend>
                 <div class="qp-form-stack">
                   <label class="qp-field-inline">
                     <input type="checkbox" id="cfg-weekly-digest" name="weeklyDigestEnabled" />
-                    <span>每周一 09:00 (UTC+8) 自动推送「近 7 日真实采样可用率 + 流量池汇总 + 30 天内待续费清单」（复用每日 Cron 游标，零额外定时开销）</span>
+                    <span id="lbl-weekly-digest-main">每周一 09:00 (UTC+8) 自动推送「近 7 日真实采样可用率 + 流量池汇总 + 30 天内待续费清单」（复用每日 Cron 游标，零额外定时开销）</span>
                   </label>
                   <label class="qp-field-inline qp-field-indent" id="wrap-weekly-digest-updates">
                     <input type="checkbox" id="cfg-weekly-digest-updates" name="weeklyDigestCheckUpdates" />
@@ -834,41 +834,41 @@
 
               <!-- Section 3: Sustained Resource Anomaly Alerts -->
               <fieldset class="qp-notify-group">
-                <legend class="qp-notify-legend">持续资源异常告警（防挖矿 / 爆盘 / Swap 压力）</legend>
+                <legend id="legend-resource" class="qp-notify-legend">持续资源异常告警（防挖矿 / 爆盘 / Swap 压力）</legend>
                 <div class="qp-form-stack">
                   <label class="qp-field-inline">
                     <input type="checkbox" id="cfg-res-alerts-enabled" name="resourceAlertsEnabled" />
-                    <span>启用持续资源异常告警（仅触发与恢复各推一次 · 正常心跳零额外 D1 读）</span>
+                    <span id="lbl-res-enable">启用持续资源异常告警（仅触发与恢复各推一次 · 正常心跳零额外 D1 读）</span>
                   </label>
                   <div class="qp-field-row">
                     <label class="qp-field">
-                      <span>CPU 持续阈值 (%)</span>
+                      <span id="lbl-res-cpu-pct">CPU 持续阈值 (%)</span>
                       <input type="number" id="cfg-res-cpu-pct" name="cpuAlertPct" min="50" max="100" step="1" value="90" />
                     </label>
                     <label class="qp-field">
-                      <span>CPU 持续时长 (分钟)</span>
+                      <span id="lbl-res-cpu-min">CPU 持续时长 (分钟)</span>
                       <input type="number" id="cfg-res-cpu-min" name="cpuAlertMinutes" min="2" max="30" step="1" value="5" />
                     </label>
                   </div>
                   <div class="qp-field-row">
                     <label class="qp-field">
-                      <span>磁盘空间告警阈值 (%)</span>
+                      <span id="lbl-res-disk-pct">磁盘空间告警阈值 (%)</span>
                       <input type="number" id="cfg-res-disk-pct" name="diskAlertPct" min="60" max="99" step="1" value="90" />
                     </label>
                     <label class="qp-field">
-                      <span>Swap 压力阈值 (%, 需同步内存≥80%)</span>
+                      <span id="lbl-res-swap-pct">Swap 压力阈值 (%, 需同步内存≥80%)</span>
                       <input type="number" id="cfg-res-swap-pct" name="swapAlertPct" min="50" max="99" step="1" value="85" />
                     </label>
                   </div>
-                  <span class="qp-field-hint">CPU 告警需连续多分钟超阈值才触发，屏蔽瞬时编译/备份尖峰；Swap 告警配合内存 ≥ 80% 过滤，屏蔽闲置冷 Swap 误报。</span>
+                  <span id="hint-res-alerts" class="qp-field-hint">CPU 告警需连续多分钟超阈值才触发，屏蔽瞬时编译/备份尖峰；Swap 告警配合内存 ≥ 80% 过滤，屏蔽闲置冷 Swap 误报。</span>
                 </div>
               </fieldset>
 
               <!-- Section 4: Optional Separated Agent Report Origin -->
               <fieldset class="qp-notify-group">
-                <legend class="qp-notify-legend">Agent 独立上报域名（可选 · 面板与上报解耦）</legend>
+                <legend id="legend-custom-origin" class="qp-notify-legend">Agent 独立上报域名（可选 · 面板与上报解耦）</legend>
                 <div class="qp-field">
-                  <label for="cfg-custom-report-origin">自定义 Agent 上报基址 (HTTPS Origin)</label>
+                  <label id="lbl-custom-origin" for="cfg-custom-report-origin">自定义 Agent 上报基址 (HTTPS Origin)</label>
                   <span id="custom-report-origin-hint" class="qp-field-hint">留空默认使用当前面板域名。可填写绑定在同一 Worker 的备用公网 HTTPS 域名（如 <code>https://report.example.com</code>），安装/升级脚本将自动指向该域名，便于面板侧独立开启严格 CF Access 鉴权。</span>
                   <input
                     type="url"
@@ -906,15 +906,15 @@
                 <span id="cron-health-badge" class="qp-status-pill qp-status-pending">○ 检测中</span>
               </div>
               <dl class="qp-cron-list">
-                <dt>最近整点归档</dt>
+                <dt id="dt-cron-hourly">最近整点归档</dt>
                 <dd id="cron-last-hourly" class="qp-mono">—</dd>
-                <dt>最近每日维护</dt>
+                <dt id="dt-cron-daily">最近每日维护</dt>
                 <dd id="cron-last-daily" class="qp-mono">—</dd>
-                <dt>最近健康周报</dt>
+                <dt id="dt-cron-weekly">最近健康周报</dt>
                 <dd id="cron-last-weekly" class="qp-mono">—</dd>
-                <dt>Worker 版本</dt>
+                <dt id="dt-sys-worker">Worker 版本</dt>
                 <dd id="sys-worker-ver" class="qp-mono">—</dd>
-                <dt>Agent 集群版本</dt>
+                <dt id="dt-sys-fleet">Agent 集群版本</dt>
                 <dd id="sys-agent-fleet-ver" class="qp-mono">—</dd>
                 <dt id="dt-sys-project">开源项目</dt>
                 <dd id="sys-project-links" class="qp-project-links">
@@ -963,13 +963,13 @@
               <p id="passkey-card-desc" class="qp-muted-xs" style="margin: 0 0 0.75rem;">
                 使用 Cloudflare 原生 Web Crypto (ES256 P-256 / Ed25519) 校验指纹、Face ID、Windows Hello 或 YubiKey，免输口令秒开面板。
               </p>
-              <div class="qp-enroll-controls" style="margin-block-end: 0.65rem;">
+              <div class="qp-passkey-controls">
                 <input
                   type="text"
                   id="passkey-label-input"
+                  class="qp-input"
                   placeholder="设备备注（如 MacBook Touch ID / iPhone）"
                   maxlength="40"
-                  style="max-inline-size: 20rem;"
                 />
                 <button type="button" id="btn-register-passkey" class="qp-btn qp-btn-primary qp-btn-sm">
                   + 绑定当前设备 Passkey
@@ -981,8 +981,8 @@
 
             <div class="qp-surface-card qp-guardrail-card qp-system-span">
               <h3 id="backup-card-title">配置备份与恢复（安全脱敏 JSON）</h3>
-              <p class="qp-muted-xs" style="margin: 0 0 0.75rem;">
-                用于跨账号迁移或批量配置归档。导出的 JSON 严格剔除节点 Token 哈希、企业微信 Webhook 与 Telegram Bot Token 密文，可安全存盘；导入时按节点 ID 原地更新非涉密参数并自动保留现有 Token、历史流量与通知密文。
+              <p id="backup-card-desc" class="qp-muted-xs" style="margin: 0 0 0.75rem;">
+                用于跨账号迁移或批量配置归档。导出的 JSON 严格剔除节点 Token 哈希及所有 IM / Webhook（企微、Telegram、Bark、飞书、钉钉、Discord、Ntfy）加密密文，可安全存盘；导入时按节点 ID 原地更新非涉密参数并自动保留现有 Token、历史流量与通知密文。
               </p>
               <div class="qp-btn-row">
                 <button type="button" id="btn-export-backup" class="qp-btn qp-btn-ghost qp-btn-sm">
@@ -997,11 +997,11 @@
             </div>
 
             <div class="qp-surface-card qp-guardrail-card qp-system-span">
-              <h3>Cloudflare Access、防刷与凭证加密说明</h3>
+              <h3 id="sec-card-title">Cloudflare Access、防刷与凭证加密说明</h3>
               <ul>
-                <li>若整站叠加 Cloudflare Access (Zero Trust)，可将 <code>/api/v1/report</code>、<code>/api/v1/enroll</code>、<code>/install-agent.sh</code> 与 <code>/releases/*</code> 设为 <strong>Bypass</strong>，或安装时传入 <code>--cf-access-id</code> / <code>--cf-access-secret</code> 使用 Service Token 鉴权，亦可在「告警通知通道」配置独立上报域名实现面板与上报分离。</li>
-                <li>面板内置签名 Cookie 鉴权、同源 CSRF 防护、请求体上限防护与内存态登录防爆破限流：未登录请求在接触 D1 前直接返回 <code>401</code>，爬虫无法消耗 D1 500 万行/天读额度。</li>
-                <li>企微 Webhook 与 Telegram Bot Token 在面板中采用 <strong>AES-256-GCM 加密存库 + 只写不回显</strong>，密钥优先由 <code>SESSION_SECRET</code> 派生，兼容 Cloudflare Dashboard 控制台配置 Secret。</li>
+                <li id="sec-li-1">若整站叠加 Cloudflare Access (Zero Trust)，可将 <code>/api/v1/report</code>、<code>/api/v1/enroll</code>、<code>/install-agent.sh</code> 与 <code>/releases/*</code> 设为 <strong>Bypass</strong>，或安装时传入 <code>--cf-access-id</code> / <code>--cf-access-secret</code> 使用 Service Token 鉴权，亦可在「告警通知通道」配置独立上报域名实现面板与上报分离。</li>
+                <li id="sec-li-2">面板内置签名 Cookie 与原生 WebAuthn Passkey 鉴权、同源 CSRF 防护、请求体上限防护与内存态登录/挑战限流：未登录请求在接触 D1 前直接返回 <code>401</code>，爬虫无法消耗 D1 500 万行/天读额度。</li>
+                <li id="sec-li-3">全部 7 路 IM / Webhook 通道凭证（企微、Telegram、Bark、飞书、钉钉、Discord、Ntfy）在面板中均采用 <strong>AES-256-GCM 加密存库 + 只写不回显</strong>，密钥优先由 <code>SESSION_SECRET</code> 派生，兼容 Cloudflare Dashboard Secret。</li>
               </ul>
             </div>
           </div>

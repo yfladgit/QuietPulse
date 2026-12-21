@@ -6,7 +6,7 @@ export const PROJECT_DOCS_URL = "https://yfladgit.github.io/QuietPulse/";
 export const PROJECT_LICENSE = "MIT";
 
 const UPDATE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 min Isolate memory cache (zero D1 reads/writes)
-const FORCE_MIN_INTERVAL_MS = 15 * 1000; // Prevent accidental rapid double-clicks hitting GitHub 60/hr limit
+const FORCE_MIN_INTERVAL_MS = 10 * 1000; // Gentle anti-double-click guard
 const GITHUB_FETCH_TIMEOUT_MS = 5000;
 
 export interface ProjectMeta {
@@ -102,8 +102,18 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
+function decodeHtmlEntities(raw: string): string {
+  return (raw || "")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&");
+}
+
 /**
- * Extracts concise plain-text release highlight lines from untrusted Markdown release notes.
+ * Extracts concise plain-text release highlight lines from untrusted Markdown or Atom HTML content.
  * Strips HTML tags and markdown noise; frontend MUST still render via textContent only.
  */
 export function sanitizeReleaseNotesSummary(
@@ -112,11 +122,13 @@ export function sanitizeReleaseNotesSummary(
   maxLineChars = 140
 ): string[] {
   if (!rawBody || typeof rawBody !== "string") return [];
+  const normalized = rawBody
+    .replace(/<\/(p|div|li|h[1-6]|tr)>/gi, "\n")
+    .replace(/<br\s*\/?>/gi, "\n");
   const out: string[] = [];
-  for (const rawLine of rawBody.split(/\r?\n/)) {
-    let line = rawLine.trim();
+  for (const rawLine of normalized.split(/\r?\n/)) {
+    let line = decodeHtmlEntities(rawLine.trim());
     if (!line) continue;
-    // Strip HTML tags & markdown headings/decorators
     line = line
       .replace(/<[^>]*>/g, "")
       .replace(/^#+\s*/, "")
@@ -126,7 +138,13 @@ export function sanitizeReleaseNotesSummary(
       .replace(/\*\*([^*]+)\*\*/g, "$1")
       .replace(/\s+/g, " ")
       .trim();
-    if (!line || /^what'?s changed$/i.test(line) || /^full changelog:/i.test(line)) {
+    if (
+      !line ||
+      /^what'?s changed$/i.test(line) ||
+      /^new contributors$/i.test(line) ||
+      /^full changelog:/i.test(line) ||
+      /^no content\.?$/i.test(line)
+    ) {
       continue;
     }
     if (line.length > maxLineChars) {
@@ -138,15 +156,62 @@ export function sanitizeReleaseNotesSummary(
   return out;
 }
 
-function resolveSafeReleaseUrl(rawUrl: unknown, repo: string, tag: string): string {
-  const fallback = `https://github.com/${repo}/releases/tag/${encodeURIComponent(tag)}`;
-  if (typeof rawUrl !== "string") return fallback;
-  const trimmed = rawUrl.trim();
-  const expectedPrefix = `https://github.com/${repo}/releases/`;
-  if (trimmed.startsWith(expectedPrefix) && trimmed.length <= 256) {
-    return trimmed;
+/**
+ * Parses a GitHub `releases.atom` entry matching `targetTag` without any XML library.
+ */
+export function parseAtomReleaseEntry(
+  atomXml: string,
+  repo: string,
+  targetTag: string
+): { published_at: string; release_name: string; summary_lines: string[] } | null {
+  if (!atomXml || typeof atomXml !== "string") return null;
+  const targetHref = `https://github.com/${repo}/releases/tag/${encodeURIComponent(targetTag)}`;
+  const rawHref = `https://github.com/${repo}/releases/tag/${targetTag}`;
+  const entryRe = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = entryRe.exec(atomXml)) !== null) {
+    const block = match[1];
+    const hasLink =
+      block.includes(`href="${targetHref}"`) ||
+      block.includes(`href="${rawHref}"`) ||
+      block.includes(`/${targetTag}</id>`);
+    if (!hasLink) continue;
+
+    const updatedMatch = /<updated>([^<]+)<\/updated>/i.exec(block);
+    const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(block);
+    const contentMatch = /<content[^>]*>([\s\S]*?)<\/content>/i.exec(block);
+
+    const publishedAt = updatedMatch ? updatedMatch[1].trim().slice(0, 32) : "";
+    const releaseName = titleMatch
+      ? decodeHtmlEntities(titleMatch[1]).replace(/<[^>]*>/g, "").trim().slice(0, 120)
+      : targetTag;
+    const rawContent = contentMatch ? decodeHtmlEntities(contentMatch[1]) : "";
+    const summaryLines = sanitizeReleaseNotesSummary(rawContent);
+    return { published_at: publishedAt, release_name: releaseName || targetTag, summary_lines: summaryLines };
   }
-  return fallback;
+  return null;
+}
+
+/**
+ * Extracts and strictly validates the latest stable tag from GitHub's `releases/latest` 302 Location header.
+ */
+export function extractLatestTagFromLocation(location: string, repo: string): string {
+  const trimmed = (location || "").trim();
+  const prefixes = [
+    `https://github.com/${repo}/releases/tag/`,
+    `/${repo}/releases/tag/`,
+  ];
+  for (const prefix of prefixes) {
+    if (trimmed.startsWith(prefix)) {
+      const rest = trimmed.slice(prefix.length).split(/[?#]/)[0];
+      try {
+        return decodeURIComponent(rest).trim();
+      } catch {
+        return rest.trim();
+      }
+    }
+  }
+  return "";
 }
 
 export interface CheckUpstreamOptions {
@@ -156,10 +221,15 @@ export interface CheckUpstreamOptions {
 }
 
 /**
- * Queries GitHub Releases `/releases/latest` anonymously from the Cloudflare Worker edge.
- * - Zero instance identifiers, hostnames, server counts, or user metadata sent.
- * - Strictly pinned to `api.github.com/repos/<validated owner/repo>/releases/latest`.
- * - Cached in Worker Isolate memory for 10 minutes (zero D1 reads or writes).
+ * Queries GitHub's public web release redirect (`github.com/<repo>/releases/latest`, redirect:"manual")
+ * plus best-effort `releases.atom` metadata anonymously from the Cloudflare Worker edge.
+ *
+ * Why github.com instead of api.github.com?
+ * - Cloudflare Workers share egress IPs; `api.github.com` enforces a 60 req/hr per-IP anonymous cap
+ *   that routinely returns HTTP 403 on shared edge nodes.
+ * - `github.com/<repo>/releases/latest` returns a lightweight 302 Location pointing directly to the
+ *   authoritative latest non-draft, non-prerelease tag with zero API rate-limit quota, and
+ *   `releases.atom` supplies publish date & release notes without requiring any GitHub token.
  */
 export async function checkUpstreamRelease(
   env: Env,
@@ -200,23 +270,23 @@ export async function checkUpstreamRelease(
   }
 
   const doFetch = opts.fetchImpl ?? fetch;
-  const apiUrl = `https://api.github.com/repos/${meta.repo}/releases/latest`;
+  const latestUrl = `https://github.com/${meta.repo}/releases/latest`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), GITHUB_FETCH_TIMEOUT_MS);
 
   try {
-    const resp = await doFetch(apiUrl, {
+    // Step 1: Authoritative latest stable tag via lightweight 302 Location (never follows untrusted redirects)
+    const headResp = await doFetch(latestUrl, {
       method: "GET",
       headers: {
-        Accept: "application/vnd.github+json",
+        Accept: "text/html",
         "User-Agent": "QuietPulse-UpdateCheck",
-        "X-GitHub-Api-Version": "2022-11-28",
       },
       redirect: "manual",
       signal: controller.signal,
     });
 
-    if (resp.status >= 300 && resp.status < 400) {
+    if (headResp.status < 300 || headResp.status >= 400) {
       return {
         ok: false,
         enabled: true,
@@ -234,52 +304,13 @@ export async function checkUpstreamRelease(
         summary_lines: [],
         checked_at: nowSec,
         cached: false,
-        error: `上游接口返回重定向 (HTTP ${resp.status})，已按安全策略拒绝跟随`,
+        error: `GitHub Releases 返回 HTTP ${headResp.status}`,
       };
     }
 
-    if (!resp.ok) {
-      const hint =
-        resp.status === 403 || resp.status === 429
-          ? `GitHub API 匿名限流 (HTTP ${resp.status})，请稍后重试`
-          : `GitHub API 返回 HTTP ${resp.status}`;
-      return {
-        ok: false,
-        enabled: true,
-        repo: meta.repo,
-        repo_url: meta.repo_url,
-        releases_url: meta.releases_url,
-        docs_url: meta.docs_url,
-        current_version: WORKER_VERSION,
-        latest_version: "",
-        latest_tag: "",
-        update_available: false,
-        published_at: "",
-        release_url: meta.releases_url,
-        release_name: "",
-        summary_lines: [],
-        checked_at: nowSec,
-        cached: false,
-        error: hint,
-      };
-    }
-
-    const payload = (await resp.json()) as {
-      tag_name?: unknown;
-      name?: unknown;
-      draft?: unknown;
-      prerelease?: unknown;
-      published_at?: unknown;
-      html_url?: unknown;
-      body?: unknown;
-    };
-
-    const tagName = typeof payload.tag_name === "string" ? payload.tag_name.trim() : "";
-    if (
-      payload.draft === true ||
-      payload.prerelease === true ||
-      !isStableSemverTag(tagName)
-    ) {
+    const loc = headResp.headers.get("location") || "";
+    const tagName = extractLatestTagFromLocation(loc, meta.repo);
+    if (!tagName || !isStableSemverTag(tagName)) {
       return {
         ok: false,
         enabled: true,
@@ -301,16 +332,36 @@ export async function checkUpstreamRelease(
       };
     }
 
+    // Step 2: Best-effort publish date & release notes from public releases.atom (zero API rate limit)
+    let publishedAt = "";
+    let releaseName = tagName;
+    let summaryLines: string[] = [];
+    try {
+      const atomResp = await doFetch(`https://github.com/${meta.repo}/releases.atom`, {
+        method: "GET",
+        headers: {
+          Accept: "application/atom+xml, application/xml;q=0.9, text/xml;q=0.8",
+          "User-Agent": "QuietPulse-UpdateCheck",
+        },
+        redirect: "manual",
+        signal: controller.signal,
+      });
+      if (atomResp.ok) {
+        const xml = await atomResp.text();
+        const entry = parseAtomReleaseEntry(xml.slice(0, 64 * 1024), meta.repo, tagName);
+        if (entry) {
+          publishedAt = entry.published_at;
+          releaseName = entry.release_name;
+          summaryLines = entry.summary_lines;
+        }
+      }
+    } catch {
+      // Enrichment is strictly best-effort; authoritative tag from Step 1 is already verified
+    }
+
     const latestVersion = normalizeSemver(tagName);
     const updateAvailable = compareSemver(latestVersion, WORKER_VERSION) > 0;
-    const publishedAt =
-      typeof payload.published_at === "string" ? payload.published_at.trim().slice(0, 32) : "";
-    const releaseName =
-      typeof payload.name === "string" ? payload.name.trim().slice(0, 120) : tagName;
-    const releaseUrl = resolveSafeReleaseUrl(payload.html_url, meta.repo, tagName);
-    const summaryLines = sanitizeReleaseNotesSummary(
-      typeof payload.body === "string" ? payload.body : ""
-    );
+    const releaseUrl = `https://github.com/${meta.repo}/releases/tag/${encodeURIComponent(tagName)}`;
 
     const result: UpdateCheckResult = {
       ok: true,
@@ -340,7 +391,7 @@ export async function checkUpstreamRelease(
   } catch (err) {
     const msg =
       err instanceof Error && err.name === "AbortError"
-        ? "连接 GitHub Releases API 超时 (5s)"
+        ? "连接 GitHub Releases 超时 (5s)"
         : err instanceof Error
           ? err.message
           : String(err);

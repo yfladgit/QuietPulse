@@ -578,8 +578,20 @@ body {
 /* ================= 4 Bento Hero KPI Cards ================= */
 .qp-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 0.85rem;
+}
+
+@media (max-width: 1080px) {
+  .qp-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  .qp-kpi-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .qp-kpi-card {
@@ -1241,9 +1253,10 @@ html.qp-dragging * {
 /* ================= Card Footer ================= */
 .qp-node-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
+  gap: 0.45rem 0.5rem;
   padding-block-start: 0.6rem;
   border-block-start: 1px solid var(--border);
   font-size: 0.75rem;
@@ -1252,6 +1265,7 @@ html.qp-dragging * {
 .qp-expiry-chip {
   font-family: var(--font-mono);
   color: var(--fg-muted);
+  white-space: nowrap;
 }
 
 .qp-expiry-chip.warn {
@@ -1259,10 +1273,13 @@ html.qp-dragging * {
   font-weight: 600;
 }
 
-.qp-card-actions {
+.qp-card-actions,
+.qp-table-actions {
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
+  gap: 0.32rem;
+  flex-wrap: nowrap;
+  white-space: nowrap;
 }
 
 .qp-mini-action {
@@ -1272,8 +1289,9 @@ html.qp-dragging * {
   color: var(--fg-muted);
   font-family: inherit;
   font-size: 0.73rem;
-  padding: 0.2rem 0.55rem;
+  padding: 0.22rem 0.55rem;
   border-radius: 0.45rem;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -1617,7 +1635,7 @@ html.qp-dragging * {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1rem;
-  align-items: start;
+  align-items: stretch;
 }
 
 .qp-system-span {
@@ -1792,8 +1810,9 @@ html.qp-dragging * {
   font-size: 0.76rem;
   line-height: 1.55;
   overflow-x: auto;
-  white-space: pre-wrap;
-  word-break: break-all;
+  white-space: pre;
+  word-break: normal;
+  max-inline-size: 100%;
 }
 
 .qp-installer-tips {
@@ -1815,9 +1834,29 @@ html.qp-dragging * {
   align-items: end;
 }
 
+.qp-passkey-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+  margin-block-end: 0.65rem;
+}
+
+.qp-passkey-controls .qp-input {
+  flex: 1 1 16rem;
+  max-inline-size: 22rem;
+}
+
+.qp-passkey-controls .qp-btn {
+  white-space: nowrap;
+}
+
 @media (max-width: 680px) {
   .qp-enroll-controls {
     grid-template-columns: 1fr;
+  }
+  .qp-passkey-controls .qp-input {
+    max-inline-size: 100%;
   }
 }
 
@@ -2215,7 +2254,8 @@ dialog.qp-dialog[open][data-closing] {
 }
 
 .qp-field input,
-.qp-field select {
+.qp-field select,
+input.qp-input {
   appearance: none;
   background: var(--surface-inset);
   border: 1px solid var(--border-strong);
@@ -2224,34 +2264,104 @@ dialog.qp-dialog[open][data-closing] {
   padding: 0.52rem 0.72rem;
   font-family: inherit;
   font-size: 0.84rem;
+  min-block-size: 2.35rem;
+  inline-size: 100%;
+  max-inline-size: 100%;
+  box-sizing: border-box;
   outline: none;
   transition: border-color 0.15s, box-shadow 0.15s;
 }
 
+.qp-field select {
+  padding-inline-end: 2rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  background-image: linear-gradient(45deg, transparent 50%, var(--fg-muted) 50%),
+    linear-gradient(135deg, var(--fg-muted) 50%, transparent 50%);
+  background-position: calc(100% - 14px) 50%, calc(100% - 9px) 50%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+}
+
 .qp-field input:focus,
-.qp-field select:focus {
+.qp-field select:focus,
+input.qp-input:focus {
   border-color: var(--c-cyan);
   box-shadow: 0 0 0 3px rgba(6, 182, 212, 0.18);
 }
 
+.qp-field input:disabled,
+.qp-field select:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+  border-style: dashed;
+}
+
 .qp-field-inline {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 0.5rem;
   font-size: 0.82rem;
+  line-height: 1.45;
   cursor: pointer;
+}
+
+.qp-field-inline input[type="checkbox"] {
+  margin-block-start: 0.2rem;
+  flex-shrink: 0;
 }
 
 .qp-field-row {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
   gap: 0.75rem;
+  align-items: end;
 }
 
 .qp-field-row-3 {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
   gap: 0.75rem;
+  align-items: end;
+}
+
+/* Mobile viewport overflow containment (<= 640px) */
+@media (max-width: 640px) {
+  .qp-topbar-main {
+    padding: 0.55rem 0.75rem;
+    gap: 0.5rem;
+  }
+  .qp-nav-scroller {
+    inline-size: 100%;
+    mask-image: linear-gradient(to right, #000 88%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, #000 88%, transparent 100%);
+  }
+  .qp-tab {
+    padding: 0.42rem 0.65rem;
+    font-size: 0.78rem;
+  }
+  .qp-subtabs {
+    display: flex;
+    inline-size: 100%;
+    max-inline-size: 100%;
+  }
+  .qp-subtab {
+    padding: 0.38rem 0.62rem;
+    font-size: 0.77rem;
+  }
+  .qp-filter-pills {
+    max-inline-size: 100%;
+  }
+  .qp-pill {
+    padding: 0.34rem 0.62rem;
+    font-size: 0.75rem;
+  }
+  .qp-surface-card,
+  .qp-subpanel {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
 }
 
 .qp-btn-row {

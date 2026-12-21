@@ -3689,67 +3689,80 @@ test("Privacy-first upstream update check: SSRF-safe repo validation, anonymous 
   assert.equal(disabledRes.enabled, false);
   assert.equal(fetchCalls, 0);
 
-  // 3. Stable newer release -> update_available=true, spoofed html_url rewritten to safe GitHub URL, 10m Isolate cache hit
-  let capturedUrl = "";
-  let capturedHeaders = null;
-  let capturedRedirect = "";
+  // 3. Authoritative github.com/releases/latest 302 Location + releases.atom enrichment (zero api.github.com 60/hr limit)
+  const capturedUrls = [];
+  const capturedRedirects = [];
   const mockFetchNewer = async (url, init) => {
     fetchCalls += 1;
-    capturedUrl = String(url);
-    capturedHeaders = init?.headers || {};
-    capturedRedirect = init?.redirect || "";
-    return new Response(
-      JSON.stringify({
-        tag_name: "v9.9.9",
-        name: "QuietPulse v9.9.9",
-        draft: false,
-        prerelease: false,
-        published_at: "2026-12-30T12:00:00Z",
-        html_url: "https://evil.example/phish",
-        body: "## Highlights\n- <b>Zero-RCE</b> edge update check\n- Improved FinOps",
-      }),
-      { status: 200, headers: { "Content-Type": "application/json" } }
-    );
+    const u = String(url);
+    capturedUrls.push(u);
+    capturedRedirects.push(init?.redirect || "");
+    if (u.endsWith("/releases/latest")) {
+      return new Response(null, {
+        status: 302,
+        headers: { Location: "https://github.com/yfladgit/QuietPulse/releases/tag/v9.9.9" },
+      });
+    }
+    if (u.endsWith("/releases.atom")) {
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v9.9.9</id>
+    <updated>2026-12-30T12:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/yfladgit/QuietPulse/releases/tag/v9.9.9"/>
+    <title>QuietPulse v9.9.9</title>
+    <content type="html">&lt;h2&gt;What&#39;s Changed&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;&lt;b&gt;Zero-RCE&lt;/b&gt; edge update check&lt;/li&gt;&lt;li&gt;Improved FinOps&lt;/li&gt;&lt;/ul&gt;</content>
+  </entry>
+</feed>`,
+        { status: 200, headers: { "Content-Type": "application/atom+xml" } }
+      );
+    }
+    return new Response("Not Found", { status: 404 });
   };
   const t0 = 1_800_000_000_000;
   const fresh = await updates.checkUpstreamRelease({}, { fetchImpl: mockFetchNewer, nowMs: t0 });
   assert.equal(fresh.ok, true);
   assert.equal(fresh.update_available, true);
   assert.equal(fresh.latest_version, "9.9.9");
+  assert.equal(fresh.published_at, "2026-12-30T12:00:00Z");
   assert.equal(fresh.cached, false);
-  assert.equal(capturedUrl, "https://api.github.com/repos/yfladgit/QuietPulse/releases/latest");
-  assert.equal(capturedHeaders["User-Agent"], "QuietPulse-UpdateCheck");
-  assert.equal(capturedRedirect, "manual");
+  assert.deepEqual(capturedUrls, [
+    "https://github.com/yfladgit/QuietPulse/releases/latest",
+    "https://github.com/yfladgit/QuietPulse/releases.atom",
+  ]);
+  assert.deepEqual(capturedRedirects, ["manual", "manual"]);
   assert.equal(fresh.release_url, "https://github.com/yfladgit/QuietPulse/releases/tag/v9.9.9");
+  assert.ok(fresh.summary_lines[0].includes("Zero-RCE edge update check"));
   assert.ok(!fresh.summary_lines[0].includes("<b>"));
-  assert.equal(fetchCalls, 1);
+  assert.equal(fetchCalls, 2);
 
   const cachedRes = await updates.checkUpstreamRelease({}, { fetchImpl: mockFetchNewer, nowMs: t0 + 60_000 });
   assert.equal(cachedRes.cached, true);
-  assert.equal(fetchCalls, 1);
+  assert.equal(fetchCalls, 2);
 
-  // Redirect responses (3xx) MUST be rejected without following (Cloudflare Workers compatible redirect:"manual")
+  // Untrusted external redirect Location MUST be rejected (strict github.com/<repo>/releases/tag/ allowlist)
   updates.resetUpdateCheckCache();
   const redirRes = await updates.checkUpstreamRelease(
     {},
     {
       fetchImpl: async () =>
-        new Response(null, { status: 302, headers: { Location: "https://evil.example/latest" } }),
+        new Response(null, { status: 302, headers: { Location: "https://evil.example/releases/tag/v9.9.9" } }),
     }
   );
   assert.equal(redirRes.ok, false);
-  assert.ok(String(redirRes.error || "").includes("302"));
+  assert.equal(redirRes.update_available, false);
 
-  // Prerelease tag is rejected
+  // Prerelease tag in Location is rejected
   updates.resetUpdateCheckCache();
   const preRes = await updates.checkUpstreamRelease(
     {},
     {
       fetchImpl: async () =>
-        new Response(
-          JSON.stringify({ tag_name: "v9.9.9-rc.1", draft: false, prerelease: true }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        ),
+        new Response(null, {
+          status: 302,
+          headers: { Location: "https://github.com/yfladgit/QuietPulse/releases/tag/v9.9.9-rc.1" },
+        }),
     }
   );
   assert.equal(preRes.ok, false);
@@ -3829,20 +3842,16 @@ test("Privacy-first upstream update check: SSRF-safe repo validation, anonymous 
   let globalGhCalls = 0;
   try {
     globalThis.fetch = async (url, init) => {
-      if (String(url).startsWith("https://api.github.com/")) {
+      const u = String(url);
+      if (u.startsWith("https://github.com/")) {
         globalGhCalls += 1;
-        return new Response(
-          JSON.stringify({
-            tag_name: "v9.9.9",
-            name: "v9.9.9",
-            draft: false,
-            prerelease: false,
-            published_at: "2026-12-30T00:00:00Z",
-            html_url: "https://github.com/yfladgit/QuietPulse/releases/tag/v9.9.9",
-            body: "- New release",
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        );
+        if (u.endsWith("/releases/latest")) {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: "https://github.com/yfladgit/QuietPulse/releases/tag/v9.9.9" },
+          });
+        }
+        return new Response("", { status: 404 });
       }
       return origFetch(url, init);
     };
@@ -3861,11 +3870,11 @@ test("Privacy-first upstream update check: SSRF-safe repo validation, anonymous 
     await cron.dispatchWeeklyHealthDigest(env, undefined, nowSec, true);
     assert.equal(globalGhCalls, 0);
 
-    // Case B: enabled in env + opted in -> 1 anonymous GitHub call during weekly digest
+    // Case B: enabled in env + opted in -> queries github.com releases/latest (+ best-effort atom) during weekly digest
     updates.resetUpdateCheckCache();
     const envEnabled = { ...env, UPDATE_CHECK_ENABLED: "true", UPDATE_CHECK_REPO: "yfladgit/QuietPulse" };
     await cron.dispatchWeeklyHealthDigest(envEnabled, undefined, nowSec, true);
-    assert.equal(globalGhCalls, 1);
+    assert.ok(globalGhCalls >= 1);
   } finally {
     globalThis.fetch = origFetch;
     updates.resetUpdateCheckCache();
