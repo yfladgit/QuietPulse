@@ -83,6 +83,7 @@ let manageSearchQuery = "";
 let viewMode: "cards" | "table" = "cards";
 let isDraggingCard = false;
 let activeEventCat = "all";
+let activeEventNode = "all";
 let scriptServerId = "";
 const freshPlainTokens = new Map<string, string>(); // In-memory only right after create/rotate
 let freshEnrollToken: {
@@ -110,6 +111,10 @@ let isRefreshingOverview = false;
 
 function $(id: string): HTMLElement {
   return document.getElementById(id)!;
+}
+
+function isDemoMode(): boolean {
+  return Boolean((window as unknown as { __QP_DEMO_MODE__?: boolean }).__QP_DEMO_MODE__);
 }
 
 function getScriptOrigin(): string {
@@ -197,6 +202,7 @@ function captureServersFocusSelector(): string | null {
 
   const prefix = inCards ? "#cards-grid " : "#servers-tbody ";
   if (active.dataset.dragId) return `${prefix}[data-drag-id="${cssEscapeAttr(active.dataset.dragId)}"]`;
+  if (active.dataset.cardMenu) return `${prefix}[data-card-menu="${cssEscapeAttr(active.dataset.cardMenu)}"]`;
   if (active.dataset.muteId) return `${prefix}[data-mute-id="${cssEscapeAttr(active.dataset.muteId)}"]`;
   if (active.dataset.editId) return `${prefix}[data-edit-id="${cssEscapeAttr(active.dataset.editId)}"]`;
   if (active.dataset.scriptId) return `${prefix}[data-script-id="${cssEscapeAttr(active.dataset.scriptId)}"]`;
@@ -228,10 +234,24 @@ function applyThemeChoice(mode: "system" | "light" | "dark"): void {
     // ignore storage errors
   }
 
-  document.querySelectorAll<HTMLButtonElement>(".qp-theme-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.themeMode === mode);
-  });
+  currentThemeMode = mode;
+  const cycleBtn = document.getElementById("btn-theme-cycle");
+  if (cycleBtn) {
+    cycleBtn.querySelectorAll<SVGElement>("[data-theme-icon]").forEach((svg) => {
+      svg.toggleAttribute("hidden", svg.getAttribute("data-theme-icon") !== mode);
+    });
+    const label =
+      mode === "system"
+        ? tr("主题：跟随系统", "Theme: system")
+        : mode === "light"
+          ? tr("主题：浅色", "Theme: light")
+          : tr("主题：深色", "Theme: dark");
+    cycleBtn.title = label;
+    cycleBtn.setAttribute("aria-label", label);
+  }
 }
+
+let currentThemeMode: "system" | "light" | "dark" = "system";
 
 function initThemeControls(): void {
   let initial: "system" | "light" | "dark" = "system";
@@ -243,11 +263,9 @@ function initThemeControls(): void {
   }
   applyThemeChoice(initial);
 
-  document.querySelectorAll<HTMLButtonElement>(".qp-theme-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const m = (btn.dataset.themeMode || "system") as "system" | "light" | "dark";
-      applyThemeChoice(m);
-    });
+  document.getElementById("btn-theme-cycle")?.addEventListener("click", () => {
+    const order = ["system", "light", "dark"] as const;
+    applyThemeChoice(order[(order.indexOf(currentThemeMode) + 1) % order.length]);
   });
 
   window.addEventListener("storage", (e) => {
@@ -324,27 +342,23 @@ function renderFinOpsStrip(servers: ClientServer[]): void {
   strip.innerHTML = `
     <div class="qp-finops-metrics">
       <span class="qp-finops-item">
-        <span>${tr("FinOps 折合月均成本", "FinOps Est. Monthly")}</span>
-        <strong>¥${fin.monthlyTotalCny.toFixed(2)}/${tr("月", "mo")}</strong>
+        <span>${tr("月均成本", "Monthly cost")}</span>
+        <strong>¥${fin.monthlyTotalCny.toFixed(2)}</strong>
       </span>
-      <span class="qp-finops-sep">·</span>
-      <span class="qp-finops-item">
-        <span>${tr("年总持有", "Annual Run-Rate")}</span>
-        <strong>¥${fin.yearlyTotalCny.toFixed(0)}/${tr("年", "yr")}</strong>
-        <span class="qp-muted-xs">(${tr(
-          `${fin.pricedCount}台计费${fin.freeCount > 0 ? ` + ${fin.freeCount}台免费` : ""}${fin.unlabeledCount > 0 ? ` · ${fin.unlabeledCount}台未标价` : ""}`,
-          `${fin.pricedCount} paid${fin.freeCount > 0 ? ` + ${fin.freeCount} free` : ""}${fin.unlabeledCount > 0 ? ` · ${fin.unlabeledCount} unlabeled` : ""}`
-        )})</span>
+      <span class="qp-finops-item" title="${esc(tr(
+        `${fin.pricedCount}台计费${fin.freeCount > 0 ? ` + ${fin.freeCount}台免费` : ""}${fin.unlabeledCount > 0 ? ` · ${fin.unlabeledCount}台未标价` : ""}`,
+        `${fin.pricedCount} paid${fin.freeCount > 0 ? ` + ${fin.freeCount} free` : ""}${fin.unlabeledCount > 0 ? ` · ${fin.unlabeledCount} unlabeled` : ""}`
+      ))}">
+        <span>${tr("年成本", "Yearly")}</span>
+        <strong>¥${fin.yearlyTotalCny.toFixed(0)}</strong>
       </span>
-      <span class="qp-finops-sep">·</span>
       <span class="qp-finops-item ${fin.renewals30dCount > 0 ? "is-warn" : ""}" title="${esc(renewalTooltip)}">
-        <span>${tr("30天内待续费", "Due <=30d")}</span>
+        <span>${tr("30 天内续费", "Renewals in 30d")}</span>
         <strong>${esc(renewalText)}</strong>
       </span>
     </div>
     <div class="qp-finops-actions">
-      <span class="qp-muted-xs qp-mono">USD=${fx.USD} · EUR=${fx.EUR} · HKD=${fx.HKD}</span>
-      <button type="button" class="qp-mini-action" data-open-fx="1">${tr("离线汇率微调", "FX Rates")}</button>
+      <button type="button" class="qp-mini-action qp-mini-quiet" data-open-fx="1" title="USD=${fx.USD} · EUR=${fx.EUR} · HKD=${fx.HKD}">${tr("汇率", "FX rates")}</button>
     </div>
   `;
 }
@@ -406,88 +420,72 @@ function renderHeroKpis(data: OverviewResponse): void {
   const onlineRatio = total > 0 ? (online / total) * 100 : 100;
 
   const notify = data.notify_summary;
-  const activeChannelParts: string[] = [];
-  if (notify.provider && notify.provider !== "none") activeChannelParts.push(notify.provider);
-  if (notify.wecom_enabled) activeChannelParts.push(tr("企微", "WeCom"));
-  if (notify.telegram_enabled) activeChannelParts.push("TG");
-  if (notify.bark_enabled) activeChannelParts.push("Bark");
-  if (notify.feishu_enabled) activeChannelParts.push(tr("飞书", "Feishu"));
-  if (notify.dingtalk_enabled) activeChannelParts.push(tr("钉钉", "DingTalk"));
-  if (notify.discord_enabled) activeChannelParts.push("Discord");
-  if (notify.ntfy_enabled) activeChannelParts.push("Ntfy");
-  const activeChannelSummary =
-    activeChannelParts.length > 0 ? activeChannelParts.join("+") : tr("未启用", "None");
-
   const notifyIssue =
     notify.enabled && notify.config_ready === false && notify.config_issue
       ? notify.config_issue
       : notify.enabled && !notify.email_to && notify.provider !== "console" && notify.provider !== "none"
         ? tr("未配置收件邮箱", "Missing recipient email")
         : "";
-  const notifyFootHtml = notifyIssue
-    ? `<button type="button" class="qp-kpi-warn-btn" data-jump-notify="1" title="${tr("点击前往配置告警通道", "Configure alert channels")}">⚠ ${esc(notifyIssue)}</button>`
-    : `<span class="qp-mono">${esc(notify.enabled ? activeChannelSummary : tr("告警已停用", "Alerts Off"))}</span>`;
+
+  // D1 quota is platform metadata, not fleet health: surface it on the System page instead.
+  const d1El = document.getElementById("sys-d1-usage");
+  if (d1El) {
+    d1El.textContent = tr(
+      `写入 ${d1.writes_pct}% · 读取 ${d1.reads_pct}%（免费额度/日）`,
+      `Writes ${d1.writes_pct}% · Reads ${d1.reads_pct}% (free tier / day)`
+    );
+  }
+
+  const attention = srvs.filter(needsAttention);
+  const attnNames = attention.slice(0, 2).map((s) => esc(s.name)).join(tr("、", ", "));
+  const attnMore = attention.length > 2 ? tr(` 等 ${attention.length} 台`, ` +${attention.length - 2}`) : "";
+  const unit = (n: number) => tr(`${n} 台`, `${n}`);
 
   $("kpi-strip").innerHTML = `
     <div class="qp-kpi-card">
-      <div class="qp-kpi-top">
-        <span class="qp-kpi-label">${tr("集群在线态势", "Fleet Availability")}</span>
-        <span class="qp-kpi-icon" style="background: rgba(16,185,129,0.14); color: var(--c-emerald);">●</span>
-      </div>
-      <div class="qp-kpi-val">${online} <span style="font-size: 0.95rem; color: var(--fg-muted); font-weight: 500;">/ ${total} ${tr("在线", "Online")}</span></div>
+      <span class="qp-kpi-label">${tr("在线", "Online")}</span>
+      <div class="qp-kpi-val">${online}<span class="qp-kpi-unit">/ ${total}</span></div>
       <div class="qp-mini-track">
         <div class="qp-mini-fill" style="inline-size: ${onlineRatio}%; background: var(--c-emerald);"></div>
         ${offline > 0 ? `<div class="qp-mini-fill" style="inline-size: ${(offline / Math.max(1, total)) * 100}%; background: var(--c-rose);"></div>` : ""}
       </div>
       <div class="qp-kpi-foot">
-        <span>${tr(`海外 ${overseasOnline}/${overseasTotal} · 国内 ${cnOnline}/${cnTotal}`, `Overseas ${overseasOnline}/${overseasTotal} · CN ${cnOnline}/${cnTotal}`)}</span>
-        <span class="qp-mono" style="color: ${offline > 0 ? "var(--c-rose)" : "var(--c-emerald)"}">${offline > 0 ? tr(`${offline} 台失联`, `${offline} Offline`) : tr("全员健康", "All Healthy")}</span>
+        <span>${tr(`海外 ${overseasOnline}/${overseasTotal} · 国内 ${cnOnline}/${cnTotal}`, `Overseas ${overseasOnline}/${overseasTotal} · China ${cnOnline}/${cnTotal}`)}</span>
+        ${offline > 0 ? `<span class="qp-kpi-bad">${tr(`${offline} 台离线`, `${offline} offline`)}</span>` : ""}
       </div>
     </div>
 
     <div class="qp-kpi-card">
-      <div class="qp-kpi-top">
-        <span class="qp-kpi-label">${tr("集群实时总吞吐", "Live Aggregate Throughput")}</span>
-        <span class="qp-kpi-icon" style="background: rgba(6,182,212,0.14); color: var(--c-cyan);">⇄</span>
-      </div>
-      <div class="qp-kpi-val" style="font-size: 1.22rem;">
+      <span class="qp-kpi-label">${tr("实时吞吐", "Throughput")}</span>
+      <div class="qp-kpi-val qp-kpi-val-sm">
         <span class="qp-rate-rx">↓ ${fmtRate(totalRxRate)}</span>
       </div>
       <div class="qp-kpi-foot">
-        <span class="qp-mono qp-rate-tx">↑ ${fmtRate(totalTxRate)} ${tr("出站", "TX")}</span>
-        <span>${tr("60s 采样均速", "60s Avg Rate")}</span>
+        <span class="qp-mono qp-rate-tx">↑ ${fmtRate(totalTxRate)}</span>
+        <span>${tr("近 1 分钟", "last 1 min")}</span>
       </div>
     </div>
 
     <div class="qp-kpi-card">
-      <div class="qp-kpi-top">
-        <span class="qp-kpi-label">${tr("当月计费流量池", "Monthly Traffic Pool")}${excludedCount > 0 ? tr(` (已排除 ${excludedCount} 台)`, ` (${excludedCount} excl.)`) : ""}</span>
-        <span class="qp-kpi-icon" style="background: rgba(139,92,246,0.14); color: var(--c-violet);">◈</span>
-      </div>
-      <div class="qp-kpi-val">${totalBillableText} <span style="font-size: 0.9rem; color: var(--fg-muted); font-weight: 500;">/ ${totalQuotaGB} GB</span></div>
+      <span class="qp-kpi-label">${tr("本月流量", "Monthly traffic")}${excludedCount > 0 ? `<span class="qp-kpi-note" title="${tr(`${excludedCount} 台未计入流量池`, `${excludedCount} excluded from pool`)}">ⓘ</span>` : ""}</span>
+      <div class="qp-kpi-val">${totalBillableText}<span class="qp-kpi-unit">/ ${totalQuotaGB} GB</span></div>
       <div class="qp-mini-track">
-        <div class="qp-mini-fill" style="inline-size: ${poolPct.toFixed(1)}%; background: linear-gradient(90deg, var(--c-cyan), var(--c-indigo));"></div>
+        <div class="qp-mini-fill" style="inline-size: ${poolPct.toFixed(1)}%; background: var(--c-cyan);"></div>
       </div>
       <div class="qp-kpi-foot">
-        <span>${tr("最高占比", "Highest")}: ${topTrafficNode ? esc(topTrafficNode.name) : "—"}</span>
+        <span>${tr("最高", "Top")}: ${topTrafficNode ? esc(topTrafficNode.name) : "—"}</span>
         <span class="qp-mono">${topTrafficNode ? `${topTrafficNode.traffic_pct}%` : "0%"}</span>
       </div>
     </div>
 
-    <div class="qp-kpi-card">
-      <div class="qp-kpi-top">
-        <span class="qp-kpi-label">${tr("CF D1 免费配额预估", "CF D1 Free Quota Est.")}</span>
-        <span class="qp-kpi-icon" style="background: rgba(99,102,241,0.14); color: var(--c-indigo);">⚡</span>
-      </div>
-      <div class="qp-kpi-val">${d1.writes_pct}% <span style="font-size: 0.9rem; color: var(--fg-muted); font-weight: 500;">${tr("日写入占比", "Daily Writes")}</span></div>
-      <div class="qp-mini-track">
-        <div class="qp-mini-fill" style="inline-size: ${Math.min(100, d1.writes_pct)}%; background: ${d1.writes_pct >= 85 ? "var(--c-amber)" : "var(--c-indigo)"};"></div>
-      </div>
+    <button type="button" class="qp-kpi-card qp-kpi-action ${attention.length > 0 ? "is-attn" : ""}" data-kpi-filter="attention">
+      <span class="qp-kpi-label">${tr("需关注", "Needs attention")}</span>
+      <div class="qp-kpi-val">${attention.length > 0 ? unit(attention.length) : tr("无", "None")}</div>
       <div class="qp-kpi-foot">
-        <span>${tr(`日扫描读: ${d1.reads_pct}% (5M上限)`, `Reads: ${d1.reads_pct}% of 5M`)}</span>
-        ${notifyFootHtml}
+        <span>${attention.length > 0 ? `${attnNames}${attnMore}` : tr("所有节点运行正常", "All nodes healthy")}</span>
+        ${notifyIssue ? `<span class="qp-kpi-bad" data-jump-notify="1" title="${esc(notifyIssue)}">${tr("通知未配置", "Alerts not set")}</span>` : ""}
       </div>
-    </div>
+    </button>
   `;
 }
 
@@ -559,8 +557,8 @@ function renderServersView(): void {
   if (list.length === 0) {
     const qText = searchQuery.trim();
     $("search-empty-title").textContent = qText
-      ? `未找到匹配 "${qText}" 的服务器`
-      : "当前筛选条件下暂无服务器";
+      ? tr(`没有匹配“${qText}”的节点`, `No nodes match "${qText}"`)
+      : tr("当前筛选下没有节点", "No nodes in this filter");
     searchEmptyEl.hidden = false;
     cardsEl.hidden = true;
     tableEl.hidden = true;
@@ -571,61 +569,73 @@ function renderServersView(): void {
   cardsEl.hidden = viewMode !== "cards";
   tableEl.hidden = viewMode !== "table";
 
+  const pctOf = (used: number, total: number) =>
+    total > 0 ? Math.min(100, Math.round((used / total) * 1000) / 10) : 0;
+  // Single disk metric used by both cards & table: the fullest mount (most actionable),
+  // pairing its exact used/total bytes so the percentage and capacity subtitle always match.
+  const diskSummaryOf = (s: ClientServer) => {
+    let pct = pctOf(s.disk_used_bytes, s.disk_total_bytes);
+    let used = s.disk_used_bytes;
+    let total = s.disk_total_bytes;
+    const mounts = (s.disk_mounts || []).filter((m) => m.total_bytes > 0);
+    for (const m of mounts) {
+      const mp = pctOf(m.used_bytes, m.total_bytes);
+      if (mp > pct) {
+        pct = mp;
+        used = m.used_bytes;
+        total = m.total_bytes;
+      }
+    }
+    const title =
+      mounts.length > 1
+        ? mounts
+            .map(
+              (m) =>
+                `${m.path} ${fmtBytesCompact(m.used_bytes)}/${fmtBytesCompact(m.total_bytes)} (${pctOf(m.used_bytes, m.total_bytes).toFixed(0)}%)`
+            )
+            .join(" · ")
+        : "";
+    return { pct, used, total, title };
+  };
+  const expiryInfo = (s: ClientServer) => {
+    const price = s.price_label ? ` · ${esc(s.price_label)}` : "";
+    if (s.days_until_expiry === null) {
+      return { text: `${tr("长期", "No expiry")}${price}`, short: tr("长期", "No expiry"), level: "" };
+    }
+    const d = s.days_until_expiry;
+    const short =
+      d < 0
+        ? tr(`已过期 ${Math.abs(d)} 天`, `${Math.abs(d)}d overdue`)
+        : d === 0
+          ? tr("今天到期", "Due today")
+          : tr(`${d} 天后到期`, `Due in ${d}d`);
+    return { text: `${short}${price}`, short, level: d <= 7 ? "warn" : d <= 30 ? "soon" : "" };
+  };
+
   cardsEl.innerHTML = list
     .map((s) => {
       const isOff = s.status === "offline";
       const isPending = s.status === "pending";
       const warnState = !isOff && !isPending && needsAttention(s);
       const cardState = isOff ? "offline" : isPending ? "pending" : warnState ? "warn" : "ok";
+      const noData = isOff || isPending;
 
-      const memPct =
-        s.mem_total_bytes > 0
-          ? Math.min(100, Math.round((s.mem_used_bytes / s.mem_total_bytes) * 1000) / 10)
-          : 0;
-      let diskPct =
-        s.disk_total_bytes > 0
-          ? Math.min(100, Math.round((s.disk_used_bytes / s.disk_total_bytes) * 1000) / 10)
-          : 0;
-      if (s.disk_mounts && s.disk_mounts.length > 1) {
-        for (const m of s.disk_mounts) {
-          if (m.total_bytes > 0) {
-            const mp = Math.min(100, Math.round((m.used_bytes / m.total_bytes) * 1000) / 10);
-            if (mp > diskPct) diskPct = mp;
-          }
-        }
-      }
+      const memPct = pctOf(s.mem_used_bytes, s.mem_total_bytes);
+      const disk = diskSummaryOf(s);
 
-      const statusClass = isOff
-        ? "qp-status-offline"
+      const statusHtml = isOff
+        ? `<span class="qp-status-pill qp-status-offline">${tr("离线", "Offline")} · ${fmtAgo(s.last_seen_at, serverTimeSec)}</span>`
         : isPending
-          ? "qp-status-pending"
-          : "qp-status-online";
-      const statusLabel = isOff
-        ? `✕ ${tr("离线", "Offline")} · ${fmtAgo(s.last_seen_at, serverTimeSec)}`
-        : isPending
-          ? tr("○ 待首次上报", "○ Pending")
-          : `● ${fmtAgo(s.last_seen_at, serverTimeSec)}`;
+          ? `<span class="qp-status-pill qp-status-pending">${tr("等待接入", "Pending")}</span>`
+          : `<span class="qp-status-dot" title="${tr("最近上报", "Last report")}">${fmtAgo(s.last_seen_at, serverTimeSec)}</span>`;
 
       const quotaFillClass = s.traffic_pct >= 92 ? "crit" : s.traffic_pct >= 80 ? "warn" : "";
+      const exp = expiryInfo(s);
 
-      let expiryText = s.price_label
-        ? `${tr("长期有效", "Permanent")} · ${esc(s.price_label)}`
-        : tr("长期有效", "Permanent");
-      let expiryWarn = false;
-      if (s.days_until_expiry !== null) {
-        expiryWarn = s.days_until_expiry <= 7;
-        const dTxt =
-          s.days_until_expiry < 0
-            ? tr(`已过期 ${Math.abs(s.days_until_expiry)} 天`, `${Math.abs(s.days_until_expiry)}d overdue`)
-            : s.days_until_expiry === 0
-              ? tr("今日到期", "Due today")
-              : tr(`${s.days_until_expiry} 天后到期`, `Due in ${s.days_until_expiry}d`);
-        expiryText = `${expiryWarn ? "⚠ " : "⏳ "}${dTxt}${s.price_label ? ` · ${esc(s.price_label)}` : ""}`;
-      }
-
+      const regionText = `${esc(s.region_code || "VPS")}${s.region_label ? ` · ${esc(s.region_label)}` : ""}`;
       const subInfo = isPending
-        ? esc(s.notes || tr("复制部署脚本到服务器即可激活心跳", "Run deploy script on host to activate"))
-        : `${esc(shortOsName(s.os_info))}${s.arch ? ` · ${esc(s.arch)}` : ""} · ${tr("运行", "Up")} ${fmtUptime(s.uptime_sec)}`;
+        ? tr("在主机上运行安装命令即可上线", "Run the install command on the host")
+        : `${esc(shortOsName(s.os_info))} · ${tr("运行", "up")} ${fmtUptime(s.uptime_sec)}`;
 
       const latestCpuPeak =
         s.sparkline.length > 0
@@ -637,116 +647,84 @@ function renderServersView(): void {
       const resAlerts = describeResourceAlertMask(s.resource_alert_mask);
       const chipParts: string[] = [];
       if (isMuted) {
-        chipParts.push(`<span class="qp-res-alert-chip muted" title="${tr("维护静音期内暂停外部告警推送，数据采集与流量累计保持 100% 正常", "Alerts muted; telemetry & billing stay 100% active")}">🔕 ${tr(`维护静音剩 ${esc(muteRem)}`, `Muted (${esc(muteRem)})`)}</span>`);
+        chipParts.push(`<span class="qp-res-alert-chip muted">${tr(`已静音 · 剩 ${esc(muteRem)}`, `Muted · ${esc(muteRem)} left`)}</span>`);
       }
       if ((s.oom_kills || 0) > 0) {
-        chipParts.push(`<span class="qp-res-alert-chip crit" title="${tr("本次启动周期内核发生过 OOM 强杀进程", "Kernel OOM kill(s) recorded this boot")}">🚨 ${tr("内核 OOM", "Kernel OOM")} ×${s.oom_kills}</span>`);
+        chipParts.push(`<span class="qp-res-alert-chip crit">${tr("内核 OOM", "Kernel OOM")} ×${s.oom_kills}</span>`);
       }
       for (const a of resAlerts) {
-        chipParts.push(`<span class="qp-res-alert-chip">⚠ ${esc(a)}</span>`);
+        chipParts.push(`<span class="qp-res-alert-chip">${esc(a)}</span>`);
       }
       const resAlertStripHtml =
         chipParts.length > 0 ? `<div class="qp-res-alert-strip">${chipParts.join("")}</div>` : "";
-      const tcpSnippet =
-        !isOff && !isPending && (s.tcp_inuse || 0) > 0 ? ` · TCP ${s.tcp_inuse}` : "";
-      const diskSubTitle =
-        s.disk_mounts && s.disk_mounts.length > 1
-          ? tr(`磁盘(${s.disk_mounts.length}挂载)`, `Disk(${s.disk_mounts.length})`)
-          : tr("磁盘", "Disk");
+
+      const ring = (title: string, pct: number, sub: string, tip = "") => `
+        <div class="qp-ring-item"${tip ? ` title="${esc(tip)}"` : ""}>
+          ${buildRadialGaugeSvg(noData ? 0 : pct, gaugeStrokeColor(pct))}
+          <div class="qp-ring-meta">
+            <span class="qp-ring-title">${title}</span>
+            <span class="qp-ring-val">${noData ? "—" : `${pct.toFixed(0)}%`}</span>
+            <span class="qp-ring-sub">${sub}</span>
+          </div>
+        </div>`;
 
       return `
         <article class="qp-node-card" data-state="${cardState}" data-server-id="${esc(s.id)}" data-detail-id="${esc(s.id)}">
-          <div class="qp-node-top">
-            <div class="qp-region-emblem ${regionEmblemClass(s.region_code)}">
-              <span>${esc(s.region_code || "VPS")}</span>
+          <div class="qp-node-head">
+            <div class="qp-node-title">
+              <h2 class="qp-node-name" title="${esc(s.name)}">${esc(s.name)}</h2>
+              ${s.notes && !isPending ? `<span class="qp-node-info" title="${esc(s.notes)}" aria-label="${tr("备注", "Notes")}: ${esc(s.notes)}">ⓘ</span>` : ""}
             </div>
-            <h2 class="qp-node-name" title="${esc(s.name)}">${esc(s.name)}</h2>
             <div class="qp-node-top-right">
-              <span class="qp-status-pill ${statusClass}">${statusLabel}</span>
-              <button type="button" class="qp-drag-handle" data-drag-id="${esc(s.id)}" aria-label="${tr(`拖动或按方向键调整 ${esc(s.name)} 排序`, `Reorder ${esc(s.name)}`)}" title="${tr("拖动调整排序（选中后可用 ←/→ 方向键移动）", "Drag or use Arrow keys to reorder")}">
+              ${statusHtml}
+              <button type="button" class="qp-drag-handle" data-drag-id="${esc(s.id)}" aria-label="${tr(`拖动或按方向键调整 ${esc(s.name)} 排序`, `Reorder ${esc(s.name)}`)}" title="${tr("拖动排序", "Drag to reorder")}">
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="3.5" r="1.2"/><circle cx="10.5" cy="3.5" r="1.2"/><circle cx="5.5" cy="8" r="1.2"/><circle cx="10.5" cy="8" r="1.2"/><circle cx="5.5" cy="12.5" r="1.2"/><circle cx="10.5" cy="12.5" r="1.2"/></svg>
               </button>
             </div>
             <div class="qp-node-sub-row">
-              ${s.region_label ? `<span class="qp-node-loc" title="${esc(s.region_label)}">${esc(s.region_label)}</span>` : ""}
+              <span class="qp-node-loc ${regionEmblemClass(s.region_code)}" title="${regionText}">${regionText}</span>
               <span class="qp-node-sub" title="${subInfo}">${subInfo}</span>
             </div>
           </div>
 
-          <div class="qp-gauges-tray">
-            <div class="qp-rings-row">
-              <div class="qp-ring-item">
-                ${buildRadialGaugeSvg(isOff ? 0 : s.cpu_pct, gaugeStrokeColor(s.cpu_pct))}
-                <div class="qp-ring-meta">
-                  <span class="qp-ring-title">CPU</span>
-                  <span class="qp-ring-val">${isOff || isPending ? "—" : `${s.cpu_pct.toFixed(1)}%`}</span>
-                  <span class="qp-ring-sub">L1 ${isOff || isPending ? "—" : s.load_1.toFixed(2)}</span>
-                </div>
-              </div>
+          <div class="qp-rings-row">
+            ${ring("CPU", s.cpu_pct, noData ? "" : `load ${s.load_1.toFixed(2)}`)}
+            ${ring(tr("内存", "RAM"), memPct, noData ? "" : `${fmtBytesCompact(s.mem_used_bytes)} / ${fmtBytesCompact(s.mem_total_bytes)}`)}
+            ${ring(tr("磁盘", "Disk"), disk.pct, noData ? "" : `${fmtBytesCompact(disk.used)} / ${fmtBytesCompact(disk.total)}`, noData ? "" : disk.title)}
+          </div>
 
-              <div class="qp-ring-item">
-                ${buildRadialGaugeSvg(isOff ? 0 : memPct, gaugeStrokeColor(memPct))}
-                <div class="qp-ring-meta">
-                  <span class="qp-ring-title">${tr("内存", "RAM")}</span>
-                  <span class="qp-ring-val">${isOff || isPending ? "—" : `${memPct.toFixed(0)}%`}</span>
-                  <span class="qp-ring-sub">${fmtBytesCompact(s.mem_used_bytes)}/${fmtBytesCompact(s.mem_total_bytes)}</span>
-                </div>
-              </div>
-
-              <div class="qp-ring-item">
-                ${buildRadialGaugeSvg(isOff ? 0 : diskPct, gaugeStrokeColor(diskPct))}
-                <div class="qp-ring-meta">
-                  <span class="qp-ring-title">${diskSubTitle}</span>
-                  <span class="qp-ring-val">${isOff || isPending ? "—" : `${diskPct.toFixed(0)}%`}</span>
-                  <span class="qp-ring-sub">${fmtBytesCompact(s.disk_used_bytes)}/${fmtBytesCompact(s.disk_total_bytes)}</span>
-                </div>
-              </div>
+          <div class="qp-spark-wrap">
+            <div class="qp-spark-head">
+              <span>${tr("CPU 走势", "CPU trend")}</span>
+              <span>${tr("峰值", "peak")} ${latestCpuPeak}%</span>
             </div>
-
-            <div class="qp-spark-wrap">
-              <div class="qp-spark-head">
-                <span>${tr(`近期负载脉搏 (${s.sparkline.length} 点)`, `Load Pulse (${s.sparkline.length} pts)`)}</span>
-                <span>${tr("峰值", "Peak")} ${latestCpuPeak}%${tcpSnippet}${s.swap_total_bytes > 0 ? ` · Swap ${fmtBytesCompact(s.swap_used_bytes)}` : ""}</span>
-              </div>
-              ${buildCardSparklineSvg(s.id, s.sparkline, isOff)}
-            </div>
+            ${buildCardSparklineSvg(s.id, s.sparkline, isOff)}
           </div>
 
           <div class="qp-traffic-box">
-            <div class="qp-rate-row">
-              <span style="color: var(--fg-muted)">${tr("近 1m 速率", "1m Rate")}</span>
-              <span class="qp-rate-badges">
-                <span class="qp-rate-rx">↓ ${isOff ? "0 B/s" : fmtRate(s.rx_rate_bps)}</span>
-                <span class="qp-rate-tx">↑ ${isOff ? "0 B/s" : fmtRate(s.tx_rate_bps)}</span>
-              </span>
-            </div>
-
             <div class="qp-quota-row">
-              <span style="color: var(--fg-muted)">
-                ${billingModeLabel(s.billing_mode)} · ${tr(`${s.billing_reset_day}日重置`, `Day ${s.billing_reset_day}`)}${s.exclude_from_total ? tr(" · 独立池", " · Excl.") : ""}
+              <span class="qp-quota-label">${tr("本月流量", "This month")}
+                <span class="qp-rate-badges" title="${tr("实时速率", "Live rate")}">
+                  <span class="qp-rate-rx">↓ ${isOff ? "0 B/s" : fmtRate(s.rx_rate_bps)}</span>
+                  <span class="qp-rate-tx">↑ ${isOff ? "0 B/s" : fmtRate(s.tx_rate_bps)}</span>
+                </span>
               </span>
-              <span class="qp-mono" style="font-weight: 600; color: ${s.traffic_pct >= 80 ? "var(--c-amber)" : "var(--fg)"}">
-                ${fmtGB(s.cycle_billable_bytes, s.traffic_unit_base)} / ${s.monthly_quota_gb} ${unitLabel} (${s.traffic_pct}%)
+              <span class="qp-mono qp-quota-val ${s.traffic_pct >= 80 ? "is-warn" : ""}" title="${billingModeLabel(s.billing_mode)} · ${tr(`每月 ${s.billing_reset_day} 日重置`, `resets on day ${s.billing_reset_day}`)}${s.exclude_from_total ? tr(" · 不计入总池", " · excluded from pool") : ""}">
+                ${fmtGB(s.cycle_billable_bytes, s.traffic_unit_base)} / ${s.monthly_quota_gb} ${unitLabel}
               </span>
             </div>
-
-            <div class="qp-quota-bar" title="${tr(`已消耗 ${s.traffic_pct}%，距离下次重置还有 ${s.days_until_reset} 天`, `${s.traffic_pct}% used, resets in ${s.days_until_reset}d`)}">
+            <div class="qp-quota-bar" title="${tr(`已用 ${s.traffic_pct}%，${s.days_until_reset} 天后重置`, `${s.traffic_pct}% used, resets in ${s.days_until_reset}d`)}">
               <div class="qp-quota-fill ${quotaFillClass}" style="inline-size: ${s.traffic_pct}%"></div>
-              <div class="qp-quota-tick80" aria-hidden="true"></div>
             </div>
           </div>
 
           ${resAlertStripHtml}
-          ${s.notes && !isPending ? `<div class="qp-node-note" title="${esc(s.notes)}">${tr("备注：", "Note: ")}${esc(s.notes)}</div>` : ""}
 
           <div class="qp-node-foot">
-            <span class="qp-expiry-chip ${expiryWarn ? "warn" : ""}">${expiryText}</span>
-            <div class="qp-card-actions">
-              <button type="button" class="qp-mini-action ${isMuted ? "qp-mini-muted-active" : ""}" data-mute-id="${esc(s.id)}" data-mute-mins="${isMuted ? "0" : "60"}" title="${isMuted ? tr("点击立即解除维护静音", "Unmute alerts now") : tr("一键开启 1 小时维护静音（详情弹窗可选 6h / 24h）", "Mute alerts for 1h (6h/24h available in details)")}">${isMuted ? tr("解除静音", "Unmute") : tr("静音1h", "Mute 1h")}</button>
-              <button type="button" class="qp-mini-action" data-edit-id="${esc(s.id)}" aria-label="${tr(`配置 ${esc(s.name)}`, `Edit ${esc(s.name)}`)}">${tr("配置", "Edit")}</button>
-              <button type="button" class="qp-mini-action" data-script-id="${esc(s.id)}" aria-label="${tr(`脚本 — ${esc(s.name)}`, `Script — ${esc(s.name)}`)}">${tr("脚本", "Script")}</button>
-              <button type="button" class="qp-mini-action qp-mini-trend" data-trend-id="${esc(s.id)}" aria-label="${tr(`趋势 — 查看 ${esc(s.name)} 历史图表`, `Charts — ${esc(s.name)}`)}">${tr("趋势 →", "Charts →")}</button>
-            </div>
+            <span class="qp-expiry-chip ${exp.level}" title="${exp.text}">${exp.text}</span>
+            <button type="button" class="qp-card-more" data-card-menu="${esc(s.id)}" data-muted="${isMuted ? "1" : "0"}" aria-haspopup="menu" aria-label="${tr(`${esc(s.name)} 的更多操作`, `More actions for ${esc(s.name)}`)}" title="${tr("更多操作", "More")}">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+            </button>
           </div>
         </article>
       `;
@@ -757,50 +735,40 @@ function renderServersView(): void {
     .map((s) => {
       const isOff = s.status === "offline";
       const isPending = s.status === "pending";
-      const memPct =
-        s.mem_total_bytes > 0 ? Math.round((s.mem_used_bytes / s.mem_total_bytes) * 100) : 0;
-      const diskPct =
-        s.disk_total_bytes > 0 ? Math.round((s.disk_used_bytes / s.disk_total_bytes) * 100) : 0;
-      const expStr =
-        s.days_until_expiry === null
-          ? tr("长期", "Perpetual")
-          : s.days_until_expiry < 0
-            ? tr(`已过期 ${Math.abs(s.days_until_expiry)} 天`, `Expired ${Math.abs(s.days_until_expiry)}d`)
-            : s.days_until_expiry === 0
-              ? tr("今日到期", "Due today")
-              : tr(`${s.days_until_expiry} 天`, `${s.days_until_expiry}d`);
+      const memPct = Math.round(pctOf(s.mem_used_bytes, s.mem_total_bytes));
+      const diskPct = Math.round(diskSummaryOf(s).pct);
+      const exp = expiryInfo(s);
+      const muteRem = fmtMuteRemaining(s.muted_until, serverTimeSec);
 
       return `
         <tr class="clickable" data-detail-id="${esc(s.id)}">
-          <td data-label="${tr("服务器 / 区域", "Server / Region")}" class="qp-td-lead">
+          <td data-label="${tr("节点", "Node")}" class="qp-td-lead">
             <div class="qp-td-main">
               <strong>${esc(s.name)}</strong>
-              <span style="color: var(--fg-muted); font-size: 0.75rem;"> (${esc(s.region_code)}${s.region_label ? `·${esc(s.region_label)}` : ""}${s.mem_total_bytes > 0 ? ` · ${s.cpu_cores || 1}C/${fmtBytesCompact(s.mem_total_bytes)}` : ""})</span>
-              ${s.notes ? `<div class="qp-muted-xs" style="margin-top: 0.12rem;">${esc(s.notes)}</div>` : ""}
+              <span class="qp-muted-xs"> ${esc(s.region_code)}${s.region_label ? ` · ${esc(s.region_label)}` : ""}</span>
             </div>
           </td>
-          <td data-label="${tr("状态 / 心跳", "Status / Heartbeat")}" class="qp-mono qp-nowrap-cell">
-            <span style="color: ${isOff ? "var(--c-rose)" : isPending ? "var(--fg-muted)" : "var(--c-emerald)"}">
-              ${isOff ? tr("✕ 离线", "✕ Offline") : isPending ? tr("○ 待上报", "○ Pending") : tr("● 在线", "● Online")}
+          <td data-label="${tr("状态", "Status")}" class="qp-nowrap-cell">
+            <span class="${isOff ? "qp-txt-bad" : isPending ? "qp-txt-muted" : "qp-txt-ok"}">
+              ${isOff ? tr("离线", "Offline") : isPending ? tr("等待接入", "Pending") : tr("在线", "Online")}
             </span>
-            <span style="color: var(--fg-muted)"> · ${fmtAgo(s.last_seen_at, serverTimeSec)}</span>
+            <span class="qp-muted-xs qp-mono"> ${fmtAgo(s.last_seen_at, serverTimeSec)}</span>
+            ${muteRem ? `<span class="qp-muted-xs"> · ${tr("已静音", "muted")}</span>` : ""}
           </td>
-          <td data-label="CPU (Load)" class="num qp-mono qp-nowrap-cell">${isOff || isPending ? "—" : `${s.cpu_pct.toFixed(1)}% (${s.load_1.toFixed(2)})`}</td>
+          <td data-label="CPU" class="num qp-mono qp-nowrap-cell">${isOff || isPending ? "—" : `${s.cpu_pct.toFixed(1)}%`}</td>
           <td data-label="${tr("内存", "Memory")}" class="num qp-mono qp-nowrap-cell">${isOff || isPending ? "—" : `${memPct}%`}</td>
           <td data-label="${tr("磁盘", "Disk")}" class="num qp-mono qp-nowrap-cell">${isOff || isPending ? "—" : `${diskPct}%`}</td>
-          <td data-label="${tr("近1m均速", "1m Avg Rate")}" class="num qp-mono qp-rate-cell">↓${isOff || isPending ? "0 B/s" : fmtRate(s.rx_rate_bps)} ↑${isOff || isPending ? "0 B/s" : fmtRate(s.tx_rate_bps)}</td>
-          <td data-label="${tr("月度计费流量", "Monthly Quota")}" class="qp-mono qp-nowrap-cell">
-            <span style="color: ${s.traffic_pct >= 80 ? "var(--c-amber)" : "var(--fg)"}">
+          <td data-label="${tr("实时速率", "Live Rate")}" class="num qp-mono qp-rate-cell">↓${isOff || isPending ? "0 B/s" : fmtRate(s.rx_rate_bps)} ↑${isOff || isPending ? "0 B/s" : fmtRate(s.tx_rate_bps)}</td>
+          <td data-label="${tr("本月流量", "Monthly Traffic")}" class="qp-mono qp-nowrap-cell">
+            <span class="${s.traffic_pct >= 80 ? "qp-txt-warn" : ""}">
               ${fmtGB(s.cycle_billable_bytes, s.traffic_unit_base)} / ${s.monthly_quota_gb} ${trafficUnitLabel(s.traffic_unit_base)} (${s.traffic_pct}%)
             </span>
           </td>
-          <td data-label="${tr("续费到期", "Expiry")}" class="num qp-mono qp-nowrap-cell" style="${s.days_until_expiry !== null && s.days_until_expiry <= 7 ? "color: var(--c-amber); font-weight: 700;" : ""}">${expStr}</td>
+          <td data-label="${tr("到期", "Expiry")}" class="num qp-nowrap-cell ${exp.level === "warn" ? "qp-txt-warn" : ""}">${exp.short}</td>
           <td data-label="${tr("操作", "Actions")}" class="num">
-            <div class="qp-table-actions">
-              <button type="button" class="qp-mini-action" data-edit-id="${esc(s.id)}" aria-label="${tr(`配置 ${esc(s.name)}`, `Edit ${esc(s.name)}`)}">${tr("配置", "Edit")}</button>
-              <button type="button" class="qp-mini-action" data-script-id="${esc(s.id)}" aria-label="${tr(`脚本 — ${esc(s.name)}`, `Script — ${esc(s.name)}`)}">${tr("脚本", "Script")}</button>
-              <button type="button" class="qp-mini-action qp-mini-trend" data-trend-id="${esc(s.id)}" aria-label="${tr(`趋势 — 查看 ${esc(s.name)} 历史图表`, `Charts — ${esc(s.name)}`)}">${tr("趋势", "Charts")}</button>
-            </div>
+            <button type="button" class="qp-card-more" data-card-menu="${esc(s.id)}" data-muted="${muteRem ? "1" : "0"}" aria-haspopup="menu" aria-label="${tr(`${esc(s.name)} 的更多操作`, `More actions for ${esc(s.name)}`)}">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+            </button>
           </td>
         </tr>
       `;
@@ -843,7 +811,7 @@ async function commitServerOrderFromDom(
   const movedServer = serversCache.find((s) => s.id === movedId);
   const newPos = serversCache.findIndex((s) => s.id === movedId) + 1;
   if (movedServer && newPos > 0) {
-    announceReorder(`已将 ${movedServer.name} 移至第 ${newPos} 位`);
+    announceReorder(tr(`已将 ${movedServer.name} 移至第 ${newPos} 位`, `Moved ${movedServer.name} to position ${newPos}`));
   }
 
   try {
@@ -869,28 +837,28 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
   pill.className = `qp-status-pill ${srv.status === "offline" ? "qp-status-offline" : srv.status === "pending" ? "qp-status-pending" : "qp-status-online"}`;
   pill.textContent =
     srv.status === "offline"
-      ? `离线 (${fmtAgo(srv.last_seen_at, serverTimeSec)})`
+      ? tr(`离线 · ${fmtAgo(srv.last_seen_at, serverTimeSec)}`, `Offline · ${fmtAgo(srv.last_seen_at, serverTimeSec)}`)
       : srv.status === "pending"
-        ? "待首次上报"
-        : `在线 · ${fmtAgo(srv.last_seen_at, serverTimeSec)}`;
+        ? tr("等待接入", "Pending")
+        : tr(`在线 · ${fmtAgo(srv.last_seen_at, serverTimeSec)}`, `Online · ${fmtAgo(srv.last_seen_at, serverTimeSec)}`);
 
-  const subParts = [`节点 ID: ${srv.id}`];
-  if (srv.notes) subParts.push(`备注: ${srv.notes}`);
+  const subParts = [`ID: ${srv.id}`];
+  if (srv.notes) subParts.push(srv.notes);
   $("detail-subtitle").textContent = subParts.join(" · ");
 
   const muteRem = fmtMuteRemaining(srv.muted_until, serverTimeSec);
   const muteBox = $("detail-mute-controls");
   if (muteRem) {
     muteBox.innerHTML = `
-      <button type="button" class="qp-btn qp-btn-ghost qp-btn-sm qp-mini-muted-active" data-detail-mute="0" title="点击立即恢复该节点的外部告警推送">
-        🔕 静音中 (${esc(muteRem)}) · 解除
+      <button type="button" class="qp-btn qp-btn-ghost qp-btn-sm qp-mini-muted-active" data-detail-mute="0" title="${tr("恢复该节点的告警推送", "Resume alert delivery for this node")}">
+        ${tr(`已静音 (${esc(muteRem)}) · 解除`, `Muted (${esc(muteRem)}) · Unmute`)}
       </button>
     `;
   } else {
     muteBox.innerHTML = `
-      <button type="button" class="qp-mini-action" data-detail-mute="60" title="暂停该机告警推送 1 小时（数据照常精准入库）">静音 1h</button>
-      <button type="button" class="qp-mini-action" data-detail-mute="360" title="暂停该机告警推送 6 小时">6h</button>
-      <button type="button" class="qp-mini-action" data-detail-mute="1440" title="暂停该机告警推送 24 小时">24h</button>
+      <button type="button" class="qp-mini-action" data-detail-mute="60" title="${tr("暂停告警推送 1 小时", "Mute alerts for 1 hour")}">${tr("静音 1h", "Mute 1h")}</button>
+      <button type="button" class="qp-mini-action" data-detail-mute="360" title="${tr("暂停告警推送 6 小时", "Mute alerts for 6 hours")}">6h</button>
+      <button type="button" class="qp-mini-action" data-detail-mute="1440" title="${tr("暂停告警推送 24 小时", "Mute alerts for 24 hours")}">24h</button>
     `;
   }
 
@@ -904,7 +872,7 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
 
   const cpuModelHtml = srv.cpu_model
     ? esc(srv.cpu_model)
-    : `<span class="qp-spec-muted">待升级 Agent 获取</span>`;
+    : `<span class="qp-spec-muted">${tr("待升级 Agent 获取", "Upgrade agent to report")}</span>`;
 
   const memHtml =
     srv.mem_total_bytes > 0
@@ -916,7 +884,7 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
       ? `<span class="qp-nowrap">${fmtBytesCompact(srv.swap_used_bytes)} / ${fmtBytesCompact(srv.swap_total_bytes)}</span> <span class="qp-spec-muted">(${swapPct.toFixed(1)}%)</span>`
       : srv.status === "pending"
         ? `<span class="qp-spec-muted">—</span>`
-        : `<span class="qp-spec-muted">未启用</span>`;
+        : `<span class="qp-spec-muted">${tr("未启用", "Off")}</span>`;
 
   const diskMountsHtml =
     srv.disk_mounts && srv.disk_mounts.length > 1
@@ -936,8 +904,8 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
   const tcpHtml = isOffOrPending
     ? `<span class="qp-spec-muted">—</span>`
     : (srv.tcp_inuse || 0) > 0 || (srv.tcp_tw || 0) > 0
-      ? `${srv.tcp_inuse || 0} 活跃 <span class="qp-spec-muted">· ${srv.tcp_tw || 0} TIME_WAIT${srv.tcp_orphan ? ` · ${srv.tcp_orphan} Orphan` : ""}</span>`
-      : `<span class="qp-spec-muted">0 (或待升级 v1.4 Agent)</span>`;
+      ? `${srv.tcp_inuse || 0} ${tr("活跃", "active")} <span class="qp-spec-muted">· ${srv.tcp_tw || 0} TIME_WAIT${srv.tcp_orphan ? ` · ${srv.tcp_orphan} Orphan` : ""}</span>`
+      : `<span class="qp-spec-muted">${tr("0（或待升级 v1.4+ Agent）", "0 (or upgrade to v1.4+ agent)")}</span>`;
 
   const verRaw = (srv.agent_version || "").trim();
   const isPreV14 = Boolean(verRaw && compareSemver(verRaw, "1.4.0") < 0);
@@ -945,10 +913,10 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
   const oomHtml = isOffOrPending
     ? `<span class="qp-spec-muted">—</span>`
     : oomRaw < 0 || (isPreV14 && oomRaw === 0)
-      ? `<span class="qp-spec-muted">${tr("待升级 v1.4+ Agent", "Upgrade to v1.4+ Agent")}</span>`
+      ? `<span class="qp-spec-muted">${tr("待升级 v1.4+ Agent", "Upgrade to v1.4+ agent")}</span>`
       : oomRaw > 0
-        ? `<span class="qp-spec-warn">${tr(`⚠ 本次启动发生 ${oomRaw} 次内核 OOM Kill`, `⚠ ${oomRaw} kernel OOM Kill(s) since boot`)}</span>`
-        : `${tr("0 次", "0")} <span class="qp-spec-muted">${tr("(无异常杀进程)", "(No OOM kills)")}</span>`;
+        ? `<span class="qp-spec-warn">${tr(`本次启动发生 ${oomRaw} 次 OOM`, `${oomRaw} OOM kill(s) since boot`)}</span>`
+        : `0 <span class="qp-spec-muted">(${tr("正常", "none")})</span>`;
 
   const hasLoad15 =
     typeof srv.load_15 === "number" &&
@@ -963,103 +931,94 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
   const agentVerHtml = verRaw
     ? `<span class="qp-spec-badge">v${esc(verRaw)}</span>${
         canUpgradeInline
-          ? ` <button type="button" class="qp-mini-action qp-mini-action-inline" data-copy-upgrade="1" title="复制保留现有 Token 与 agent.env 的无感升级命令">升级至 v${esc(workerVersion)}</button>`
+          ? ` <button type="button" class="qp-mini-action qp-mini-action-inline" data-copy-upgrade="1" title="${tr("复制升级命令", "Copy upgrade command")}">${tr(`升级至 v${esc(workerVersion)}`, `Upgrade to v${esc(workerVersion)}`)}</button>`
           : ""
       }`
-    : `<span class="qp-spec-muted">待上报</span>`;
+    : `<span class="qp-spec-muted">${tr("等待上报", "Pending")}</span>`;
 
   const stealPct = typeof srv.cpu_steal_pct === "number" ? srv.cpu_steal_pct : 0;
   const stealHtml = isOffOrPending
     ? `<span class="qp-spec-muted">—</span>`
-    : `<span class="${stealPct >= 5 ? "qp-spec-warn" : ""}">${stealPct.toFixed(1)}%${stealPct >= 5 ? " (宿主机超售争抢)" : ""}</span>`;
+    : `<span class="${stealPct >= 5 ? "qp-spec-warn" : ""}">${stealPct.toFixed(1)}%${stealPct >= 5 ? tr(" (宿主机争抢)", " (host contention)") : ""}</span>`;
   const unitLabel = trafficUnitLabel(srv.traffic_unit_base);
-  const unitBaseTag = srv.traffic_unit_base === 1000 ? "1000进制" : "1024进制";
+  const unitBaseTag = srv.traffic_unit_base === 1000 ? "1000" : "1024";
   const tzLabel = fmtTzOffset(srv.billing_tz_offset_min);
 
   const virtLabel = fmtVirtLabel(srv.virt_type);
-  const runtimeHtml = `${virtLabel ? `${esc(virtLabel)} · ` : ""}已运行 ${fmtUptime(srv.uptime_sec)}`;
+  const runtimeHtml = `${virtLabel ? `${esc(virtLabel)} · ` : ""}${tr("已运行", "Up")} ${fmtUptime(srv.uptime_sec)}`;
 
-  // Detect panel primary_nic vs host detected_nic drift (read-only agent never pulls panel config)
   let nicHtml: string;
   if (hasNicDrift(srv.primary_nic, srv.detected_nic)) {
-    nicHtml = `<span>${esc(srv.detected_nic)}</span> <span class="qp-spec-warn">（实采与面板预设 ${esc(srv.primary_nic)} 不一致，需在主机 agent.env 更新 QP_IFACE 并重启生效）</span>`;
+    nicHtml = `<span>${esc(srv.detected_nic)}</span> <span class="qp-spec-warn">${tr(`（与预设 ${esc(srv.primary_nic)} 不一致，请更新 agent.env）`, `(differs from ${esc(srv.primary_nic)}; update agent.env)`)}</span>`;
   } else if (srv.primary_nic && srv.detected_nic) {
-    nicHtml = `${esc(srv.detected_nic)} <span class="qp-spec-muted">(与面板指定一致)</span>`;
+    nicHtml = `${esc(srv.detected_nic)} <span class="qp-spec-muted">(${tr("已匹配", "matched")})</span>`;
   } else if (srv.primary_nic) {
-    nicHtml = `${esc(srv.primary_nic)} <span class="qp-spec-muted">(面板预设 · 待主机上报校验)</span>`;
+    nicHtml = `${esc(srv.primary_nic)} <span class="qp-spec-muted">(${tr("预设", "configured")})</span>`;
   } else {
-    nicHtml = `${esc(srv.detected_nic || "自动过滤虚拟接口")} <span class="qp-spec-muted">(自动过滤网桥/虚拟接口)</span>`;
+    nicHtml = `${esc(srv.detected_nic || tr("自动识别", "Auto"))} <span class="qp-spec-muted">(${tr("自动", "auto")})</span>`;
   }
 
-  let expiryHtml = `长期有效${srv.price_label ? ` · ${esc(srv.price_label)}` : ""}`;
+  let expiryHtml = `${tr("长期", "No expiry")}${srv.price_label ? ` · ${esc(srv.price_label)}` : ""}`;
   if (srv.expiry_date && srv.days_until_expiry !== null) {
     const isWarn = srv.days_until_expiry <= 7;
     const remTxt =
       srv.days_until_expiry < 0
-        ? `已过期 ${Math.abs(srv.days_until_expiry)} 天`
-        : `剩余 ${srv.days_until_expiry} 天`;
+        ? tr(`已过期 ${Math.abs(srv.days_until_expiry)} 天`, `${Math.abs(srv.days_until_expiry)}d overdue`)
+        : tr(`剩余 ${srv.days_until_expiry} 天`, `${srv.days_until_expiry}d left`);
     const priceSuffix = srv.price_label ? ` · ${esc(srv.price_label)}` : "";
     expiryHtml = `<span class="${isWarn ? "qp-spec-warn" : ""}">${esc(srv.expiry_date)} (${remTxt})${priceSuffix}</span>`;
-  } else if (srv.price_label) {
-    expiryHtml = `长期有效 · ${esc(srv.price_label)}`;
   }
 
   $("detail-specs-grid").innerHTML = `
-    <section class="qp-spec-card" aria-label="硬件与系统规格">
-      <h3 class="qp-spec-title">
-        <span>硬件与系统规格</span>
-        <span class="qp-spec-title-sub">SPECS</span>
-      </h3>
+    <section class="qp-spec-card" aria-label="${tr("硬件与系统", "Hardware & System")}">
+      <h3 class="qp-spec-title">${tr("硬件与系统", "Hardware & System")}</h3>
       <dl class="qp-spec-list">
-        <dt>处理器</dt>
+        <dt>${tr("处理器", "CPU")}</dt>
         <dd>${cpuModelHtml}</dd>
-        <dt>计算规格</dt>
+        <dt>${tr("规格", "Cores")}</dt>
         <dd>${srv.cpu_cores || 1} vCPU${srv.arch ? ` · ${esc(srv.arch)}` : ""}</dd>
-        <dt>内存</dt>
+        <dt>${tr("内存", "Memory")}</dt>
         <dd>${memHtml}</dd>
         <dt>Swap</dt>
         <dd>${swapHtml}</dd>
-        <dt>系统盘</dt>
+        <dt>${tr("磁盘", "Disk")}</dt>
         <dd>${diskHtml}</dd>
-        <dt>操作系统</dt>
+        <dt>${tr("系统", "OS")}</dt>
         <dd>${esc(srv.os_info || "—")}</dd>
-        <dt>内核版本</dt>
+        <dt>${tr("内核", "Kernel")}</dt>
         <dd>${esc(srv.kernel_info || "—")}</dd>
-        <dt>系统负载</dt>
+        <dt>${tr("负载", "Load")}</dt>
         <dd>${loadHtml}</dd>
         <dt>CPU Steal</dt>
         <dd>${stealHtml}</dd>
-        <dt>TCP 连接</dt>
+        <dt>${tr("TCP 连接", "TCP")}</dt>
         <dd>${tcpHtml}</dd>
-        <dt>内核 OOM</dt>
+        <dt>${tr("内核 OOM", "OOM")}</dt>
         <dd>${oomHtml}</dd>
       </dl>
     </section>
 
-    <section class="qp-spec-card" aria-label="Agent 与运行环境">
-      <h3 class="qp-spec-title">
-        <span>Agent 与运行环境</span>
-        <span class="qp-spec-title-sub">RUNTIME</span>
-      </h3>
+    <section class="qp-spec-card" aria-label="${tr("Agent 与计费", "Agent & Billing")}">
+      <h3 class="qp-spec-title">${tr("Agent 与计费", "Agent & Billing")}</h3>
       <dl class="qp-spec-list">
         <dt>Agent</dt>
-        <dd>${agentVerHtml} <span class="qp-spec-muted">· ${srv.report_interval_sec}s 短连接</span></dd>
-        <dt>运行环境</dt>
+        <dd>${agentVerHtml} <span class="qp-spec-muted">· ${srv.report_interval_sec}s</span></dd>
+        <dt>${tr("运行环境", "Runtime")}</dt>
         <dd>${runtimeHtml}</dd>
-        <dt>采集网卡</dt>
+        <dt>${tr("网卡", "NIC")}</dt>
         <dd>${nicHtml}</dd>
-        <dt>离线防抖</dt>
-        <dd>${srv.is_domestic ? "国内节点" : "海外节点"} · 逾 ${Math.round(srv.offline_threshold_sec / 60)}m 告警</dd>
-        <dt>月流量计费</dt>
+        <dt>${tr("离线阈值", "Offline alert")}</dt>
+        <dd>${srv.is_domestic ? tr("国内", "China") : tr("海外", "Overseas")} · ${Math.round(srv.offline_threshold_sec / 60)}m</dd>
+        <dt>${tr("月流量", "Traffic")}</dt>
         <dd>
-          ${billingModeLabel(srv.billing_mode)} · ${srv.billing_reset_day}日重置 (${tzLabel} · ${unitBaseTag}${srv.exclude_from_total ? " · 独立池" : ""}) ·
+          ${billingModeLabel(srv.billing_mode)} · ${tr(`${srv.billing_reset_day}日重置`, `Day ${srv.billing_reset_day}`)} (${tzLabel} · ${unitBaseTag}${srv.exclude_from_total ? tr(" · 不计入总池", " · excl.") : ""}) ·
           <span class="qp-nowrap">${fmtGB(srv.cycle_billable_bytes, srv.traffic_unit_base)}/${srv.monthly_quota_gb} ${unitLabel}</span>
           <span class="qp-spec-muted">(<span class="qp-nowrap">↓${fmtGB(srv.cycle_rx_bytes, srv.traffic_unit_base)}</span> / <span class="qp-nowrap">↑${fmtGB(srv.cycle_tx_bytes, srv.traffic_unit_base)}</span>)</span>
         </dd>
-        <dt>续费到期</dt>
+        <dt>${tr("到期", "Expiry")}</dt>
         <dd>${expiryHtml}</dd>
         <dt>Boot ID</dt>
-        <dd class="qp-break-all">${esc(srv.boot_id || "等待上报")}</dd>
+        <dd class="qp-break-all">${esc(srv.boot_id || "—")}</dd>
       </dl>
     </section>
   `;
@@ -1079,13 +1038,13 @@ async function openDetailDialog(serverId: string): Promise<void> {
 function renderChartLoadError(message: string): void {
   const html = `
     <div class="qp-chart-error">
-      <span>⚠ ${esc(message)}</span>
-      <button type="button" class="qp-mini-action" data-retry-history="1">重新加载</button>
+      <span>${esc(message)}</span>
+      <button type="button" class="qp-mini-action" data-retry-history="1">${tr("重试", "Retry")}</button>
     </div>
   `;
   $("chart-cpu-box").innerHTML = html;
   $("chart-net-box").innerHTML = html;
-  $("detail-source-tag").textContent = "加载失败";
+  $("detail-source-tag").textContent = tr("加载失败", "Failed");
   $("chart-load-readout").textContent = message;
   $("chart-net-readout").textContent = message;
 }
@@ -1098,8 +1057,8 @@ async function loadDetailHistory(): Promise<void> {
   const ctrl = new AbortController();
   historyAbortCtrl = ctrl;
 
-  $("chart-cpu-box").innerHTML = `<div class="qp-muted-xs">正在读取边缘 D1 时序数据...</div>`;
-  $("chart-net-box").innerHTML = `<div class="qp-muted-xs">正在聚合流量柱状分布...</div>`;
+  $("chart-cpu-box").innerHTML = `<div class="qp-muted-xs">${tr("加载中…", "Loading…")}</div>`;
+  $("chart-net-box").innerHTML = `<div class="qp-muted-xs">${tr("加载中…", "Loading…")}</div>`;
 
   try {
     const resp = await fetch(
@@ -1113,7 +1072,7 @@ async function loadDetailHistory(): Promise<void> {
       return;
     }
     if (!resp.ok) {
-      renderChartLoadError(`时序数据请求失败 (HTTP ${resp.status})`);
+      renderChartLoadError(tr(`加载失败 (HTTP ${resp.status})`, `Failed to load (HTTP ${resp.status})`));
       return;
     }
     const data = (await resp.json()) as {
@@ -1124,7 +1083,10 @@ async function loadDetailHistory(): Promise<void> {
     };
     if (reqSeq !== historyReqSeq) return;
 
-    $("detail-source-tag").textContent = `表: ${data.source} · 粒度: ${data.granularity} · 样本桶: ${data.points.length}`;
+    const srcEl = $("detail-source-tag");
+    const shortGran = (data.granularity || "").split(" ")[0] || data.granularity;
+    srcEl.textContent = tr(`${shortGran} · ${data.points.length} 点`, `${shortGran} · ${data.points.length} pts`);
+    srcEl.title = `${data.source} · ${data.granularity} · ${data.points.length}`;
     const includeDate = detailRange !== "24h";
     const activeSrv = serversCache.find((s) => s.id === detailServerId);
     const unitBase: 1000 | 1024 = activeSrv?.traffic_unit_base === 1000 ? 1000 : 1024;
@@ -1139,17 +1101,43 @@ async function loadDetailHistory(): Promise<void> {
   } catch (err) {
     if (reqSeq !== historyReqSeq) return;
     if (err instanceof DOMException && err.name === "AbortError") return;
-    renderChartLoadError("网络连接异常，未能读取时序数据");
+    renderChartLoadError(tr("网络异常，加载失败", "Network error"));
   }
 }
 
 // ---------------- Events Stream Panel ----------------
 
+function syncEventNodeFilterOptions(): void {
+  const sel = document.getElementById("ev-node-filter") as HTMLSelectElement | null;
+  if (!sel) return;
+  const prev = activeEventNode;
+  const opts = [
+    `<option value="all">${tr("全部节点", "All nodes")}</option>`,
+    ...serversCache.map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`),
+  ];
+  sel.innerHTML = opts.join("");
+  if (prev !== "all" && serversCache.some((s) => s.id === prev)) {
+    sel.value = prev;
+  } else {
+    activeEventNode = "all";
+    sel.value = "all";
+  }
+}
+
+function eventDayBucket(tsSec: number, nowSec: number): "today" | "yesterday" | "earlier" {
+  const dayOf = (s: number) => Math.floor((s + 8 * 3600) / 86400);
+  const diff = dayOf(nowSec) - dayOf(tsSec);
+  if (diff <= 0) return "today";
+  if (diff === 1) return "yesterday";
+  return "earlier";
+}
+
 async function loadAndRenderEvents(): Promise<void> {
+  syncEventNodeFilterOptions();
   const tbody = $("events-tbody");
   const reqId = ++eventsRequestSeq;
   if (!tbody.children.length) {
-    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--fg-muted);">${tr("正在加载事件与告警流...", "Loading events and alerts...")}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--fg-muted);">${tr("加载中…", "Loading…")}</td></tr>`;
   }
   try {
     const resp = await fetch(`/api/v1/events?category=${encodeURIComponent(activeEventCat)}&limit=120`);
@@ -1159,51 +1147,74 @@ async function loadAndRenderEvents(): Promise<void> {
       return;
     }
     if (!resp.ok) {
-      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--c-amber);">${tr(`事件记录加载失败 (HTTP ${resp.status})`, `Failed to load events (HTTP ${resp.status})`)}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--c-amber);">${tr(`加载失败 (HTTP ${resp.status})`, `Failed to load (HTTP ${resp.status})`)}</td></tr>`;
       return;
     }
     const data = (await resp.json()) as { ok: boolean; events: EventRecord[] };
     if (reqId !== eventsRequestSeq) return;
 
-    if (!data.events || data.events.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2.5rem; color: var(--fg-muted);">${tr("暂无匹配的事件或告警日志", "No matching events or alerts")}</td></tr>`;
+    const list = (data.events || []).filter(
+      (e) => activeEventNode === "all" || e.server_id === activeEventNode
+    );
+
+    if (list.length === 0) {
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2.5rem; color: var(--fg-muted);">${tr("暂无匹配记录", "No matching events")}</td></tr>`;
       return;
     }
 
-    tbody.innerHTML = data.events
-      .map((e) => {
-        const sevColor =
-          e.severity === "critical"
-            ? "var(--c-rose)"
-            : e.severity === "warn"
-              ? "var(--c-amber)"
-              : e.severity === "ok"
-                ? "var(--c-emerald)"
-                : "var(--c-cyan)";
+    const catLabel: Record<string, [string, string]> = {
+      offline: ["离线", "Offline"],
+      recovery: ["恢复", "Recovered"],
+      jitter_healed: ["抖动", "Jitter"],
+      traffic: ["流量", "Traffic"],
+      resource: ["资源", "Resource"],
+      expiry: ["续费", "Renewal"],
+      reboot: ["重启", "Reboot"],
+      system: ["系统", "System"],
+    };
+    const bucketLabel: Record<"today" | "yesterday" | "earlier", [string, string]> = {
+      today: ["今天", "Today"],
+      yesterday: ["昨天", "Yesterday"],
+      earlier: ["更早", "Earlier"],
+    };
 
-        const mailText =
-          e.notified === 1
-            ? tr(`✉ 已推送 (${esc(e.notify_channel)})`, `✉ Sent (${esc(e.notify_channel)})`)
-            : e.notified === -1
-              ? tr(`⚠ 推送失败 (${esc(e.notify_channel)})`, `⚠ Failed (${esc(e.notify_channel)})`)
-              : tr("静默归档", "Archived");
+    let lastBucket = "";
+    const rows: string[] = [];
+    for (const e of list) {
+      const bucket = eventDayBucket(e.ts, serverTimeSec);
+      if (bucket !== lastBucket) {
+        lastBucket = bucket;
+        const [zhB, enB] = bucketLabel[bucket];
+        rows.push(`<tr class="qp-ev-group-row"><td colspan="5">${tr(zhB, enB)}</td></tr>`);
+      }
 
-        return `
-          <tr>
-            <td data-label="${tr("发生时间", "Time")}" class="qp-mono" style="white-space: nowrap;">${fmtTimeCN(e.ts, true)}</td>
-            <td data-label="${tr("节点名称", "Node")}" style="font-weight: 600; white-space: nowrap;">${esc(e.server_name)}</td>
-            <td data-label="${tr("事件类别", "Category")}" style="white-space: nowrap;">
-              <span class="qp-tag" style="color: ${sevColor}; border-color: ${sevColor};">${esc(e.title)}</span>
-            </td>
-            <td data-label="${tr("事件详情", "Details")}" class="qp-event-detail-cell" style="color: var(--fg-muted);">${esc(e.detail)}</td>
-            <td data-label="${tr("告警投递", "Delivery")}" class="num qp-mono" style="white-space: nowrap;">${mailText}</td>
-          </tr>
-        `;
-      })
-      .join("");
+      const mailText =
+        e.notified === 1
+          ? `<span class="qp-txt-ok" title="${esc(e.notify_channel)}">${tr("已推送", "Sent")}</span> <span class="qp-muted-xs">${esc(e.notify_channel.split(/[,\s]+/).filter(Boolean).join(" · "))}</span>`
+          : e.notified === -1
+            ? `<span class="qp-txt-bad" title="${esc(e.notify_channel)}">${tr("失败", "Failed")}</span>`
+            : `<span class="qp-muted-xs">${tr("仅记录", "Logged")}</span>`;
+
+      const pair = catLabel[e.category] || [e.category, e.category];
+      const sevClass =
+        e.severity === "critical" ? "crit" : e.severity === "warn" ? "warn" : e.severity === "ok" ? "ok" : "info";
+
+      rows.push(`
+        <tr>
+          <td data-label="${tr("时间", "Time")}" class="qp-mono qp-muted-cell" style="white-space: nowrap;">${fmtTimeCN(e.ts, bucket === "earlier")}</td>
+          <td data-label="${tr("节点", "Node")}" style="font-weight: 600; white-space: nowrap;">${esc(e.server_name)}</td>
+          <td data-label="${tr("类型", "Type")}" style="white-space: nowrap;">
+            <span class="qp-ev-tag ${sevClass}">${tr(pair[0], pair[1])}</span>
+          </td>
+          <td data-label="${tr("详情", "Details")}" class="qp-event-detail-cell"><strong class="qp-ev-title">${esc(e.title)}</strong><span class="qp-ev-detail">${esc(e.detail)}</span></td>
+          <td data-label="${tr("推送", "Delivery")}" class="num" style="white-space: nowrap;">${mailText}</td>
+        </tr>
+      `);
+    }
+    tbody.innerHTML = rows.join("");
   } catch {
     if (reqId !== eventsRequestSeq) return;
-    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--c-amber);">${tr("网络连接异常，事件日志加载失败", "Network error loading events")}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--c-amber);">${tr("网络异常，加载失败", "Network error")}</td></tr>`;
   }
 }
 
@@ -1229,10 +1240,14 @@ function renderScriptDialogContent(serverId: string): boolean {
   const statusPill = $("script-status-pill");
   statusPill.className = `qp-status-pill qp-status-${target.status}`;
   statusPill.textContent =
-    target.status === "online" ? "在线" : target.status === "offline" ? "离线" : "待接入";
+    target.status === "online"
+      ? tr("在线", "Online")
+      : target.status === "offline"
+        ? tr("离线", "Offline")
+        : tr("等待接入", "Pending");
 
-  const verPart = target.agent_version ? ` · Agent ${target.agent_version}` : "";
-  $("script-dialog-sub").textContent = `ID: ${target.id} · Token: ${target.token_hint}${verPart}`;
+  const verPart = target.agent_version ? ` · v${target.agent_version}` : "";
+  $("script-dialog-sub").textContent = `${target.id} · Token ${target.token_hint}${verPart}`;
 
   const plainToken = freshPlainTokens.get(target.id);
   const banner = $("script-mode-banner");
@@ -1240,11 +1255,14 @@ function renderScriptDialogContent(serverId: string): boolean {
 
   if (plainToken) {
     banner.classList.add("is-fresh");
-    $("installer-title").textContent = "全新安装 / Token 轮换命令（含本次明文独立 Token）";
-    $("installer-token-note").textContent =
-      "✓ 已自动填入刚生成的明文独立 Token（离开页面后不再明文显示，请及时复制；重跑将保留主机现有 QP_RESOLVE_IP 等配置）";
-    copyBtn.textContent = "复制全新安装命令";
-    copyBtn.dataset.origLabel = "复制全新安装命令";
+    $("installer-title").textContent = tr("安装命令（含新 Token）", "Install command (new token)");
+    $("installer-token-note").textContent = tr(
+      "离开页面后不再明文显示 Token，请及时复制。",
+      "This token won't be shown again after you leave the page."
+    );
+    const lbl = tr("复制安装命令", "Copy install command");
+    copyBtn.textContent = lbl;
+    copyBtn.dataset.origLabel = lbl;
 
     const safeIface = (target.primary_nic || "").replace(/[^a-zA-Z0-9._,:-]+/g, "");
     const ifaceFlag = safeIface ? ` \\\n  --iface "${safeIface}"` : "";
@@ -1256,11 +1274,14 @@ function renderScriptDialogContent(serverId: string): boolean {
       `  --buffer-points 120${ifaceFlag}`;
   } else {
     banner.classList.remove("is-fresh");
-    $("installer-title").textContent = "二进制无感原地升级命令（保留现有 Token）";
-    $("installer-token-note").textContent =
-      `服务端仅存 SHA-256 哈希；该命令保留主机原有 agent.env 与优选 IP。如需全新重装或重置凭证，请点下方「轮换独立 Token」。`;
-    copyBtn.textContent = "复制无感升级命令";
-    copyBtn.dataset.origLabel = "复制无感升级命令";
+    $("installer-title").textContent = tr("升级命令（保留现有 Token）", "Upgrade command (keeps existing token)");
+    $("installer-token-note").textContent = tr(
+      "保留主机现有配置。如需重新安装或更换凭证，请点击下方「轮换 Token」。",
+      "Keeps existing host config. Click Rotate Token below to generate a fresh install command."
+    );
+    const lbl = tr("复制升级命令", "Copy upgrade command");
+    copyBtn.textContent = lbl;
+    copyBtn.dataset.origLabel = lbl;
     $("installer-pre").textContent = buildUpgradeCommand(origin);
   }
 
@@ -1283,6 +1304,7 @@ function switchManageSubtab(sub: "nodes" | "notify" | "system"): void {
   $("subpanel-nodes").hidden = sub !== "nodes";
   $("subpanel-notify").hidden = sub !== "notify";
   $("subpanel-system").hidden = sub !== "system";
+  $("subnav-actions").hidden = sub !== "nodes";
 
   if (sub === "nodes") {
     renderManagePanel();
@@ -1357,7 +1379,8 @@ function renderPasskeysList(): void {
         <div class="qp-manage-row">
           <div class="qp-manage-row-info">
             <div class="qp-manage-row-title">
-              <strong>🔑 ${esc(pk.label)}</strong>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" style="color: var(--c-cyan); flex: none;"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m11 12 9.5-9.5M17 6l3 3M14 9l2.5 2.5"/></svg>
+              <strong>${esc(pk.label)}</strong>
               <span class="qp-mini-pill">${algName}</span>
             </div>
             <div class="qp-manage-meta qp-mono">
@@ -1644,7 +1667,7 @@ function renderManagePanel(): void {
   renderSystemCheatsheet();
 
   if (serversCache.length === 0) {
-    listEl.innerHTML = `<div class="qp-muted-xs">尚未创建节点，可使用上方「单次自动接入」或右上角「+ 手动新增节点」生成第一台服务器的独立上报凭证。</div>`;
+    listEl.innerHTML = `<div class="qp-muted-xs">${tr("尚未添加节点，可使用上方「一键接入」或右上角「+ 手动添加」。", "No nodes yet. Use Quick Enroll above or Add Manually.")}</div>`;
     return;
   }
 
@@ -1657,7 +1680,7 @@ function renderManagePanel(): void {
     : serversCache;
 
   if (visible.length === 0) {
-    listEl.innerHTML = `<div class="qp-muted-xs">未找到匹配「${esc(manageSearchQuery.trim())}」的节点。</div>`;
+    listEl.innerHTML = `<div class="qp-muted-xs">${tr(`未找到匹配「${esc(manageSearchQuery.trim())}」的节点。`, `No nodes match "${esc(manageSearchQuery.trim())}".`)}</div>`;
     return;
   }
 
@@ -1669,12 +1692,12 @@ function renderManagePanel(): void {
           ? tr("在线", "Online")
           : s.status === "offline"
             ? tr("离线", "Offline")
-            : tr("待接入", "Pending");
+            : tr("等待接入", "Pending");
       const verBadge = s.agent_version
-        ? `<span class="qp-mini-pill">${esc(s.agent_version)}</span>`
+        ? `<span class="qp-mini-pill">v${esc(s.agent_version)}</span>`
         : `<span class="qp-mini-pill">${tr("未上报", "Pending")}</span>`;
       const freshBadge = hasFresh
-        ? `<span class="qp-mini-pill qp-mini-pill-fresh">${tr("新 Token 待复制", "New Token")}</span>`
+        ? `<span class="qp-mini-pill qp-mini-pill-fresh">${tr("新 Token", "New Token")}</span>`
         : "";
       return `
         <div class="qp-manage-row ${hasFresh ? "selected" : ""}">
@@ -1689,13 +1712,13 @@ function renderManagePanel(): void {
               </div>
               <div class="qp-manage-meta qp-mono">
                 <span>${esc(s.id)}</span>
-                <span>Token: ${esc(s.token_hint)}</span>
+                <span>Token ${esc(s.token_hint)}</span>
               </div>
             </div>
           </div>
           <div class="qp-btn-row">
-            <button type="button" class="qp-mini-action" data-open-script="${esc(s.id)}">${tr("部署 / 升级脚本", "Install / Upgrade")}</button>
-            <button type="button" class="qp-mini-action" data-edit-manage="${esc(s.id)}">${tr("编辑参数", "Edit")}</button>
+            <button type="button" class="qp-mini-action" data-open-script="${esc(s.id)}">${tr("安装 / 升级", "Install / Upgrade")}</button>
+            <button type="button" class="qp-mini-action" data-edit-manage="${esc(s.id)}">${tr("编辑", "Edit")}</button>
           </div>
         </div>
       `;
@@ -1741,10 +1764,12 @@ function renderEnrollSection(): void {
     const origin = getScriptOrigin();
     const expStr = fmtTimeCN(freshEnrollToken.expiresAt, true);
     const presetInfo = freshEnrollToken.presetName
-      ? ` · 预设名: ${freshEnrollToken.presetName}`
+      ? tr(` · 预设名: ${freshEnrollToken.presetName}`, ` · Name: ${freshEnrollToken.presetName}`)
       : "";
-    $("enroll-cmd-meta").textContent =
-      `指纹 ${freshEnrollToken.hint}${presetInfo} · 最晚有效至 ${expStr}（用过一次即自动作废）`;
+    $("enroll-cmd-meta").textContent = tr(
+      `指纹 ${freshEnrollToken.hint}${presetInfo} · 有效至 ${expStr}`,
+      `Key ${freshEnrollToken.hint}${presetInfo} · Expires ${expStr}`
+    );
 
     $("enroll-cmd-pre").textContent =
       `curl -fsSL ${origin}/install-agent.sh | sudo sh -s -- \\\n` +
@@ -1765,15 +1790,15 @@ function renderEnrollSection(): void {
   listEl.innerHTML = pendingEnrollTokens
     .map((t) => {
       const remMin = Math.max(1, Math.ceil((t.expires_at - serverTimeSec) / 60));
-      const label = t.preset_name ? `预设: ${esc(t.preset_name)} · ` : "";
+      const label = t.preset_name ? `${esc(t.preset_name)} · ` : "";
       return `
         <div class="qp-manage-row">
           <div>
             <strong class="qp-mono">${esc(t.hint)}</strong>
-            <span class="qp-muted-xs"> (${label}剩余约 ${remMin} 分钟 · 待核销)</span>
+            <span class="qp-muted-xs"> (${label}${tr(`剩 ${remMin} 分钟`, `${remMin}m left`)})</span>
           </div>
           <div class="qp-btn-row">
-            <button type="button" class="qp-mini-action" data-revoke-enroll="${esc(t.id)}">立即作废</button>
+            <button type="button" class="qp-mini-action" data-revoke-enroll="${esc(t.id)}">${tr("作废", "Revoke")}</button>
           </div>
         </div>
       `;
@@ -1798,7 +1823,7 @@ function resetSecretVisibility(inputId: string): void {
   const btn = document.querySelector<HTMLButtonElement>(`[data-toggle-secret="${inputId}"]`);
   if (btn) {
     btn.setAttribute("aria-pressed", "false");
-    btn.textContent = "显示";
+    btn.textContent = tr("显示", "Show");
   }
 }
 
@@ -1829,13 +1854,13 @@ function renderNotifyBindingWarning(): void {
     // 1. WeCom badge + vault status bar
     wecomTag.classList.remove("qp-tag-ok", "qp-tag-warn");
     if (b.wecom_decrypt_error && !b.has_wecom) {
-      wecomTag.textContent = tr("⚠ 面板密文失效", "⚠ Vault Decrypt Err");
+      wecomTag.textContent = tr("密文失效", "Decrypt err");
       wecomTag.classList.add("qp-tag-warn");
     } else if (b.has_wecom) {
       wecomTag.textContent =
         b.wecom_source === "panel"
-          ? tr(`✓ 面板加密 (${b.wecom_hint || "已存"})`, `✓ Vault (${b.wecom_hint || "saved"})`)
-          : tr("✓ 环境变量 Secret", "✓ CF Secret");
+          ? tr(`已配置 (${b.wecom_hint || "已存"})`, `Vault (${b.wecom_hint || "saved"})`)
+          : "CF Secret";
       wecomTag.classList.add("qp-tag-ok");
     } else {
       wecomTag.textContent = tr("未配置", "Not set");
@@ -1844,39 +1869,39 @@ function renderNotifyBindingWarning(): void {
     const showWecomVault = b.wecom_source === "panel" || Boolean(b.wecom_decrypt_error);
     wecomVaultBar.hidden = !showWecomVault;
     if (showWecomVault) {
-      const fallbackNote = b.wecom_has_env ? "（清除后将回退到 CF Secret）" : "";
+      const fallbackNote = b.wecom_has_env ? tr("（清除后回退到 CF Secret）", " (falls back to CF Secret if cleared)") : "";
       wecomVaultNote.textContent = b.wecom_decrypt_error
-        ? `⚠ 面板密文因密钥变更无法解密，请重新保存或清除${fallbackNote}`
-        : `面板加密存储：${b.wecom_hint || "已保存"}${fallbackNote}`;
+        ? tr(`面板密文无法解密，请重新保存或清除${fallbackNote}`, `Stored secret cannot be decrypted; re-save or clear${fallbackNote}`)
+        : tr(`已加密保存：${b.wecom_hint || "已存"}${fallbackNote}`, `Saved in vault: ${b.wecom_hint || "saved"}${fallbackNote}`);
     }
 
     // 2. Telegram badge + vault status bar
     tgTag.classList.remove("qp-tag-ok", "qp-tag-warn");
     if (b.tg_token_decrypt_error && !b.has_tg_token) {
-      tgTag.textContent = tr("⚠ 面板密文失效", "⚠ Vault Decrypt Err");
+      tgTag.textContent = tr("密文失效", "Decrypt err");
       tgTag.classList.add("qp-tag-warn");
     } else if (b.has_telegram) {
       const tokSrc = b.tg_token_source || "env";
       const chatSrc = b.tg_chat_id_source || "env";
       if (tokSrc === "panel" && chatSrc === "panel") {
-        tgTag.textContent = tr(`✓ 面板加密 (${b.tg_token_hint || "已存"})`, `✓ Vault (${b.tg_token_hint || "saved"})`);
+        tgTag.textContent = tr(`已配置 (${b.tg_token_hint || "已存"})`, `Vault (${b.tg_token_hint || "saved"})`);
       } else if (tokSrc === "env" && chatSrc === "env") {
-        tgTag.textContent = tr("✓ 环境变量 Secret", "✓ CF Secret");
+        tgTag.textContent = "CF Secret";
       } else {
-        tgTag.textContent = tr("✓ 面板 + 环境变量", "✓ Vault + CF Secret");
+        tgTag.textContent = tr("已配置 + Secret", "Vault + Secret");
       }
       tgTag.classList.add("qp-tag-ok");
     } else if (!b.has_tg_token && !b.has_tg_chat_id) {
       tgTag.textContent = tr("未配置", "Not set");
     } else if (!b.has_tg_token) {
-      tgTag.textContent = tr("缺少 Bot Token", "Missing Bot Token");
+      tgTag.textContent = tr("缺 Token", "No token");
     } else {
-      tgTag.textContent = tr("缺少 Chat ID", "Missing Chat ID");
+      tgTag.textContent = tr("缺 Chat ID", "No chat ID");
     }
 
     tgChatInput.placeholder =
       b.tg_chat_id_source === "env"
-        ? "已由 Cloudflare Secret 提供（留空沿用）"
+        ? tr("由 Cloudflare Secret 提供（留空沿用）", "Set via CF Secret (leave empty to keep)")
         : "-1001234567890";
 
     const hasTgPanelVault =
@@ -1887,13 +1912,13 @@ function renderNotifyBindingWarning(): void {
     tgVaultBar.hidden = !hasTgPanelVault;
     if (hasTgPanelVault) {
       const parts: string[] = [];
-      if (b.tg_token_decrypt_error) parts.push("⚠ Token 密文失效");
-      else if (b.tg_token_source === "panel") parts.push(`Token ${b.tg_token_hint || "已加密"}`);
-      if (b.tg_chat_id_source === "panel") parts.push("Chat ID 已保存");
-      if (b.tg_api_base_source === "panel") parts.push("反代地址已保存");
+      if (b.tg_token_decrypt_error) parts.push(tr("Token 密文失效", "Token decrypt error"));
+      else if (b.tg_token_source === "panel") parts.push(`Token ${b.tg_token_hint || tr("已存", "saved")}`);
+      if (b.tg_chat_id_source === "panel") parts.push(tr("Chat ID 已保存", "Chat ID saved"));
+      if (b.tg_api_base_source === "panel") parts.push(tr("反代已保存", "Proxy saved"));
       const fallbackNote =
-        b.tg_token_has_env || b.tg_chat_id_has_env ? "（清除后将回退到 CF Secret）" : "";
-      tgVaultNote.textContent = `面板存储：${parts.join(" · ")}${fallbackNote}`;
+        b.tg_token_has_env || b.tg_chat_id_has_env ? tr("（清除后回退到 CF Secret）", " (falls back to CF Secret)") : "";
+      tgVaultNote.textContent = `${tr("已保存", "Saved")}: ${parts.join(" · ")}${fallbackNote}`;
     }
 
     // 3. Extra zero-dependency channels (Bark / Feishu / DingTalk / Discord / Ntfy)
@@ -1905,10 +1930,10 @@ function renderNotifyBindingWarning(): void {
       secLabel?: string;
     }> = [
       { key: "bark", tagId: "tag-bark-status", barId: "bark-vault-bar", noteId: "bark-vault-note" },
-      { key: "feishu", tagId: "tag-feishu-status", barId: "feishu-vault-bar", noteId: "feishu-vault-note", secLabel: "加签密钥" },
-      { key: "dingtalk", tagId: "tag-dingtalk-status", barId: "dingtalk-vault-bar", noteId: "dingtalk-vault-note", secLabel: "SEC加签" },
+      { key: "feishu", tagId: "tag-feishu-status", barId: "feishu-vault-bar", noteId: "feishu-vault-note", secLabel: tr("签名", "Secret") },
+      { key: "dingtalk", tagId: "tag-dingtalk-status", barId: "dingtalk-vault-bar", noteId: "dingtalk-vault-note", secLabel: tr("加签", "SEC") },
       { key: "discord", tagId: "tag-discord-status", barId: "discord-vault-bar", noteId: "discord-vault-note" },
-      { key: "ntfy", tagId: "tag-ntfy-status", barId: "ntfy-vault-bar", noteId: "ntfy-vault-note", secLabel: "Access Token" },
+      { key: "ntfy", tagId: "tag-ntfy-status", barId: "ntfy-vault-bar", noteId: "ntfy-vault-note", secLabel: "Token" },
     ];
     for (const item of extraUiMap) {
       const st = b.extra_channels?.[item.key];
@@ -1922,14 +1947,14 @@ function renderNotifyBindingWarning(): void {
         continue;
       }
       if (st.decrypt_error && !st.configured) {
-        tagEl.textContent = tr("⚠ 面板密文失效", "⚠ Vault Decrypt Err");
+        tagEl.textContent = tr("密文失效", "Decrypt err");
         tagEl.classList.add("qp-tag-warn");
       } else if (st.configured) {
         const secPart = st.has_secret && item.secLabel ? ` + ${item.secLabel}` : "";
         tagEl.textContent =
           st.source === "panel"
-            ? tr(`✓ 面板加密 (${st.hint || "已存"}${secPart})`, `✓ Vault (${st.hint || "saved"}${secPart})`)
-            : tr(`✓ 环境变量 Secret${secPart}`, `✓ CF Secret${secPart}`);
+            ? tr(`已配置 (${st.hint || "已存"}${secPart})`, `Vault (${st.hint || "saved"}${secPart})`)
+            : `CF Secret${secPart}`;
         tagEl.classList.add("qp-tag-ok");
       } else {
         tagEl.textContent = tr("未配置", "Not set");
@@ -1943,14 +1968,14 @@ function renderNotifyBindingWarning(): void {
       barEl.hidden = !showVault;
       if (showVault) {
         const chunks: string[] = [];
-        if (st.decrypt_error) chunks.push("⚠ 地址密文失效");
-        else if (st.source === "panel") chunks.push(`地址 ${st.hint || "已加密"}`);
-        if (st.secret_decrypt_error) chunks.push("⚠ 附加密钥密文失效");
+        if (st.decrypt_error) chunks.push(tr("地址密文失效", "URL decrypt err"));
+        else if (st.source === "panel") chunks.push(`${tr("地址", "URL")} ${st.hint || tr("已存", "saved")}`);
+        if (st.secret_decrypt_error) chunks.push(tr("密钥密文失效", "Secret decrypt err"));
         else if (st.secret_source === "panel" && item.secLabel) {
-          chunks.push(`${item.secLabel} ${st.secret_hint || "已加密"}`);
+          chunks.push(`${item.secLabel} ${st.secret_hint || tr("已存", "saved")}`);
         }
-        const fb = st.has_env ? "（清除后将回退到 CF Secret）" : "";
-        noteEl.textContent = `面板加密存储：${chunks.join(" · ")}${fb}`;
+        const fb = st.has_env ? tr("（清除后回退到 CF Secret）", " (falls back to CF Secret)") : "";
+        noteEl.textContent = `${tr("已加密保存", "Saved")}: ${chunks.join(" · ")}${fb}`;
       }
     }
   }
@@ -1978,22 +2003,50 @@ function renderNotifyBindingWarning(): void {
   );
 
   const notifySubBadge = document.getElementById("subtab-notify-badge");
-
-  if (!enabled) {
-    warnEl.hidden = true;
-    if (notifySubBadge) {
-      notifySubBadge.textContent = "已暂停";
-      notifySubBadge.classList.remove("qp-subtab-badge-warn");
-      notifySubBadge.hidden = false;
-    }
-    return;
-  }
+  const dirtyBadge = document.getElementById("notify-dirty-badge");
+  if (dirtyBadge) dirtyBadge.hidden = !notifyFormDirty;
 
   const barkEnabled = ($("cfg-notify-bark") as HTMLInputElement).checked;
   const feishuEnabled = ($("cfg-notify-feishu") as HTMLInputElement).checked;
   const dingtalkEnabled = ($("cfg-notify-dingtalk") as HTMLInputElement).checked;
   const discordEnabled = ($("cfg-notify-discord") as HTMLInputElement).checked;
   const ntfyEnabled = ($("cfg-notify-ntfy") as HTMLInputElement).checked;
+
+  // Render live enabled-channel summary in the right sticky aside
+  const asideSummary = document.getElementById("notify-active-summary");
+  if (asideSummary) {
+    if (!enabled) {
+      asideSummary.innerHTML = `<span class="qp-aside-chip muted">${tr("全局推送已关闭", "Delivery paused")}</span>`;
+    } else {
+      const activeNames: string[] = [];
+      if (provider === "cf_email") activeNames.push(tr("邮件 (CF)", "Email (CF)"));
+      else if (provider === "resend") activeNames.push("Resend");
+      else if (provider === "brevo") activeNames.push("Brevo");
+      else if (provider === "console") activeNames.push(tr("仅日志", "Log only"));
+      if (wecomEnabled) activeNames.push(tr("企业微信", "WeCom"));
+      if (telegramEnabled) activeNames.push("Telegram");
+      if (barkEnabled) activeNames.push("Bark");
+      if (feishuEnabled) activeNames.push(tr("飞书", "Feishu"));
+      if (dingtalkEnabled) activeNames.push(tr("钉钉", "DingTalk"));
+      if (discordEnabled) activeNames.push("Discord");
+      if (ntfyEnabled) activeNames.push("Ntfy");
+      asideSummary.innerHTML =
+        activeNames.length > 0
+          ? activeNames.map((n) => `<span class="qp-aside-chip">${esc(n)}</span>`).join("")
+          : `<span class="qp-aside-chip warn">${tr("未启用任何渠道", "No channels enabled")}</span>`;
+    }
+  }
+
+  if (!enabled) {
+    warnEl.hidden = true;
+    if (notifySubBadge) {
+      notifySubBadge.textContent = tr("已关闭", "Off");
+      notifySubBadge.classList.remove("qp-subtab-badge-warn");
+      notifySubBadge.hidden = false;
+    }
+    return;
+  }
+
   const draftBarkUrl = ($("cfg-bark-url") as HTMLInputElement).value.trim();
   const draftFeishuUrl = ($("cfg-feishu-url") as HTMLInputElement).value.trim();
   const draftDingtalkUrl = ($("cfg-dingtalk-url") as HTMLInputElement).value.trim();
@@ -2011,32 +2064,58 @@ function renderNotifyBindingWarning(): void {
     !discordEnabled &&
     !ntfyEnabled
   ) {
-    issues.push("当前未启用任何告警通道（请至少选择一种邮件驱动，或勾选企微 / TG / Bark / 飞书 / 钉钉 / Discord / Ntfy）");
+    issues.push(
+      tr(
+        "当前未启用任何告警通道（请至少选择一种邮件驱动，或勾选企微 / TG / Bark / 飞书 / 钉钉 / Discord / Ntfy）",
+        "no alert channel is enabled (choose an email provider or enable at least one chat/push channel)"
+      )
+    );
   }
 
   if (provider !== "none" && provider !== "console") {
     if (cachedBindings) {
       if (provider === "cf_email" && !cachedBindings.has_cf_send_email) {
-        issues.push("Worker 尚未配置 SEND_EMAIL 绑定（请在 wrangler.jsonc 添加 send_email 并重新部署）");
+        issues.push(
+          tr(
+            "Worker 尚未配置 SEND_EMAIL 绑定（请在 wrangler.jsonc 添加 send_email 并重新部署）",
+            "SEND_EMAIL binding is missing on Worker (add send_email in wrangler.jsonc and redeploy)"
+          )
+        );
       } else if (provider === "resend" && !cachedBindings.has_resend_key) {
-        issues.push("未检测到 RESEND_API_KEY Secret（可在 Cloudflare 控制台 Variables and Secrets 或 wrangler secret put 添加）");
+        issues.push(
+          tr(
+            "未检测到 RESEND_API_KEY Secret（可在 Cloudflare 控制台 Variables and Secrets 或 wrangler secret put 添加）",
+            "RESEND_API_KEY secret is not configured"
+          )
+        );
       } else if (provider === "brevo" && !cachedBindings.has_brevo_key) {
-        issues.push("未检测到 BREVO_API_KEY Secret（可在 Cloudflare 控制台 Variables and Secrets 或 wrangler secret put 添加）");
+        issues.push(
+          tr(
+            "未检测到 BREVO_API_KEY Secret（可在 Cloudflare 控制台 Variables and Secrets 或 wrangler secret put 添加）",
+            "BREVO_API_KEY secret is not configured"
+          )
+        );
       }
     }
     if (!emailTo) {
-      issues.push("尚未填写「接收告警邮箱 (To)」");
+      issues.push(tr("尚未填写收件地址", "recipient email (To) is empty"));
     }
     if (!emailFrom) {
-      issues.push("尚未填写「发件人地址 (From)」");
+      issues.push(tr("尚未填写发件地址", "sender email (From) is empty"));
     }
   }
 
   if (wecomEnabled && cachedBindings && !cachedBindings.has_wecom && !draftWecomUrl) {
     issues.push(
       cachedBindings.wecom_decrypt_error
-        ? "企业微信面板密文已因密钥变更失效，请展开重新填写 Webhook 并保存"
-        : "已勾选企业微信但尚未配置 Webhook（可在下方展开面板加密配置，或在 Cloudflare 控制台添加 WECOM_WEBHOOK_URL）"
+        ? tr(
+            "企业微信面板密文已因密钥变更失效，请展开重新填写 Webhook 并保存",
+            "WeCom stored webhook cannot be decrypted; re-enter and save"
+          )
+        : tr(
+            "已勾选企业微信但尚未配置 Webhook（可在下方展开面板加密配置，或在 Cloudflare 控制台添加 WECOM_WEBHOOK_URL）",
+            "WeCom is enabled without a webhook URL"
+          )
     );
   }
   if (telegramEnabled && cachedBindings) {
@@ -2044,22 +2123,43 @@ function renderNotifyBindingWarning(): void {
     const hasChatEffective =
       Boolean(cachedBindings.tg_chat_id_has_env) || Boolean(draftTgChatId);
     if (!hasTokEffective && !hasChatEffective) {
-      issues.push("已勾选 Telegram 但尚未配置 Bot Token 与 Chat ID（可在下方展开面板加密配置，或在 Cloudflare 控制台添加 Secret）");
+      issues.push(
+        tr(
+          "已勾选 Telegram 但尚未配置 Bot Token 与 Chat ID（可在下方展开面板加密配置，或在 Cloudflare 控制台添加 Secret）",
+          "Telegram is enabled without a Bot Token or Chat ID"
+        )
+      );
     } else if (!hasTokEffective) {
       issues.push(
         cachedBindings.tg_token_decrypt_error
-          ? "Telegram 面板 Bot Token 密文已失效，请展开重新填写并保存"
-          : "已勾选 Telegram 但缺少 Bot Token（可在下方展开填写或配置 TG_BOT_TOKEN Secret）"
+          ? tr(
+              "Telegram 面板 Bot Token 密文已失效，请展开重新填写并保存",
+              "Telegram stored Bot Token cannot be decrypted; re-enter and save"
+            )
+          : tr(
+              "已勾选 Telegram 但缺少 Bot Token（可在下方展开填写或配置 TG_BOT_TOKEN Secret）",
+              "Telegram is missing a Bot Token"
+            )
       );
     } else if (!hasChatEffective) {
-      issues.push("已勾选 Telegram 但缺少目标 Chat ID（可在下方展开填写或配置 TG_CHAT_ID Secret）");
+      issues.push(
+        tr(
+          "已勾选 Telegram 但缺少目标 Chat ID（可在下方展开填写或配置 TG_CHAT_ID Secret）",
+          "Telegram is missing a Chat ID"
+        )
+      );
     }
   }
 
   // Mirror server-side P0-2 anti-exfiltration guardrail for custom TG proxy changes
   const isCustomDraftBase = Boolean(draftTgApiBase && draftTgApiBase !== "https://api.telegram.org");
   if (isCustomDraftBase && draftTgApiBase !== savedTgApiBase && !draftTgToken) {
-    issues.push("变更自定义 Telegram API 反代基址时，保存需同次重新填写 Bot Token");
+    issues.push(
+      tr(
+        "变更自定义 Telegram API 反代基址时，保存需同次重新填写 Bot Token",
+        "re-enter Bot Token when changing the custom Telegram API proxy URL"
+      )
+    );
   }
 
   const extraChecks: Array<{
@@ -2069,8 +2169,8 @@ function renderNotifyBindingWarning(): void {
     draft: string;
   }> = [
     { key: "bark", label: "Bark", on: barkEnabled, draft: draftBarkUrl },
-    { key: "feishu", label: "飞书", on: feishuEnabled, draft: draftFeishuUrl },
-    { key: "dingtalk", label: "钉钉", on: dingtalkEnabled, draft: draftDingtalkUrl },
+    { key: "feishu", label: tr("飞书", "Feishu"), on: feishuEnabled, draft: draftFeishuUrl },
+    { key: "dingtalk", label: tr("钉钉", "DingTalk"), on: dingtalkEnabled, draft: draftDingtalkUrl },
     { key: "discord", label: "Discord", on: discordEnabled, draft: draftDiscordUrl },
     { key: "ntfy", label: "Ntfy", on: ntfyEnabled, draft: draftNtfyUrl },
   ];
@@ -2079,8 +2179,14 @@ function renderNotifyBindingWarning(): void {
     if (ec.on && st && !st.configured && !ec.draft) {
       issues.push(
         st.decrypt_error
-          ? `${ec.label} 面板密文已失效，请展开重新填写并保存`
-          : `已勾选 ${ec.label} 但尚未配置推送地址（请在下方展开加密填写）`
+          ? tr(
+              `${ec.label} 面板密文已失效，请展开重新填写并保存`,
+              `${ec.label} stored credential cannot be decrypted; re-enter and save`
+            )
+          : tr(
+              `已勾选 ${ec.label} 但尚未配置推送地址（请在下方展开加密填写）`,
+              `${ec.label} is enabled without a webhook / push URL`
+            )
       );
     }
   }
@@ -2091,10 +2197,10 @@ function renderNotifyBindingWarning(): void {
     return;
   }
 
-  warnEl.textContent = `⚠ 告警通道待补齐：${issues.join("；")}。`;
+  warnEl.textContent = tr(`请补齐配置：${issues.join("；")}。`, `Incomplete settings: ${issues.join("; ")}.`);
   warnEl.hidden = false;
   if (notifySubBadge) {
-    notifySubBadge.textContent = "待补齐";
+    notifySubBadge.textContent = tr("待补齐", "Check");
     notifySubBadge.classList.add("qp-subtab-badge-warn");
     notifySubBadge.hidden = false;
   }
@@ -2120,8 +2226,8 @@ function renderCronHealth(health?: CronHealthInfo): void {
   if (weeklyEl) {
     const lastWeekly = (h?.last_weekly_digest || "").trim();
     weeklyEl.textContent = lastWeekly
-      ? tr(`✓ 周一游标 ${lastWeekly}`, `✓ Mon cursor ${lastWeekly}`)
-      : tr("待周一触发或手动发送", "Awaiting Mon 09:00 or manual");
+      ? tr(`已发送 · ${lastWeekly}`, `Sent · ${lastWeekly}`)
+      : tr("尚未发送", "Not sent yet");
   }
 
   const staleSec = lastHourly > 0 ? Math.max(0, serverTimeSec - lastHourly) : Infinity;
@@ -2262,7 +2368,9 @@ function openEditorDialog(serverId = ""): void {
 
   const existing = serverId ? serversCache.find((s) => s.id === serverId) : undefined;
   ($("ed-mode") as HTMLInputElement).value = existing ? "edit" : "create";
-  $("editor-title").textContent = existing ? `编辑节点 — ${existing.name}` : "新增 Linux 监控节点";
+  $("editor-title").textContent = existing
+    ? tr(`编辑 · ${existing.name}`, `Edit · ${existing.name}`)
+    : tr("添加节点", "Add Node");
 
   const idInput = $("ed-id") as HTMLInputElement;
   idInput.disabled = Boolean(existing);
@@ -2283,7 +2391,7 @@ function openEditorDialog(serverId = ""): void {
   if (!Array.from(tzSel.options).some((opt) => opt.value === tzVal)) {
     const customOpt = document.createElement("option");
     customOpt.value = tzVal;
-    customOpt.textContent = `${fmtTzOffset(Number(tzVal))} (自定义)`;
+    customOpt.textContent = `${fmtTzOffset(Number(tzVal))} ${tr("(自定义)", "(custom)")}`;
     tzSel.appendChild(customOpt);
   }
   tzSel.value = tzVal;
@@ -2396,6 +2504,27 @@ async function refreshOverview(): Promise<boolean> {
   }
 }
 
+let lastAuthBannerState: "none" | "dev" | "unconfigured" = "none";
+
+function renderAuthDevBanner(): void {
+  const banner = $("auth-dev-banner");
+  if (lastAuthBannerState === "dev") {
+    banner.innerHTML = tr(
+      '当前为本地调试模式，默认口令为 <code>quietpulse-dev-admin</code>（正式上线请使用 <code>wrangler secret put ADMIN_PASSWORD</code>）。',
+      'Local Dev Mode: default password is <code>quietpulse-dev-admin</code> (run <code>wrangler secret put ADMIN_PASSWORD</code> before production).'
+    );
+    banner.hidden = false;
+  } else if (lastAuthBannerState === "unconfigured") {
+    banner.innerHTML = tr(
+      '生产环境已自动锁定：尚未配置管理员密码，请先在本机终端执行 <code>npx wrangler secret put ADMIN_PASSWORD</code> 后刷新登录。',
+      'Production Locked (Fail-Closed): run <code>npx wrangler secret put ADMIN_PASSWORD</code> first, then refresh.'
+    );
+    banner.hidden = false;
+  } else {
+    banner.hidden = true;
+  }
+}
+
 function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   // Close any open top-layer <dialog> modals immediately so they never overlay the lock screen
   // or keep #auth-password inert after session expiry or logout.
@@ -2469,25 +2598,11 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   $("app-shell").hidden = true;
   $("auth-view").hidden = false;
   const passkeyLoginBtn = $("btn-passkey-login") as HTMLButtonElement;
-  passkeyLoginBtn.hidden = !isWebAuthnSupported() || !passwordConfigured;
+  passkeyLoginBtn.hidden = isDemoMode() || !isWebAuthnSupported() || !passwordConfigured;
 
-  const banner = $("auth-dev-banner");
-  if (isDefaultDev) {
-    banner.innerHTML = tr(
-      '当前为本地调试模式，默认口令为 <code>quietpulse-dev-admin</code>（正式上线请使用 <code>wrangler secret put ADMIN_PASSWORD</code>）。',
-      'Local Dev Mode: default password is <code>quietpulse-dev-admin</code> (run <code>wrangler secret put ADMIN_PASSWORD</code> before production).'
-    );
-    banner.hidden = false;
-  } else if (!passwordConfigured) {
-    banner.innerHTML = tr(
-      '生产环境已自动锁定：尚未配置管理员密码，请先在本机终端执行 <code>npx wrangler secret put ADMIN_PASSWORD</code> 后刷新登录。',
-      'Production Locked (Fail-Closed): run <code>npx wrangler secret put ADMIN_PASSWORD</code> first, then refresh.'
-    );
-    banner.hidden = false;
-  } else {
-    banner.hidden = true;
-  }
-  setTimeout(() => ($("auth-password") as HTMLInputElement).focus(), 50);
+  lastAuthBannerState = isDefaultDev ? "dev" : !passwordConfigured ? "unconfigured" : "none";
+  renderAuthDevBanner();
+  setTimeout(() => (isDemoMode() ? $("auth-submit") : ($("auth-password") as HTMLInputElement)).focus(), 50);
 }
 
 function showAppShell(): void {
@@ -2505,12 +2620,156 @@ function wireDelegatedContainers(): void {
   const enrollPendingEl = $("enroll-pending-list");
   const detailDlg = $("detail-dialog");
 
-  // KPI Card 4 warning shortcut -> Manage -> Notification Channels sub-tab
+  // KPI shortcuts: "needs attention" card -> attention filter; notify warning -> channel settings
   kpiEl.addEventListener("click", (e) => {
-    const btn = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-jump-notify]");
-    if (!btn) return;
-    switchTab("manage", "notify");
-    setTimeout(() => ($("cfg-notify-provider") as HTMLSelectElement).focus(), 60);
+    const target = e.target as HTMLElement | null;
+    const btn = target?.closest<HTMLElement>("[data-jump-notify]");
+    if (btn) {
+      e.stopPropagation();
+      switchTab("manage", "notify");
+      setTimeout(() => ($("cfg-notify-provider") as HTMLSelectElement).focus(), 60);
+      return;
+    }
+    const kpi = target?.closest<HTMLElement>("[data-kpi-filter]");
+    if (kpi) {
+      document.querySelector<HTMLButtonElement>(`[data-filter="${kpi.dataset.kpiFilter}"]`)?.click();
+      const targetRegion = viewMode === "table" ? $("table-region") : $("cards-grid");
+      targetRegion.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  });
+
+  // Shared popover menus (add-node chooser + per-card overflow)
+  // Uses CSS Anchor Positioning when supported + JS viewport-aware fallback, plus focusgroup/keyboard fallback.
+  const cardMenu = $("card-menu") as HTMLElement & {
+    showPopover(opts?: { source?: HTMLElement }): void;
+    hidePopover(): void;
+  };
+  const addMenu = $("add-menu") as HTMLElement & { hidePopover(): void };
+  const addTrigger = $("btn-add-menu") as HTMLButtonElement;
+  let cardMenuServerId = "";
+  let cardMenuTrigger: HTMLElement | null = null;
+  const supportsAnchor =
+    typeof CSS !== "undefined" &&
+    typeof CSS.supports === "function" &&
+    CSS.supports("position-area", "block-end");
+  const supportsToggleSource = typeof ToggleEvent !== "undefined" && "source" in ToggleEvent.prototype;
+
+  const placeMenu = (menu: HTMLElement, anchor: HTMLElement) => {
+    const r = anchor.getBoundingClientRect();
+    const w = menu.offsetWidth || 220;
+    const h = menu.offsetHeight || 160;
+    const left = Math.max(8, Math.min(window.innerWidth - w - 8, r.right - w));
+    const below = r.bottom + 6;
+    const top = below + h > window.innerHeight - 8 ? Math.max(8, r.top - h - 6) : below;
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
+  };
+
+  // Focusgroup fallback for browsers without native focusgroup="menu"
+  if (!("focusGroup" in HTMLElement.prototype)) {
+    document.querySelectorAll<HTMLElement>('[focusgroup~="menu"]').forEach((group) => {
+      group.setAttribute("role", "menu");
+      group.querySelectorAll<HTMLButtonElement>("button:not([role])").forEach((item) => {
+        item.setAttribute("role", "menuitem");
+      });
+      group.addEventListener(
+        "keydown",
+        (ev) => {
+          if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(ev.key)) return;
+          const items = Array.from(group.querySelectorAll<HTMLButtonElement>("button")).filter(
+            (b) => !b.disabled && !b.hidden
+          );
+          if (!items.length) return;
+          const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+          const next =
+            ev.key === "Home"
+              ? 0
+              : ev.key === "End"
+                ? items.length - 1
+                : idx < 0
+                  ? 0
+                  : (idx + (ev.key === "ArrowUp" ? -1 : 1) + items.length) % items.length;
+          ev.preventDefault();
+          ev.stopImmediatePropagation();
+          items[next].focus({ preventScroll: true });
+        },
+        true
+      );
+    });
+  }
+
+  let enterAddOnOpen = false;
+  addTrigger.addEventListener("keydown", (ev) => {
+    if (ev.key === "ArrowDown" || ev.key === "Enter" || ev.key === " ") {
+      enterAddOnOpen = true;
+      if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        if (!addMenu.matches(":popover-open")) addTrigger.click();
+        else addMenu.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
+      }
+    }
+  });
+  addMenu.addEventListener("toggle", (ev) => {
+    const opened = (ev as ToggleEvent).newState === "open";
+    addTrigger.setAttribute("aria-expanded", String(opened));
+    if (opened) {
+      if (!supportsAnchor) placeMenu(addMenu, addTrigger);
+      if (enterAddOnOpen) {
+        enterAddOnOpen = false;
+        addMenu.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
+      }
+    }
+  });
+  addMenu.addEventListener("click", (ev) => {
+    if ((ev.target as HTMLElement).closest(".qp-menu-item")) addMenu.hidePopover();
+  });
+
+  const openCardMenu = (trigger: HTMLElement, fromKeyboard = false) => {
+    cardMenuServerId = trigger.dataset.cardMenu || "";
+    cardMenuTrigger = trigger;
+    const muted = trigger.dataset.muted === "1";
+    const muteItem = cardMenu.querySelector<HTMLElement>('[data-card-action="mute"]');
+    if (muteItem) {
+      muteItem.textContent = muted ? tr("解除静音", "Unmute alerts") : tr("静音 1 小时", "Mute alerts for 1h");
+      muteItem.dataset.muteMins = muted ? "0" : "60";
+    }
+    if (supportsAnchor && supportsToggleSource) {
+      cardMenu.style.left = "";
+      cardMenu.style.top = "";
+      cardMenu.showPopover({ source: trigger });
+    } else {
+      cardMenu.showPopover();
+      placeMenu(cardMenu, trigger);
+    }
+    if (fromKeyboard) {
+      cardMenu.querySelector<HTMLButtonElement>("button")?.focus({ preventScroll: true });
+    }
+  };
+  cardMenu.addEventListener("toggle", (ev) => {
+    const opened = (ev as ToggleEvent).newState === "open";
+    if (cardMenuTrigger) cardMenuTrigger.setAttribute("aria-expanded", String(opened));
+    if (!opened && cardMenuTrigger && document.activeElement === document.body) {
+      cardMenuTrigger.focus({ preventScroll: true });
+    }
+  });
+  cardMenu.addEventListener("click", (ev) => {
+    const item = (ev.target as HTMLElement).closest<HTMLElement>("[data-card-action]");
+    if (!item || !cardMenuServerId) return;
+    const id = cardMenuServerId;
+    cardMenu.hidePopover();
+    const act = item.dataset.cardAction;
+    if (act === "mute") void setServerMuteMinutes(id, Number(item.dataset.muteMins || "60"));
+    else if (act === "edit") openEditorDialog(id);
+    else if (act === "script") openScriptDialog(id);
+    else if (act === "trend") void openDetailDialog(id);
+  });
+  window.addEventListener("resize", () => {
+    try {
+      if (cardMenu.matches(":popover-open")) cardMenu.hidePopover();
+      if (addMenu.matches(":popover-open")) addMenu.hidePopover();
+    } catch {
+      // not open
+    }
   });
 
   // FinOps FX adjustment dialog trigger
@@ -2531,6 +2790,13 @@ function wireDelegatedContainers(): void {
   cardsEl.addEventListener("click", (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+    const moreBtn = target.closest<HTMLElement>("[data-card-menu]");
+    if (moreBtn) {
+      e.stopPropagation();
+      openCardMenu(moreBtn, e.detail === 0);
+      return;
+    }
+    if (target.closest(".qp-node-info")) return;
     const muteBtn = target.closest<HTMLElement>("[data-mute-id]");
     if (muteBtn) {
       e.stopPropagation();
@@ -2575,6 +2841,12 @@ function wireDelegatedContainers(): void {
   tbodyEl.addEventListener("click", (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+    const moreBtn = target.closest<HTMLElement>("[data-card-menu]");
+    if (moreBtn) {
+      e.stopPropagation();
+      openCardMenu(moreBtn, e.detail === 0);
+      return;
+    }
     const editBtn = target.closest<HTMLElement>("[data-edit-id]");
     if (editBtn) {
       e.stopPropagation();
@@ -2672,15 +2944,27 @@ function wireDelegatedContainers(): void {
 function toggleUiLanguage(): void {
   const next = isEn() ? "zh" : "en";
   setLocaleChoice(next);
+  applyThemeChoice(currentThemeMode);
   syncLiveControlUi();
+  if (!$("auth-view").hidden) {
+    renderAuthDevBanner();
+  }
+  document.querySelectorAll<HTMLButtonElement>("[data-toggle-secret]").forEach((btn) => {
+    const showing = btn.getAttribute("aria-pressed") === "true";
+    btn.textContent = showing ? tr("隐藏", "Hide") : tr("显示", "Show");
+  });
   if (lastOverviewData && !$("app-shell").hidden) {
     renderHeroKpis(lastOverviewData);
     renderServersView();
     if (activeTab === "events") {
       void loadAndRenderEvents();
+    } else {
+      // Clear cached rows from previous locale so switching to Events never flashes stale text
+      $("events-tbody").innerHTML = "";
     }
     if (activeTab === "manage") {
       renderManagePanel();
+      renderEnrollSection();
       renderNotifyBindingWarning();
       if (activeManageSubtab === "system") {
         renderCronHealth();
@@ -2693,6 +2977,10 @@ function toggleUiLanguage(): void {
       const srv = serversCache.find((s) => s.id === detailServerId);
       if (srv) renderDetailHeaderAndSpecs(srv);
       void loadDetailHistory();
+    }
+    const scriptDlg = $("script-dialog") as HTMLDialogElement;
+    if (scriptDlg.open && scriptServerId) {
+      renderScriptDialogContent(scriptServerId);
     }
   }
 }
@@ -2874,7 +3162,7 @@ async function bootstrap(): Promise<void> {
     const btn = $("btn-export-backup") as HTMLButtonElement;
     if (btn.disabled) return;
     btn.disabled = true;
-    setBackupMsg("正在生成脱敏配置备份...", "info");
+    setBackupMsg(tr("正在生成脱敏配置备份...", "Generating sanitized backup..."), "info");
     try {
       const resp = await fetch("/api/v1/backup/export");
       if (resp.status === 401) {
@@ -2882,7 +3170,7 @@ async function bootstrap(): Promise<void> {
         return;
       }
       if (!resp.ok) {
-        setBackupMsg(`⚠ 导出失败 (HTTP ${resp.status})`, "error");
+        setBackupMsg(tr(`⚠ 导出失败 (HTTP ${resp.status})`, `⚠ Export failed (HTTP ${resp.status})`), "error");
         return;
       }
       const data = await resp.json();
@@ -2898,9 +3186,15 @@ async function bootstrap(): Promise<void> {
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      setBackupMsg(`✓ 已导出脱敏备份 quietpulse-config-${stamp}.json（不含任何 Token 或密钥密文）`, "ok");
+      setBackupMsg(
+        tr(
+          `✓ 已导出脱敏备份 quietpulse-config-${stamp}.json（不含任何 Token 或密钥密文）`,
+          `✓ Exported quietpulse-config-${stamp}.json (tokens and credentials excluded)`
+        ),
+        "ok"
+      );
     } catch {
-      setBackupMsg("⚠ 导出失败，请检查网络连接", "error");
+      setBackupMsg(tr("⚠ 导出失败，请检查网络连接", "⚠ Export failed; check your network connection"), "error");
     } finally {
       btn.disabled = false;
     }
@@ -2916,30 +3210,39 @@ async function bootstrap(): Promise<void> {
     backupInput.value = "";
     if (!file) return;
     if (file.size > 256 * 1024) {
-      setBackupMsg("⚠ 备份文件超过 256 KiB 上限，已拒绝读取", "error");
+      setBackupMsg(tr("⚠ 备份文件超过 256 KiB 上限，已拒绝读取", "⚠ Backup file exceeds the 256 KiB limit"), "error");
       return;
     }
     const importBtn = $("btn-import-backup") as HTMLButtonElement;
     importBtn.disabled = true;
-    setBackupMsg("正在校验并恢复配置...", "info");
+    setBackupMsg(tr("正在校验并恢复配置...", "Validating and restoring configuration..."), "info");
     try {
       const rawText = await file.text();
       let parsed: { format?: string; servers?: unknown[] };
       try {
         parsed = JSON.parse(rawText) as { format?: string; servers?: unknown[] };
       } catch {
-        setBackupMsg("⚠ 文件不是合法的 JSON 格式", "error");
+        setBackupMsg(tr("⚠ 文件不是合法的 JSON 格式", "⚠ File is not valid JSON"), "error");
         return;
       }
       if (parsed.format !== "quietpulse-backup-v1" || !Array.isArray(parsed.servers)) {
-        setBackupMsg("⚠ 备份格式不匹配（仅支持 quietpulse-backup-v1 脱敏备份文件）", "error");
+        setBackupMsg(
+          tr(
+            "⚠ 备份格式不匹配（仅支持 quietpulse-backup-v1 脱敏备份文件）",
+            "⚠ Unsupported backup format (expected quietpulse-backup-v1)"
+          ),
+          "error"
+        );
         return;
       }
       const ok = window.confirm(
-        `即将导入 ${parsed.servers.length} 条节点配置及非涉密通知设置。\n已有节点将按 ID 原地更新配置（保留原 Token 与流量记录），不存在的节点将新建并签发独立 Token。确定继续？`
+        tr(
+          `即将导入 ${parsed.servers.length} 条节点配置及非涉密通知设置。\n已有节点将按 ID 原地更新配置（保留原 Token 与流量记录），不存在的节点将新建并签发独立 Token。确定继续？`,
+          `Import ${parsed.servers.length} node config(s) and non-secret notification settings?\nExisting nodes will be updated in place (preserving tokens and traffic); new nodes will be created with fresh tokens.`
+        )
       );
       if (!ok) {
-        setBackupMsg("已取消导入", "info");
+        setBackupMsg(tr("已取消导入", "Import cancelled"), "info");
         return;
       }
       const resp = await fetch("/api/v1/backup/import", {
@@ -2959,21 +3262,30 @@ async function bootstrap(): Promise<void> {
         error?: string;
       };
       if (!resp.ok || !res.ok) {
-        setBackupMsg(`⚠ 导入失败：${res.error || `HTTP ${resp.status}`}`, "error");
+        setBackupMsg(
+          tr(`⚠ 导入失败：${res.error || `HTTP ${resp.status}`}`, `⚠ Import failed: ${res.error || `HTTP ${resp.status}`}`),
+          "error"
+        );
         return;
       }
       await refreshOverview();
       await loadNotifySettingsForm(true);
       const createdNote =
         res.created && res.created > 0
-          ? `（新创建的 ${res.created} 台节点请前往「节点接入与脚本」轮换/查看 Token 后再部署 Agent）`
+          ? tr(
+              `（新创建的 ${res.created} 台节点请前往「节点」查看或轮换 Token 后再部署 Agent）`,
+              ` (open Nodes to view or rotate tokens for the ${res.created} new node(s))`
+            )
           : "";
       setBackupMsg(
-        `✓ 导入完成：原地更新 ${res.updated ?? 0} 台，新建 ${res.created ?? 0} 台${res.notify_restored ? "，已恢复非涉密告警设置" : ""}${createdNote}`,
+        tr(
+          `✓ 导入完成：原地更新 ${res.updated ?? 0} 台，新建 ${res.created ?? 0} 台${res.notify_restored ? "，已恢复非涉密告警设置" : ""}${createdNote}`,
+          `✓ Imported: updated ${res.updated ?? 0}, created ${res.created ?? 0}${res.notify_restored ? ", notification settings restored" : ""}${createdNote}`
+        ),
         "ok"
       );
     } catch {
-      setBackupMsg("⚠ 导入请求失败，请检查网络连接", "error");
+      setBackupMsg(tr("⚠ 导入请求失败，请检查网络连接", "⚠ Import request failed; check your network"), "error");
     } finally {
       importBtn.disabled = false;
     }
@@ -2981,17 +3293,17 @@ async function bootstrap(): Promise<void> {
   $("btn-run-cron-manage").addEventListener("click", async () => {
     const btn = $("btn-run-cron-manage") as HTMLButtonElement;
     btn.disabled = true;
-    btn.textContent = "巡检与聚合执行中...";
+    btn.textContent = tr("巡检中…", "Running…");
     try {
       await fetch("/api/v1/cron/run", { method: "POST" });
       await refreshOverview();
       await loadNotifySettingsForm();
-      btn.textContent = "✓ 已完成巡检与聚合";
+      btn.textContent = tr("✓ 已完成", "✓ Done");
     } catch {
-      btn.textContent = "⚠ 执行失败";
+      btn.textContent = tr("执行失败", "Failed");
     } finally {
       btn.disabled = false;
-      setTimeout(() => (btn.textContent = "立即执行一次巡检与小时归档"), 1800);
+      setTimeout(() => (btn.textContent = tr("立即巡检", "Run Check Now")), 1800);
     }
   });
 
@@ -3203,7 +3515,7 @@ async function bootstrap(): Promise<void> {
         error?: string;
       };
       if (!resp.ok || !res.ok) {
-        errEl.textContent = res.error || "保存失败";
+        errEl.textContent = res.error || tr("保存失败", "Failed to save");
         errEl.hidden = false;
         return;
       }
@@ -3219,7 +3531,7 @@ async function bootstrap(): Promise<void> {
         openScriptDialog(res.id);
       }
     } catch {
-      errEl.textContent = "保存请求失败，请检查网络连接";
+      errEl.textContent = tr("保存请求失败，请检查网络连接", "Save failed; check your network connection");
       errEl.hidden = false;
     } finally {
       submitBtn.disabled = false;
@@ -3232,13 +3544,13 @@ async function bootstrap(): Promise<void> {
     if (btn.disabled) return;
     const idVal = ($("ed-id") as HTMLInputElement).value.trim();
     if (!idVal) return;
-    if (!window.confirm(`确定要永久删除节点 "${idVal}" 及其所有历史监控数据吗？`)) return;
+    if (!window.confirm(tr(`确定要永久删除节点 "${idVal}" 及其历史数据吗？`, `Permanently delete node "${idVal}" and its history?`))) return;
     btn.disabled = true;
     try {
       const resp = await fetch(`/api/v1/servers/${encodeURIComponent(idVal)}`, { method: "DELETE" });
       if (!resp.ok) {
         const errEl = $("editor-error");
-        errEl.textContent = "删除节点失败，请重试";
+        errEl.textContent = tr("删除节点失败，请重试", "Failed to delete node, please retry");
         errEl.hidden = false;
         return;
       }
@@ -3247,7 +3559,7 @@ async function bootstrap(): Promise<void> {
       await refreshOverview();
     } catch {
       const errEl = $("editor-error");
-      errEl.textContent = "删除请求失败，请检查网络连接";
+      errEl.textContent = tr("删除请求失败，请检查网络连接", "Delete failed; check your network connection");
       errEl.hidden = false;
     } finally {
       btn.disabled = false;
@@ -3265,7 +3577,7 @@ async function bootstrap(): Promise<void> {
   $("btn-rotate-token").addEventListener("click", async () => {
     const btn = $("btn-rotate-token") as HTMLButtonElement;
     if (btn.disabled || !scriptServerId) return;
-    if (!window.confirm("轮换后旧 Token 将立即失效，需在对应 VPS 重新执行安装脚本更新 Token。确定继续？")) return;
+    if (!window.confirm(tr("轮换后旧 Token 将立即失效，需在对应主机重新执行安装命令。确定继续？", "Rotating invalidates the current token immediately; re-run the install command on the host. Continue?"))) return;
     btn.disabled = true;
     try {
       const resp = await fetch(`/api/v1/servers/${encodeURIComponent(scriptServerId)}/rotate-token`, {
@@ -3309,7 +3621,7 @@ async function bootstrap(): Promise<void> {
     });
   });
 
-  // Event category pills & manual cron trigger
+  // Event category pills, node filter & manual cron trigger
   document.querySelectorAll<HTMLButtonElement>(".ev-pill").forEach((btn) => {
     btn.addEventListener("click", () => {
       activeEventCat = btn.dataset.evcat || "all";
@@ -3318,20 +3630,25 @@ async function bootstrap(): Promise<void> {
     });
   });
 
+  document.getElementById("ev-node-filter")?.addEventListener("change", (ev) => {
+    activeEventNode = (ev.target as HTMLSelectElement).value || "all";
+    void loadAndRenderEvents();
+  });
+
   $("btn-run-cron").addEventListener("click", async () => {
     const btn = $("btn-run-cron") as HTMLButtonElement;
     btn.disabled = true;
-    btn.textContent = "巡检与聚合执行中...";
+    btn.textContent = tr("巡检中…", "Running…");
     try {
       await fetch("/api/v1/cron/run", { method: "POST" });
       await refreshOverview();
       await loadAndRenderEvents();
-      btn.textContent = "✓ 已完成巡检与聚合";
+      btn.textContent = tr("✓ 已完成", "✓ Done");
     } catch {
-      btn.textContent = "⚠ 执行失败";
+      btn.textContent = tr("⚠ 执行失败", "⚠ Failed");
     } finally {
       btn.disabled = false;
-      setTimeout(() => (btn.textContent = "手动执行一次巡检与小时归档"), 1800);
+      setTimeout(() => (btn.textContent = tr("立即巡检", "Run Check")), 1800);
     }
   });
 
@@ -3419,7 +3736,7 @@ async function bootstrap(): Promise<void> {
       const showing = input.type === "text";
       input.type = showing ? "password" : "text";
       btn.setAttribute("aria-pressed", String(!showing));
-      btn.textContent = showing ? "显示" : "隐藏";
+      btn.textContent = showing ? tr("显示", "Show") : tr("隐藏", "Hide");
     });
   });
 
@@ -3428,9 +3745,9 @@ async function bootstrap(): Promise<void> {
     const btn = $("btn-clear-wecom") as HTMLButtonElement;
     if (btn.disabled) return;
     const fallbackMsg = cachedBindings?.wecom_has_env
-      ? "清除后将自动回退使用 Cloudflare 环境变量中的 WECOM_WEBHOOK_URL。"
-      : "清除后需重新填写或配置 Cloudflare Secret 才能继续推送企业微信告警。";
-    if (!window.confirm(`确定要清除面板中加密保存的企业微信 Webhook 吗？\n${fallbackMsg}`)) return;
+      ? tr("清除后将回退使用环境变量中的 WECOM_WEBHOOK_URL。", "It will fall back to the WECOM_WEBHOOK_URL environment secret.")
+      : tr("清除后需重新填写才能继续推送企业微信告警。", "You will need to re-enter it to keep delivering WeCom alerts.");
+    if (!window.confirm(tr(`确定清除已保存的企业微信 Webhook 吗？\n${fallbackMsg}`, `Clear the saved WeCom webhook?\n${fallbackMsg}`))) return;
 
     btn.disabled = true;
     try {
@@ -3446,14 +3763,14 @@ async function bootstrap(): Promise<void> {
         if (res.bindings) cachedBindings = res.bindings;
         ($("cfg-wecom-url") as HTMLInputElement).value = "";
         resetSecretVisibility("cfg-wecom-url");
-        setNotifyMsg("✓ 已清除面板中保存的企业微信 Webhook 凭证", "ok");
+        setNotifyMsg(tr("✓ 已清除企业微信凭证", "✓ WeCom credentials cleared"), "ok");
         renderNotifyBindingWarning();
         void refreshOverview();
       } else {
-        setNotifyMsg(`⚠ ${res.error || "清除失败"}`, "error");
+        setNotifyMsg(res.error || tr("清除失败", "Failed to clear"), "error");
       }
     } catch {
-      setNotifyMsg("⚠ 清除请求失败，请检查网络连接", "error");
+      setNotifyMsg(tr("网络异常，清除失败", "Network error"), "error");
     } finally {
       btn.disabled = false;
     }
@@ -3465,9 +3782,9 @@ async function bootstrap(): Promise<void> {
     if (btn.disabled) return;
     const fallbackMsg =
       cachedBindings?.tg_token_has_env || cachedBindings?.tg_chat_id_has_env
-        ? "清除后将自动回退使用 Cloudflare 环境变量中的 Telegram Secret。"
-        : "清除后需重新填写或配置 Cloudflare Secret 才能继续推送 Telegram 告警。";
-    if (!window.confirm(`确定要清除面板中保存的 Telegram 凭证（Bot Token / Chat ID / 反代地址）吗？\n${fallbackMsg}`)) {
+        ? tr("清除后将回退使用环境变量中的 Telegram Secret。", "It will fall back to Cloudflare Secrets.")
+        : tr("清除后需重新填写才能继续推送 Telegram 告警。", "You will need to re-enter them to keep delivering Telegram alerts.");
+    if (!window.confirm(tr(`确定清除已保存的 Telegram 凭证吗？\n${fallbackMsg}`, `Clear saved Telegram credentials?\n${fallbackMsg}`))) {
       return;
     }
 
@@ -3488,14 +3805,14 @@ async function bootstrap(): Promise<void> {
         ($("cfg-tg-chat-id") as HTMLInputElement).value = "";
         ($("cfg-tg-api-base") as HTMLInputElement).value = "";
         resetSecretVisibility("cfg-tg-token");
-        setNotifyMsg("✓ 已清除面板中保存的 Telegram 凭证", "ok");
+        setNotifyMsg(tr("✓ 已清除 Telegram 凭证", "✓ Telegram credentials cleared"), "ok");
         renderNotifyBindingWarning();
         void refreshOverview();
       } else {
-        setNotifyMsg(`⚠ ${res.error || "清除失败"}`, "error");
+        setNotifyMsg(res.error || tr("清除失败", "Failed to clear"), "error");
       }
     } catch {
-      setNotifyMsg("⚠ 清除请求失败，请检查网络连接", "error");
+      setNotifyMsg(tr("网络异常，清除失败", "Network error"), "error");
     } finally {
       btn.disabled = false;
     }
@@ -3544,11 +3861,12 @@ async function bootstrap(): Promise<void> {
     $(cfg.btnId).addEventListener("click", async () => {
       const btn = $(cfg.btnId) as HTMLButtonElement;
       if (btn.disabled) return;
+      const label = cfg.key === "feishu" ? tr("飞书", "Feishu") : cfg.key === "dingtalk" ? tr("钉钉", "DingTalk") : cfg.label;
       const hasEnv = cachedBindings?.extra_channels?.[cfg.key]?.has_env;
       const fb = hasEnv
-        ? `清除后将自动回退使用 Cloudflare 环境变量中的 ${cfg.label} Secret。`
-        : `清除后需重新填写或配置 Cloudflare Secret 才能继续推送 ${cfg.label} 告警。`;
-      if (!window.confirm(`确定要清除面板中加密保存的 ${cfg.label} 凭证吗？\n${fb}`)) return;
+        ? tr(`清除后将回退使用环境变量中的 ${label} Secret。`, `It will fall back to the ${label} environment secret.`)
+        : tr(`清除后需重新填写才能继续推送 ${label} 告警。`, `You will need to re-enter it to keep delivering ${label} alerts.`);
+      if (!window.confirm(tr(`确定清除已保存的 ${label} 凭证吗？\n${fb}`, `Clear saved ${label} credentials?\n${fb}`))) return;
 
       btn.disabled = true;
       try {
@@ -3566,14 +3884,14 @@ async function bootstrap(): Promise<void> {
             ($(inId) as HTMLInputElement).value = "";
             resetSecretVisibility(inId);
           });
-          setNotifyMsg(`✓ 已清除面板中保存的 ${cfg.label} 凭证`, "ok");
+          setNotifyMsg(tr(`✓ 已清除 ${label} 凭证`, `✓ ${label} credentials cleared`), "ok");
           renderNotifyBindingWarning();
           void refreshOverview();
         } else {
-          setNotifyMsg(`⚠ ${res.error || "清除失败"}`, "error");
+          setNotifyMsg(res.error || tr("清除失败", "Failed to clear"), "error");
         }
       } catch {
-        setNotifyMsg("⚠ 清除请求失败，请检查网络连接", "error");
+        setNotifyMsg(tr("网络异常，清除失败", "Network error"), "error");
       } finally {
         btn.disabled = false;
       }
@@ -3701,10 +4019,13 @@ async function bootstrap(): Promise<void> {
           res.notify?.customReportOrigin || "";
         notifyFormDirty = false;
         notifySettingsLoaded = true;
+        const simSuffix = isDemoMode()
+          ? tr("（演示：仅写入浏览器内存）", " (demo: browser memory only)")
+          : "";
         setNotifyMsg(
           anyNewSecret
-            ? "✓ 告警通知配置已保存（新凭证已 AES-256-GCM 加密落库，输入框已清空）"
-            : "✓ 告警通知配置已保存",
+            ? tr(`✓ 已保存（新凭证已加密并清空输入框）${simSuffix}`, `✓ Saved (new credentials encrypted)${simSuffix}`)
+            : tr(`✓ 已保存${simSuffix}`, `✓ Saved${simSuffix}`),
           "ok"
         );
         renderNotifyBindingWarning();
@@ -3712,10 +4033,10 @@ async function bootstrap(): Promise<void> {
         renderEnrollSection();
         void refreshOverview();
       } else {
-        setNotifyMsg(`⚠ ${res.error || "保存失败"}`, "error");
+        setNotifyMsg(`⚠ ${res.error || tr("保存失败", "Failed to save")}`, "error");
       }
     } catch {
-      setNotifyMsg("⚠ 保存请求失败，请检查网络连接", "error");
+      setNotifyMsg(tr("⚠ 保存请求失败，请检查网络连接", "⚠ Save failed; check your network connection"), "error");
     } finally {
       saveBtn.disabled = false;
     }
@@ -3725,12 +4046,12 @@ async function bootstrap(): Promise<void> {
     const testBtn = $("btn-test-notify") as HTMLButtonElement;
     if (testBtn.disabled) return;
     if (notifyFormDirty) {
-      setNotifyMsg("⚠ 表单存在未保存的修改，请先点击「保存通知设置」落库后再发送测试通知", "warn");
+      setNotifyMsg(tr("有未保存的更改，请先点击「保存」后再发送测试。", "Save your changes before sending a test."), "warn");
       ($("btn-save-notify") as HTMLButtonElement).focus();
       return;
     }
     testBtn.disabled = true;
-    setNotifyMsg("正在发送测试通知...", "info");
+    setNotifyMsg(tr("发送中…", "Sending…"), "info");
     try {
       const resp = await fetch("/api/v1/notify/test", { method: "POST" });
       const data = (await resp.json().catch(() => null)) as {
@@ -3743,27 +4064,29 @@ async function bootstrap(): Promise<void> {
         };
       } | null;
       if (!data || !data.result) {
-        setNotifyMsg("⚠ 测试通知响应异常，请重试", "error");
+        setNotifyMsg(tr("测试通知响应异常，请重试", "Unexpected response, please retry"), "error");
         return;
       }
       if (data.result.sent && !data.result.error) {
         setNotifyMsg(
-          `✓ 测试通知已通过 [${data.result.channel}] 全部成功发出（已记录至事件日志）`,
+          isDemoMode()
+            ? tr(`✓ 已模拟通过 [${data.result.channel}] 推送（仅内存模拟，未发送真实请求）`, `✓ Simulated test via [${data.result.channel}] (browser memory only, nothing sent)`)
+            : tr(`✓ 已通过 [${data.result.channel}] 发出测试通知`, `✓ Test alert sent via [${data.result.channel}]`),
           "ok"
         );
       } else if (data.result.sent && data.result.error) {
         setNotifyMsg(
-          `⚠ 部分通道已发出 [${data.result.channel}]，${data.result.error}`,
+          tr(`部分通道已发出 [${data.result.channel}]：${data.result.error}`, `Partially sent [${data.result.channel}]: ${data.result.error}`),
           "warn"
         );
       } else {
         setNotifyMsg(
-          `⚠ 发送未成功 (${data.result.channel}): ${data.result.error || "请检查密钥或收件箱"}`,
+          tr(`发送失败 (${data.result.channel}): ${data.result.error || "请检查配置"}`, `Failed (${data.result.channel}): ${data.result.error || "Check channel config"}`),
           "error"
         );
       }
     } catch {
-      setNotifyMsg("⚠ 测试请求发送失败，请检查网络连接", "error");
+      setNotifyMsg(tr("网络异常，发送失败", "Network error"), "error");
     } finally {
       testBtn.disabled = false;
     }
@@ -3773,12 +4096,12 @@ async function bootstrap(): Promise<void> {
     const digestBtn = $("btn-send-digest") as HTMLButtonElement;
     if (digestBtn.disabled) return;
     if (notifyFormDirty) {
-      setNotifyMsg("⚠ 表单存在未保存的修改，请先点击「保存通知设置」落库后再发送周报", "warn");
+      setNotifyMsg(tr("有未保存的更改，请先点击「保存」后再发送周报。", "Save your changes before sending a digest."), "warn");
       ($("btn-save-notify") as HTMLButtonElement).focus();
       return;
     }
     digestBtn.disabled = true;
-    setNotifyMsg("正在汇总近 7 日真实采样可用率与续费清单并推送周报...", "info");
+    setNotifyMsg(tr("发送中…", "Sending…"), "info");
     try {
       const resp = await fetch("/api/v1/notify/digest", { method: "POST" });
       const data = (await resp.json().catch(() => null)) as {
@@ -3788,17 +4111,19 @@ async function bootstrap(): Promise<void> {
       } | null;
       if (data?.ok && data.result?.sent) {
         setNotifyMsg(
-          `✓ 健康周报已通过 [${data.result.channel}] 发出：${data.result.summary}`,
+          isDemoMode()
+            ? tr(`✓ 已模拟推送周报 [${data.result.channel}]（仅内存模拟，未外发请求）`, `✓ Simulated weekly digest via [${data.result.channel}] (browser memory only)`)
+            : tr(`✓ 周报已通过 [${data.result.channel}] 发出`, `✓ Weekly digest sent via [${data.result.channel}]`),
           "ok"
         );
       } else {
         setNotifyMsg(
-          `⚠ 周报发送未完成：${data?.error || data?.result?.error || "请检查已启用通道或先接入至少一台节点"}`,
+          tr(`周报未发送：${data?.error || data?.result?.error || "请检查通道配置"}`, `Digest not sent: ${data?.error || data?.result?.error || "Check channel config"}`),
           "warn"
         );
       }
     } catch {
-      setNotifyMsg("⚠ 周报请求发送失败，请检查网络连接", "error");
+      setNotifyMsg(tr("网络异常，发送失败", "Network error"), "error");
     } finally {
       digestBtn.disabled = false;
     }
@@ -4045,7 +4370,7 @@ async function bootstrap(): Promise<void> {
         error?: string;
       };
       if (!resp.ok || !res.ok) {
-        errEl.textContent = res.error || "登录失败";
+        errEl.textContent = res.error || tr("登录失败", "Sign-in failed");
         errEl.hidden = false;
         return;
       }
@@ -4053,7 +4378,7 @@ async function bootstrap(): Promise<void> {
       showAppShell();
       await refreshOverview();
     } catch {
-      errEl.textContent = "登录请求失败，请检查网络连接";
+      errEl.textContent = tr("登录请求失败，请检查网络连接", "Sign-in failed; check your network connection");
       errEl.hidden = false;
     } finally {
       submitBtn.disabled = false;

@@ -13,10 +13,16 @@ const effectiveTheme = computed(() => {
 
 const demoFullUrl = computed(() => withBase(`/demo/index.html?theme=${effectiveTheme.value}`));
 const demoEmbedUrl = computed(() => withBase(`/demo/index.html?theme=${effectiveTheme.value}`));
-const socialPreviewUrl = computed(() => withBase("/social-preview.png"));
-const archDiagramUrl = computed(() => withBase("/diagrams/system-architecture.png"));
+const coverPngUrl = computed(() => withBase("/social-preview.png"));
+const coverWebpSrcset = computed(
+  () => `${withBase("/social-preview-640.webp")} 640w, ${withBase("/social-preview-1280.webp")} 1280w`
+);
+const archThumbWebp = computed(() => withBase("/diagrams/system-architecture-1120.webp"));
+const archFullWebp = computed(() => withBase("/diagrams/system-architecture.webp"));
+const archFallbackPng = computed(() => withBase("/diagrams/system-architecture.png"));
 const aiDeployUrl = computed(() => withBase("/guide/ai-deploy"));
 const guideUrl = computed(() => withBase("/guide/getting-started"));
+const billingGuideUrl = computed(() => withBase("/guide/billing-and-alerts"));
 
 function toggleEmbed() {
   liveEmbedded.value = !liveEmbedded.value;
@@ -32,14 +38,48 @@ function setDemoTheme(mode: "dark" | "light") {
 
 <template>
   <div class="qp-home-wrap">
+    <!-- 0. 10-Second Fit & Prerequisites Decision Strip -->
+    <section aria-labelledby="sec-fit-title">
+      <div class="qp-sec-head">
+        <span class="qp-sec-eyebrow">QUICK FIT CHECK</span>
+        <h2 id="sec-fit-title">10 秒判断是否适合你</h2>
+      </div>
+
+      <div class="qp-decision-grid">
+        <article class="qp-decision-card is-yes">
+          <h3>适合谁</h3>
+          <ul>
+            <li>个人混合 VPS 机群（海内外节点混用）</li>
+            <li>对网络指纹与入站端口敏感的主机</li>
+            <li>重视月流量计费口径与 0 运维成本</li>
+          </ul>
+        </article>
+        <article class="qp-decision-card is-no">
+          <h3>不适合谁</h3>
+          <ul>
+            <li>需要 WebSSH 或远程批量执行命令</li>
+            <li>需要三网 ICMP / TCP 主动延迟拨测</li>
+            <li>需要免登录对外公开的探针状态页</li>
+          </ul>
+        </article>
+        <article class="qp-decision-card is-req">
+          <h3>前置条件</h3>
+          <ul>
+            <li>1 个 Cloudflare 免费账号（Workers + D1）</li>
+            <li>Linux / OpenWrt / Alpine / FreeBSD 主机</li>
+            <li>主机只需允许出站 HTTPS（零入站端口）</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
     <!-- 1. Zero-Backend Interactive Demo Showcase -->
     <section aria-labelledby="sec-demo-title">
       <div class="qp-sec-head">
-        <span class="qp-sec-eyebrow">ZERO-BACKEND LIVE SANDBOX</span>
-        <h2 id="sec-demo-title">免部署，即刻上手真实 v1.4.2 监控看板</h2>
+        <span class="qp-sec-eyebrow">IN-BROWSER SIMULATION</span>
+        <h2 id="sec-demo-title">免部署体验新版 v1.4.2 监控看板</h2>
         <p>
-          直接复用生产版纯静态前端并在浏览器内存模拟 6 节点 90 天时序数据：
-          可自由切换中/英双语与浅/深色、体验 24h–90d 实时加权 SVG 双曲线、维护静音、FinOps 成本折算、拖拽排序卡片与脱敏 JSON 备份。
+          纯浏览器内存模拟 6 节点 90 天数据：可自由体验中英切换、深浅主题、SVG 双曲线趋势、静音、拖拽排序与配置编辑，所有操作不连接任何真实后端。
         </p>
       </div>
 
@@ -47,7 +87,7 @@ function setDemoTheme(mode: "dark" | "light") {
         <div class="qp-demo-toolbar">
           <div class="qp-demo-toolbar-left">
             <span class="qp-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-            <span class="qp-demo-url">quietpulse / demo · 6 nodes · 90d mock</span>
+            <span class="qp-demo-url">simulation / demo · 6 mock nodes · local memory only</span>
           </div>
 
           <div class="qp-demo-controls">
@@ -92,20 +132,28 @@ function setDemoTheme(mode: "dark" | "light") {
 
         <div class="qp-demo-stage">
           <div v-if="!liveEmbedded" class="qp-demo-poster">
-            <img
-              :src="socialPreviewUrl"
-              alt="QuietPulse 零远控边缘静默探针总览封面：展示东京、首尔 ARM 与上海节点实时状态、流量配额与零入站红线"
-              width="1280"
-              height="640"
-              loading="eager"
-              decoding="async"
-            />
+            <picture>
+              <source
+                type="image/webp"
+                :srcset="coverWebpSrcset"
+                sizes="(max-width: 720px) 100vw, 1120px"
+              />
+              <img
+                :src="coverPngUrl"
+                :data-full-src="coverPngUrl"
+                alt="QuietPulse v1.4.2 零远控边缘静默探针总览封面：展示东京、首尔 ARM 与上海节点状态、流量配额与零入站红线"
+                width="1280"
+                height="640"
+                loading="lazy"
+                decoding="async"
+              />
+            </picture>
             <div class="qp-demo-poster-bar">
               <p class="qp-demo-poster-note">
-                成本 $0 · 零后端 · 绝不暴露任何真实生产节点或凭据；点击封面可放大，或直接开启交互看板。
+                纯前端模拟（v1.4.2 截图）· 不连接真实服务器，也不需要真实口令。
               </p>
               <button type="button" class="qp-btn qp-btn-accent" @click="toggleEmbed">
-                就地加载实时交互看板
+                就地加载交互看板
               </button>
             </div>
           </div>
@@ -114,7 +162,7 @@ function setDemoTheme(mode: "dark" | "light") {
             v-else
             :key="demoEmbedUrl"
             :src="demoEmbedUrl"
-            title="QuietPulse 零后端交互式静态演示看板"
+            title="QuietPulse 纯前端交互式模拟看板"
             class="qp-demo-iframe"
           ></iframe>
         </div>
@@ -124,11 +172,8 @@ function setDemoTheme(mode: "dark" | "light") {
     <!-- 2. Four Non-Negotiable Architectural Redlines -->
     <section aria-labelledby="sec-redlines-title">
       <div class="qp-sec-head">
-        <span class="qp-sec-eyebrow">DEFENSE-IN-DEPTH REDLINES</span>
+        <span class="qp-sec-eyebrow">SECURITY REDLINES</span>
         <h2 id="sec-redlines-title">四条写进架构底层的安全红线</h2>
-        <p>
-          专为高隐私与对网络指纹敏感的国内外混合 Linux VPS 机群设计，从协议与权限层面根除供应链与 RCE 攻击面。
-        </p>
       </div>
 
       <div class="qp-bento-grid">
@@ -141,18 +186,13 @@ function setDemoTheme(mode: "dark" | "light") {
               </svg>
             </div>
             <div>
-              <h3>天生零远控 (Zero-RCE)</h3>
-              <span class="qp-bento-sub">READ-ONLY PUSH TELEMETRY</span>
+              <h3>天生零远控</h3>
+              <span class="qp-bento-sub">READ-ONLY PUSH</span>
             </div>
           </div>
           <p>
-            Go 静态 Agent 仅采集只读 <code>/proc</code>、<code>/sys</code> 与 <code>statfs</code> 指标，无 WebSSH、无远程命令执行、无远程配置下发、无静默自动更新。即使面板凭据泄露，攻击者也无法向宿主机下发任何指令。
+            Go 静态 Agent 仅采集只读 <code>/proc</code>、<code>/sys</code> 与 <code>statfs</code>，无 WebSSH、无远程执行、无自动更新。即便面板凭据泄露，也无法向宿主机下发任何指令。
           </p>
-          <div class="qp-tag-row">
-            <span class="qp-mini-tag">CGO_ENABLED=0</span>
-            <span class="qp-mini-tag">ELF + SHA-256 强校验</span>
-            <span class="qp-mini-tag">每机独立 Token</span>
-          </div>
         </article>
 
         <article class="qp-bento-item">
@@ -164,18 +204,13 @@ function setDemoTheme(mode: "dark" | "light") {
               </svg>
             </div>
             <div>
-              <h3>零入站端口 · 零主动拨测</h3>
-              <span class="qp-bento-sub">ZERO LISTENING SOCKETS</span>
+              <h3>零入站 · 零拨测</h3>
+              <span class="qp-bento-sub">ZERO OPEN PORTS</span>
             </div>
           </div>
           <p>
-            宿主机不监听任何 TCP/UDP 端口，不向第三方发 Ping/TCP 延迟探测，不外连第三方 IP/GeoIP 查询接口（直接由 Cloudflare 边缘 <code>request.cf</code> 原生判别国内外与推荐防抖阈值），保护敏感节点纯净度。
+            不监听任何端口，不向外发 Ping/TCP 延迟探测，不请求第三方 GeoIP（直接由 Cloudflare 边缘 <code>request.cf</code> 判别区域），运行在 32MB <code>qpagent</code> 只读沙箱。
           </p>
-          <div class="qp-tag-row">
-            <span class="qp-mini-tag">0 Open Ports</span>
-            <span class="qp-mini-tag">无第三方 GeoIP</span>
-            <span class="qp-mini-tag">qpagent 32MB 沙箱</span>
-          </div>
         </article>
 
         <article class="qp-bento-item">
@@ -186,18 +221,13 @@ function setDemoTheme(mode: "dark" | "light") {
               </svg>
             </div>
             <div>
-              <h3>60s 无状态短连接 + 断网补传</h3>
-              <span class="qp-bento-sub">STATELESS EPHEMERAL HTTPS</span>
+              <h3>60s 短连接 + 断网补传</h3>
+              <span class="qp-bento-sub">STATELESS HTTPS</span>
             </div>
           </div>
           <p>
-            放弃常驻 WebSocket 与 Durable Objects；每 60s 发起一次禁用 HTTP/TCP Keep-Alive 的短连接 HTTPS POST，发完即断。国内机晚高峰跨境抖动时在内存环形缓存 2–3 小时采样点，恢复后单次批量补传不丢曲线。
+            不用 WebSocket 与 Durable Objects；每 60s 一次关闭 Keep-Alive 的短连接 POST，发完即断。链路抖动时内存环形缓存采样点，恢复后批量补传不丢曲线与月流量。
           </p>
-          <div class="qp-tag-row">
-            <span class="qp-mini-tag">120–180 点内存缓存</span>
-            <span class="qp-mini-tag">优选 CF IP 故障切换</span>
-            <span class="qp-mini-tag">v4/v6 协议栈锁定</span>
-          </div>
         </article>
 
         <article class="qp-bento-item">
@@ -210,41 +240,88 @@ function setDemoTheme(mode: "dark" | "light") {
               </svg>
             </div>
             <div>
-              <h3>精准计费 · 防挖矿告警 · D1 免费稳跑</h3>
-              <span class="qp-bento-sub">CLOUDFLARE FREE TIER NATIVE</span>
+              <h3>精准计费与 8 通道告警</h3>
+              <span class="qp-bento-sub">BILLING &amp; ALERTS</span>
             </div>
           </div>
           <p>
-            支持单节点 1000 GB / 1024 GiB、自定义账单时区历史回溯重算、FinOps 成本折算、<code>CPU Steal %</code>、内核 OOM 与 8 通道加密边沿告警（含 WebAuthn Passkey 免密解锁）。纯复合主键 <code>WITHOUT ROWID</code> 极简索引让 D1 免费 10 万写/天轻松承载 20+ 节点。
+            支持单节点 1000/1024 进制、自定义时区账单重算、CPU Steal、内核 OOM 与 8 路 AES-256-GCM 加密推送（含 Passkey 免密解锁）。
           </p>
-          <div class="qp-tag-row">
-            <span class="qp-mini-tag">Passkey 免密解锁</span>
-            <span class="qp-mini-tag">OpenWrt / FreeBSD</span>
-            <span class="qp-mini-tag">8 通道 AES 金库</span>
-          </div>
         </article>
       </div>
     </section>
 
-    <!-- 3. End-to-End Minimal Architecture Pipeline -->
+    <!-- 3. Verifiable Capacity & Quota Bounds -->
+    <section aria-labelledby="sec-bounds-title">
+      <div class="qp-sec-head">
+        <span class="qp-sec-eyebrow">VERIFIABLE ENGINEERING BOUNDS</span>
+        <h2 id="sec-bounds-title">免费额度与容量边界：公开估算前提</h2>
+        <p>
+          所有容量数字都基于可复核的默认参数（60s 上报间隔、每节点 1,440 次/天、整点归档 + 每日清理、Cloudflare D1 免费额度 10 万写/天 &amp; 500 万读/天）。
+        </p>
+      </div>
+
+      <div tabindex="0" role="region" aria-labelledby="qp-bounds-caption" class="qp-table-wrap">
+        <table class="qp-cmp-table">
+          <caption id="qp-bounds-caption">
+            默认 60s 采样间隔下的 Cloudflare D1 免费额度消耗与缓存边界估算（详见
+            <a :href="billingGuideUrl">计费口径与 D1 配额文档</a>）
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">机群规模</th>
+              <th scope="col" class="qp-col-hl">预估 D1 日写入占比</th>
+              <th scope="col">断网环形缓存窗口</th>
+              <th scope="col">适用边界与注意事项</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">6–10 节点</th>
+              <td data-col="D1 日写入占比" class="qp-col-hl"><strong>~27%–44%</strong>（10 万写/天）</td>
+              <td data-col="断网缓存">默认 120 点（约 2 小时）</td>
+              <td data-col="边界说明">余量充裕，适合常规个人机群与频繁开面板查看</td>
+            </tr>
+            <tr>
+              <th scope="row">20 节点</th>
+              <td data-col="D1 日写入占比" class="qp-col-hl"><strong>~88%</strong>（10 万写/天）</td>
+              <td data-col="断网缓存">120–180 点（2–3 小时，RAM &lt;15MB）</td>
+              <td data-col="边界说明">免费写入接近上限；建议保留 60s 间隔，避免缩短至 30s</td>
+            </tr>
+            <tr>
+              <th scope="row">25+ 节点或 30s 间隔</th>
+              <td data-col="D1 日写入占比" class="qp-col-hl"><strong>&gt; 100%</strong>（超免费写入）</td>
+              <td data-col="断网缓存">需调大间隔或升级 Workers Paid</td>
+              <td data-col="边界说明">将上报间隔调至 <code>120s</code> 可使承载上限翻倍，或开启 CF 付费套餐</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 4. End-to-End Minimal Architecture Pipeline -->
     <section aria-labelledby="sec-arch-title">
       <div class="qp-sec-head">
         <span class="qp-sec-eyebrow">MINIMAL EDGE ARCHITECTURE</span>
-        <h2 id="sec-arch-title">一张图看懂零依赖边缘数据链路</h2>
-        <p>整个系统仅由 1 个 Go 静态二进制 + 1 个 Cloudflare Worker + 1 个 D1 SQLite 构成，0 台中心监控服务器运维成本。</p>
+        <h2 id="sec-arch-title">零依赖边缘数据链路</h2>
+        <p>1 个 Go 静态二进制 + 1 个 Cloudflare Worker + 1 个 D1 数据库，0 台中心监控服务器。</p>
       </div>
 
       <figure class="qp-diagram-frame">
-        <img
-          :src="archDiagramUrl"
-          alt="QuietPulse 上线后全景架构图：左侧被监控 Linux 节点通过 60 秒无长连接 HTTPS 上报至 Cloudflare Workers + D1 + 1 分钟 Cron，右侧驱动原生私有管理看板与邮件、企业微信、Telegram 多通道边沿告警。"
-          width="2240"
-          height="1480"
-          loading="lazy"
-          decoding="async"
-        />
+        <picture>
+          <source type="image/webp" :srcset="archThumbWebp" />
+          <img
+            :src="archFallbackPng"
+            :data-full-src="archFullWebp"
+            alt="QuietPulse 全景架构图：左侧节点通过 60 秒无长连接 HTTPS 上报至 Cloudflare Workers + D1 + Cron，右侧驱动私有管理看板与多通道边沿告警。"
+            width="2240"
+            height="1480"
+            loading="lazy"
+            decoding="async"
+          />
+        </picture>
         <figcaption class="qp-diagram-cap">
-          <span>2× 高清架构图 · 点击图片可打开大图预览并缩放细节</span>
+          <span>架构预览图（点击按需加载 2× 高清原图并支持缩放）</span>
           <button type="button" class="qp-btn qp-btn-sm" data-qp-zoom-target>
             放大查看原图
           </button>
@@ -252,86 +329,56 @@ function setDemoTheme(mode: "dark" | "light") {
       </figure>
     </section>
 
-    <!-- 4. Design Philosophy & Explicit Non-Goals -->
+    <!-- 5. Paradigm Comparison -->
     <section aria-labelledby="sec-philosophy-title">
       <div class="qp-sec-head">
-        <span class="qp-sec-eyebrow">DESIGN PHILOSOPHY &amp; TRADE-OFFS</span>
-        <h2 id="sec-philosophy-title">清晰的设计边界：坚持做什么，刻意不做什么</h2>
-        <p>
-          不同监控架构服务于不同诉求。QuietPulse 不追求大而全，而是把「高隐私、零攻击面、Cloudflare 免费稳跑」做成明确的工程取舍，帮你一眼判断它是否契合你的机群。
-        </p>
+        <span class="qp-sec-eyebrow">ARCHITECTURE TRADE-OFFS</span>
+        <h2 id="sec-philosophy-title">与其他监控方案的客观取舍</h2>
       </div>
 
-      <div class="qp-tradeoff-grid">
-        <article class="qp-tradeoff-card is-do">
-          <h3>✓ QuietPulse 坚持把这些做到极致</h3>
-          <ul>
-            <li><strong>纯只读单向观测</strong>：Agent 只采集本机系统指标并主动推送，从代码根部杜绝远程命令执行面。</li>
-            <li><strong>极低网络存在感</strong>：每 60s 一次无 Keep-Alive 短连接，国内晚高峰断网缓存 2–3 小时无损补传。</li>
-            <li><strong>精细化账单与资源透视</strong>：单节点 1000/1024 进制、独立时区、排除总流量池、CPU Steal 与防挖矿持续高载告警。</li>
-            <li><strong>零中心机维护</strong>：直接跑在 Cloudflare 免费套餐（20+ 节点），搭配一键脱敏 JSON 配置迁移。</li>
-          </ul>
-        </article>
-
-        <article class="qp-tradeoff-card is-nongoal">
-          <h3>✕ QuietPulse 刻意不做的事（Explicit Non-Goals）</h3>
-          <ul>
-            <li><strong>不做 WebSSH / 远程脚本下发</strong>：如果你需要从浏览器直接操控终端或批量执行运维命令，全功能中心化面板更合适。</li>
-            <li><strong>不做三网 ICMP/TCP 主动延迟拨测</strong>：为保护敏感节点网络指纹纯净，Agent 绝不向外部目标发 Ping 探测。</li>
-            <li><strong>不做免登录公开状态页</strong>：默认全站私有鉴权且未登录零 D1 读，避免免费配额被公网爬虫或刷量耗尽。</li>
-            <li><strong>不做 1 秒级 WebSocket 实时动画</strong>：以 60s 低频脉搏换取极低宿主机功耗（&lt;15MB RAM）与零常驻连接开销。</li>
-          </ul>
-        </article>
-      </div>
-
-      <div tabindex="0" role="region" aria-labelledby="qp-paradigm-caption" class="qp-table-wrap qp-mt-lg">
+      <div tabindex="0" role="region" aria-labelledby="qp-paradigm-caption" class="qp-table-wrap">
         <table class="qp-cmp-table">
           <caption id="qp-paradigm-caption">
-            两种常见监控架构范式的客观权衡（按技术路线与适用场景划分）
+            按技术路线与使用场景划分的客观对比
           </caption>
           <thead>
             <tr>
-              <th scope="col">架构维度</th>
-              <th scope="col" class="qp-col-hl">静默边缘短连接范式（QuietPulse）</th>
-              <th scope="col">自建中心端 + 长连接 / 全功能运维范式</th>
+              <th scope="col">维度</th>
+              <th scope="col" class="qp-col-hl">QuietPulse（静默边缘短连接）</th>
+              <th scope="col">自建中心端 + 长连接 / 全功能面板</th>
             </tr>
           </thead>
           <tbody>
             <tr>
-              <th scope="row">部署与运维成本</th>
-              <td data-col="QuietPulse 边缘短连接" class="qp-col-hl"><strong>托管在 Cloudflare Workers + D1</strong>，无需单独买监控中心机，免费套餐稳跑 20+ 节点</td>
-              <td data-col="自建中心端全功能范式">需独立维护 1 台中心服务器（及反向代理 / 备份），但完全自主可控、不受边缘配额限制</td>
+              <th scope="row">部署与成本</th>
+              <td data-col="QuietPulse" class="qp-col-hl"><strong>Cloudflare Workers + D1 托管</strong>，无需单独中心机，免费套餐覆盖常规个人机群</td>
+              <td data-col="全功能面板">需维护 1 台中心服务器（反代/备份），但完全自主、无边缘配额限制</td>
             </tr>
             <tr>
-              <th scope="row">权限边界与攻击面</th>
-              <td data-col="QuietPulse 边缘短连接" class="qp-col-hl"><strong>只读单向推送 + 非特权 <code>qpagent</code> 沙箱</strong>，无远控指令通道，攻击面收敛到最小</td>
-              <td data-col="自建中心端全功能范式">常整合 WebSSH、批量命令、插件市场等运维利器，功能丰富但需更严格保护中心端权限</td>
+              <th scope="row">权限与攻击面</th>
+              <td data-col="QuietPulse" class="qp-col-hl"><strong>只读单向推送 + 非特权沙箱</strong>，无远控指令通道</td>
+              <td data-col="全功能面板">常带 WebSSH、批量运维等强功能，需更严格保护中心端凭据</td>
             </tr>
             <tr>
-              <th scope="row">网络特征与抗抖动</th>
-              <td data-col="QuietPulse 边缘短连接" class="qp-col-hl"><strong>60s 无状态短连接 + 断网内存缓存补传</strong>，零主动拨测，适合对网络特征敏感的节点</td>
-              <td data-col="自建中心端全功能范式">WebSocket 长连接秒级刷新、支持三网多点延迟拨测与公开状态页展示，实时观感极佳</td>
-            </tr>
-            <tr>
-              <th scope="row">最契合的使用场景</th>
-              <td data-col="QuietPulse 边缘短连接" class="qp-col-hl"><strong>个人私有混合机群、高隐私敏感节点、关注月流量精算与 0 运维成本</strong></td>
-              <td data-col="自建中心端全功能范式"><strong>对外公开探针展示站、需要在线终端/批量运维、追求秒级实时波动与线路测速</strong></td>
+              <th scope="row">网络特征</th>
+              <td data-col="QuietPulse" class="qp-col-hl"><strong>60s 短连接 + 断网补传</strong>，零主动拨测</td>
+              <td data-col="全功能面板">WebSocket 秒级刷新、三网延迟拨测、公开探针状态页</td>
             </tr>
           </tbody>
         </table>
       </div>
     </section>
 
-    <!-- 5. Ready-to-Deploy Bottom CTA -->
+    <!-- 6. Focused Bottom CTA -->
     <section class="qp-cta-banner" aria-labelledby="sec-cta-title">
-      <h2 id="sec-cta-title">不懂命令行？让你的 AI Agent 一键代劳部署</h2>
+      <h2 id="sec-cta-title">5 分钟完成 0 → 1 私有部署</h2>
       <p>
-        复制一份专属提示词发给 Antigravity / Claude Code / Cursor / Codex，AI 会依次询问你的域名与偏好并自动完成建库、迁移、发版与 6 项线上验收；当然也可以按图解 5 分钟手动部署。
+        支持按图解手册一步步手动部署，也可以复制提示词交给 AI Agent 自动完成建库、迁移、发版与验收。
       </p>
       <div class="qp-cta-actions">
-        <a class="qp-btn qp-btn-primary qp-btn-lg" :href="aiDeployUrl">AI Agent 一键部署指南</a>
-        <a class="qp-btn qp-btn-lg" :href="guideUrl">图解 0 → 1 部署教程</a>
-        <a class="qp-btn qp-btn-lg" :href="demoFullUrl" target="_blank" rel="noopener">全屏打开交互 Demo ↗</a>
+        <a class="qp-btn qp-btn-primary qp-btn-lg" :href="guideUrl">图解 0 → 1 部署教程</a>
+        <a class="qp-btn qp-btn-lg" :href="aiDeployUrl">AI Agent 一键部署</a>
+        <a class="qp-btn qp-btn-lg" :href="demoFullUrl" target="_blank" rel="noopener">体验交互 Demo ↗</a>
       </div>
     </section>
   </div>

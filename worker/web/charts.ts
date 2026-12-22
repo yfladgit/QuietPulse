@@ -101,7 +101,7 @@ export function renderInteractiveCpuChart(
   readout.title = defaultCpuSummary;
 
   box.innerHTML = `
-    <svg id="svg-cpu-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="CPU 与内存历史占用率面积图">
+    <svg id="svg-cpu-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${tr("CPU 与内存历史占用率面积图", "CPU and memory usage history area chart")}">
       <defs>
         <linearGradient id="modal-cpu-grad" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="var(--c-cyan)" stop-opacity="0.34"/>
@@ -241,7 +241,7 @@ export function renderInteractiveTrafficChart(
   const tEnd = fmtTimeCN(pts[pts.length - 1].bucket_ts, includeDate);
 
   box.innerHTML = `
-    <svg id="svg-net-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="分时段上下行流量堆叠柱状图">
+    <svg id="svg-net-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${tr("分时段上下行流量堆叠柱状图", "Inbound and outbound traffic stacked bar chart")}">
       <line x1="${padL}" y1="${padT}" x2="${w - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="3 3"/>
       <line x1="${padL}" y1="${padT + ph / 2}" x2="${w - padR}" y2="${padT + ph / 2}" stroke="var(--border)" stroke-dasharray="3 3"/>
       <line x1="${padL}" y1="${padT + ph}" x2="${w - padR}" y2="${padT + ph}" stroke="var(--border-strong)"/>

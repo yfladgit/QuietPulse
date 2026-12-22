@@ -386,7 +386,7 @@ export function computeFleetFinOpsSummary(
       renewals30dNodes.push({
         name: s.name,
         daysLeft: s.days_until_expiry,
-        priceLabel: s.price_label || "未标价",
+        priceLabel: s.price_label || (isEn() ? "Unpriced" : "未标价"),
       });
     }
   }

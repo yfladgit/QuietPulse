@@ -5,6 +5,7 @@
    ========================================================================= */
 (function initQuietPulseDemo() {
   "use strict";
+  window.__QP_DEMO_MODE__ = true;
 
   const GB_BIN = 1024 ** 3;
   const GB_DEC = 1_000_000_000;
@@ -565,7 +566,9 @@
         category: "offline",
         severity: "critical",
         title: "节点失联告警 (逾 3 分钟)",
+        title_en: "Node offline (> 3 min)",
         detail: "连续 19 分钟无心跳上报，状态跃迁 online → offline（演示数据，真实推送已在边缘闭环去重）。",
+        detail_en: "No heartbeat for 19 minutes; status changed from online to offline.",
         notified: 1,
         notify_channel: "cf_email, telegram",
       },
@@ -577,7 +580,9 @@
         category: "resource",
         severity: "ok",
         title: "CPU 持续高负载已恢复",
+        title_en: "Sustained high CPU recovered",
         detail: "连续 6 分钟 CPU ≥ 90%（容器镜像构建峰值）现已回落至 19.4%，状态位清零，防挖矿边沿监测恢复正常。",
+        detail_en: "CPU stayed ≥ 90% for 6 minutes during container build and has returned to 19.4%.",
         notified: 1,
         notify_channel: "telegram",
       },
@@ -589,7 +594,9 @@
         category: "jitter_healed",
         severity: "info",
         title: "网络抖动缓存补传自愈",
+        title_en: "Network jitter backfilled",
         detail: "晚高峰链路恢复后一次性补传 9 条内存环形缓存采样（未超过 12 分钟离线告警阈值），历史曲线与月流量零丢失。",
+        detail_en: "Replayed 9 buffered samples after brief congestion (under 12m threshold); zero metric or traffic loss.",
         notified: 0,
         notify_channel: "",
       },
@@ -601,7 +608,9 @@
         category: "traffic",
         severity: "warn",
         title: "月流量跨过 80% 预警线",
+        title_en: "Monthly traffic reached 80%",
         detail: "本账单周期已消耗 834.2 / 1000 GiB (83.4%)，按单向出站 TX 口径统计。",
+        detail_en: "Used 834.2 / 1000 GiB (83.4%) this cycle (outbound TX billing).",
         notified: 1,
         notify_channel: "cf_email, wecom",
       },
@@ -613,7 +622,9 @@
         category: "expiry",
         severity: "warn",
         title: "续费到期提醒 (剩余 6 天)",
+        title_en: "Renewal due in 6 days",
         detail: `到期日 ${futureDateStr(6, 480)}，续费参考 ¥99/年（可在编辑弹窗点「+1年」一键续期）。`,
+        detail_en: `Expires ${futureDateStr(6, 480)} (¥99/yr). Use "+1 yr" in Edit to extend.`,
         notified: 1,
         notify_channel: "cf_email",
       },
@@ -625,7 +636,9 @@
         category: "reboot",
         severity: "info",
         title: "系统重启流量自动续算",
+        title_en: "Traffic continuity after reboot",
         detail: "检测到内核 boot_id 变更 (tokyo-ed-6240)，已从新零点无损续算当月双向流量。",
+        detail_en: "Kernel boot_id changed (tokyo-ed-6240); monthly traffic counter resumed cleanly.",
         notified: 0,
         notify_channel: "",
       },
@@ -637,7 +650,9 @@
         category: "recovery",
         severity: "ok",
         title: "节点恢复在线 (历时 14 分钟)",
+        title_en: "Node back online (after 14 min)",
         detail: "状态跃迁 offline → online，批量补传缓存采样 14 条，月流量已连续累加。",
+        detail_en: "Status changed from offline to online; 14 buffered samples replayed.",
         notified: 1,
         notify_channel: "cf_email, telegram",
       },
@@ -890,10 +905,7 @@
     }
 
     if (path === "/api/v1/auth/login" && method === "POST") {
-      const body = parseBody(init);
-      if (!body.password || !String(body.password).trim()) {
-        return jsonResponse({ ok: false, error: "请输入任意演示口令（如 quietpulse-demo）" }, 400);
-      }
+      // Demo simulation mode requires no real password — one-click re-entry
       state.authenticated = true;
       return jsonResponse({ ok: true, expires_at: t + 7 * 86400, default_dev_password: false });
     }
@@ -1063,10 +1075,15 @@
         category: "system",
         severity: "info",
         title: mins > 0 ? `开启节点维护静音 (${durTxt})` : "已解除节点维护静音",
+        title_en: mins > 0 ? `Alerts muted (${mins >= 60 && mins % 60 === 0 ? `${mins / 60}h` : `${mins}m`})` : "Alerts unmuted",
         detail:
           mins > 0
             ? `已开启 ${durTxt} 维护静音窗口，期间指标采样与流量计费保持 100% 精准入库，仅暂停外部推送。`
             : "已恢复实时异常与离线告警推送。",
+        detail_en:
+          mins > 0
+            ? "Alert notifications paused for this window; metrics and billing remain active."
+            : "Real-time alert delivery resumed.",
         notified: 0,
         notify_channel: "",
       });
@@ -1161,7 +1178,13 @@
       } else if (cat !== "all") {
         filtered = state.events.filter((e) => e.category === cat);
       }
-      return jsonResponse({ ok: true, events: filtered.slice(0, limit) });
+      const en = isEnUiActive();
+      const mapped = filtered.slice(0, limit).map((e) => ({
+        ...e,
+        title: en && e.title_en ? e.title_en : e.title,
+        detail: en && e.detail_en ? e.detail_en : e.detail,
+      }));
+      return jsonResponse({ ok: true, events: mapped });
     }
 
     if (path === "/api/v1/auth/passkeys" && method === "GET") {
@@ -1350,7 +1373,9 @@
         category: "system",
         severity: "ok",
         title: "手动触发告警通道自检（演示）",
+        title_en: "Simulated test alert",
         detail: `零后端演示模式已模拟通过 [${chStr}] 完成多通道并行投递验证（不会实际发送外网请求）。`,
+        detail_en: `Simulated multi-channel test via [${chStr}] in browser memory only (no external request sent).`,
         notified: 1,
         notify_channel: chStr,
       });
@@ -1371,7 +1396,9 @@
         category: "system",
         severity: "info",
         title: "每周健康与续费摘要周报（演示）",
+        title_en: "Simulated weekly digest",
         detail: `${summary}。演示模式已模拟周报投递。`,
+        detail_en: `Online ${onlineCount}/${state.servers.length} · 7d availability 99.8% · 2 renewals due in 30d (simulated in browser memory).`,
         notified: 1,
         notify_channel: "cf_email+bark+telegram",
       });
@@ -1536,7 +1563,9 @@
         category: "system",
         severity: "info",
         title: "手动巡检与小时归档完成（演示）",
+        title_en: "Manual health check & hourly rollup completed (Demo)",
         detail: `已巡检 ${state.servers.length} 台演示节点，状态与小时聚合游标均已刷新。`,
+        detail_en: `Checked ${state.servers.length} demo nodes; statuses and hourly rollup cursor refreshed.`,
         notified: 0,
         notify_channel: "",
       });
@@ -1612,14 +1641,20 @@
       resetBtn.className = "qp-demo-action";
       resetBtn.addEventListener("click", () => {
         state = createInitialState();
-        const refreshBtn = document.getElementById("btn-refresh");
-        if (refreshBtn) refreshBtn.click();
+        const authView = document.getElementById("auth-view");
+        if (authView && !authView.hidden) {
+          const authSubmit = document.getElementById("auth-submit");
+          if (authSubmit) authSubmit.click();
+        } else {
+          const refreshBtn = document.getElementById("btn-refresh");
+          if (refreshBtn) refreshBtn.click();
+        }
         const enNow = isEnUiActive();
         resetBtn.textContent = enNow ? "✓ Reset" : "✓ 已重置";
         if (resetFlashTimer) window.clearTimeout(resetFlashTimer);
         resetFlashTimer = window.setTimeout(() => {
           resetFlashTimer = 0;
-          resetBtn.textContent = isEnUiActive() ? "Reset Demo" : "重置演示数据";
+          resetBtn.textContent = isEnUiActive() ? "Reset Demo" : "重置数据";
         }, 1400);
       });
 
@@ -1645,6 +1680,15 @@
     let authNoteStrong = null;
     let authNoteText = null;
     const authCard = document.querySelector(".qp-auth-card");
+    const authPwdInput = document.getElementById("auth-password");
+    const authSubmitBtn = document.getElementById("auth-submit");
+    const authPasskeyBtn = document.getElementById("btn-passkey-login");
+    if (authPwdInput) {
+      authPwdInput.removeAttribute("required");
+      const fieldWrap = authPwdInput.closest(".qp-field");
+      if (fieldWrap) fieldWrap.setAttribute("hidden", "");
+    }
+    if (authPasskeyBtn) authPasskeyBtn.setAttribute("hidden", "");
     if (authCard && !authCard.querySelector(".qp-demo-auth-note")) {
       const note = document.createElement("div");
       note.className = "qp-demo-auth-note";
@@ -1652,12 +1696,21 @@
       authNoteText = document.createTextNode("");
       note.appendChild(authNoteStrong);
       note.appendChild(authNoteText);
-      const foot = authCard.querySelector(".qp-auth-foot");
-      if (foot) {
-        authCard.insertBefore(note, foot);
+      const authForm = authCard.querySelector(".qp-auth-form");
+      if (authForm) {
+        authCard.insertBefore(note, authForm);
       } else {
         authCard.appendChild(note);
       }
+    }
+
+    let notifyDemoHint = document.getElementById("demo-notify-sim-note");
+    const notifyAsideCard = document.querySelector(".qp-notify-aside-card");
+    if (notifyAsideCard && !notifyDemoHint) {
+      notifyDemoHint = document.createElement("p");
+      notifyDemoHint.id = "demo-notify-sim-note";
+      notifyDemoHint.className = "qp-demo-aside-note";
+      notifyAsideCard.appendChild(notifyDemoHint);
     }
 
     function syncDemoChromeLang() {
@@ -1670,16 +1723,16 @@
       }
       if (badgeTextNode) {
         badgeTextNode.nodeValue = en
-          ? `Zero-Backend Interactive Demo · v${WORKER_VERSION}`
-          : `零后端交互式演示 · v${WORKER_VERSION}`;
+          ? `Simulation Mode · v${WORKER_VERSION}`
+          : `纯前端模拟演示 · v${WORKER_VERSION}`;
       }
       if (descEl) {
         descEl.textContent = en
-          ? "In-browser simulation of 6 nodes & 90d telemetry: switch zh/en, light/dark, charts, drag-reorder & backup"
-          : "纯浏览器内存模拟 6 节点 90 天数据：可自由体验中英切换、切主题、点卡片看双曲线、拖拽排序、编辑与脱敏备份";
+          ? "6 mock nodes in browser memory — edits & test alerts never leave your browser"
+          : "浏览器内存模拟 6 节点 90 天数据 — 保存、编辑与测试推送均不发往服务器";
       }
       if (resetBtn && !resetFlashTimer) {
-        resetBtn.textContent = en ? "Reset Demo" : "重置演示数据";
+        resetBtn.textContent = en ? "Reset Demo" : "重置数据";
       }
       if (backLink) {
         if (isEmbedded) {
@@ -1693,14 +1746,22 @@
           }
           backLink.textContent = en ? "Open Fullscreen ↗" : "全屏打开 Demo ↗";
         } else {
-          backLink.textContent = en ? "← Back to Docs" : "← 返回官网与文档";
+          backLink.textContent = en ? "← Back to Docs" : "← 返回文档";
         }
       }
+      if (authSubmitBtn) {
+        authSubmitBtn.textContent = en ? "Enter Simulated Dashboard" : "进入模拟看板";
+      }
       if (authNoteStrong && authNoteText) {
-        authNoteStrong.textContent = en ? "Demo Mode: " : "演示模式提示：";
+        authNoteStrong.textContent = en ? "Pure Frontend Simulation: " : "纯前端模拟模式：";
         authNoteText.nodeValue = en
-          ? "Static in-browser simulation — enter any password (e.g. quietpulse-demo) to unlock the dashboard."
-          : "当前为纯静态演示，输入任意口令（如 quietpulse-demo）即可重新解锁看板。";
+          ? "No backend server is connected and no password is needed. All changes stay in browser memory only."
+          : "不连接任何真实服务器，也无需输入真实口令。所有编辑、保存与测试操作仅修改浏览器内存。";
+      }
+      if (notifyDemoHint) {
+        notifyDemoHint.textContent = en
+          ? "Simulation mode: saves & test pushes only update browser memory — nothing is sent externally."
+          : "模拟模式：保存与测试推送仅更新浏览器内存，不会外发真实网络请求。";
       }
     }
 

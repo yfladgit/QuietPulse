@@ -1587,7 +1587,7 @@ test("Web UI DOM integrity: every static ID and querySelector/querySelectorAll s
   // Validate each static selector has corresponding elements in index.html
   const expectedMatchers = {
     'meta[name="color-scheme"]': { re: /<meta\b[^>]*name="color-scheme"/g, min: 1 },
-    ".qp-theme-btn": { re: /\bclass="[^"]*\bqp-theme-btn\b[^"]*"/g, min: 3 },
+    '[focusgroup~="menu"]': { re: /\bfocusgroup="menu\b[^"]*"/g, min: 2 },
     '[role="tab"][data-tab]': { re: /<button\b[^>]*role="tab"[^>]*data-tab="/g, min: 3 },
     '[role="tab"][data-subtab]': { re: /<button\b[^>]*role="tab"[^>]*data-subtab="/g, min: 3 },
     "[data-filter]": { re: /\bdata-filter="/g, min: 4 },

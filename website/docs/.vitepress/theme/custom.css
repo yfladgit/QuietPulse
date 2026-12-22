@@ -1083,3 +1083,59 @@ dialog.qp-zoom-dialog::backdrop {
     display: none;
   }
 }
+
+/* ==================== Redesign v2: Decision Strip ==================== */
+.qp-decision-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+@media (max-width: 860px) {
+  .qp-decision-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.qp-decision-card {
+  border-radius: 16px;
+  border: 1px solid var(--qp-border);
+  background: var(--qp-surface);
+  box-shadow: var(--qp-shadow);
+  padding: 1.15rem 1.25rem;
+}
+
+.qp-decision-card h3 {
+  margin: 0 0 0.65rem;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.qp-decision-card.is-yes h3 {
+  color: var(--qp-emerald);
+}
+
+.qp-decision-card.is-no h3 {
+  color: var(--qp-amber);
+}
+
+.qp-decision-card.is-req h3 {
+  color: var(--qp-cyan);
+}
+
+.qp-decision-card ul {
+  margin: 0;
+  padding-inline-start: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--vp-c-text-2);
+}
+
+.qp-cmp-table caption a {
+  color: var(--qp-cyan);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}

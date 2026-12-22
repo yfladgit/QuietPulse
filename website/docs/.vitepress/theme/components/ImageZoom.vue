@@ -67,7 +67,7 @@ function onZoomImgLoad() {
 }
 
 async function openImage(img: HTMLImageElement) {
-  const src = img.currentSrc || img.getAttribute("src") || "";
+  const src = img.dataset.fullSrc || img.currentSrc || img.getAttribute("src") || "";
   if (!src) return;
   lastTrigger = img;
   imgSrc.value = src;

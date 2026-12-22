@@ -14,7 +14,7 @@ const outDir = resolve(websiteRoot, "docs", "public", "demo");
 mkdirSync(outDir, { recursive: true });
 
 // 1. Copy unmodified static assets from worker/web/
-for (const asset of ["styles.css", "theme-init.js", "favicon.svg", "manifest.webmanifest"]) {
+for (const asset of ["styles.css", "theme-init.js", "favicon.svg"]) {
   const src = resolve(webDir, asset);
   if (!existsSync(src)) {
     throw new Error(`[QuietPulse Demo] Missing source asset: ${src}`);
@@ -22,6 +22,32 @@ for (const asset of ["styles.css", "theme-init.js", "favicon.svg", "manifest.web
   copyFileSync(src, resolve(outDir, asset));
 }
 emitPwaIconsToDir(outDir);
+
+// Rewrite manifest.webmanifest to relative subpath URLs so PWA install & icons never 404 under /QuietPulse/demo/
+const manifestSrc = resolve(webDir, "manifest.webmanifest");
+if (!existsSync(manifestSrc)) {
+  throw new Error(`[QuietPulse Demo] Missing source asset: ${manifestSrc}`);
+}
+const manifest = JSON.parse(readFileSync(manifestSrc, "utf8"));
+manifest.start_url = "./index.html";
+manifest.scope = "./";
+if (Array.isArray(manifest.icons)) {
+  manifest.icons = manifest.icons.map((ic) => ({
+    ...ic,
+    src: typeof ic.src === "string" && ic.src.startsWith("/") ? `.${ic.src}` : ic.src,
+  }));
+}
+writeFileSync(
+  resolve(outDir, "manifest.webmanifest"),
+  `${JSON.stringify(manifest, null, 2)}\n`,
+  "utf8"
+);
+for (const ic of manifest.icons || []) {
+  const iconFile = resolve(outDir, ic.src);
+  if (!existsSync(iconFile)) {
+    throw new Error(`[QuietPulse Demo] Missing manifest icon: ${iconFile}`);
+  }
+}
 
 // 2. Copy zero-backend demo shim & ribbon styles
 for (const demoFile of ["demo-shim.js", "demo-ribbon.css"]) {
@@ -59,6 +85,21 @@ for (const [from, to] of replacements) {
     throw new Error(`[QuietPulse Demo] Expected marker not found in worker/web/index.html: ${from}`);
   }
   html = html.replace(from, to);
+}
+
+// Sanitize static dev-password notices from Demo HTML so static crawlers / view-source never see production credential hints
+html = html
+  .replace(
+    /<div id="auth-dev-banner" class="qp-banner qp-banner-warn" hidden>[\s\S]*?<\/div>/,
+    '<div id="auth-dev-banner" class="qp-banner qp-banner-warn" hidden></div>'
+  )
+  .replace(
+    /<span id="dev-warn-text">[\s\S]*?<\/span>/,
+    '<span id="dev-warn-text"></span>'
+  );
+
+if (html.includes("quietpulse-dev-admin") || html.includes("ADMIN_PASSWORD")) {
+  throw new Error("[QuietPulse Demo] Demo HTML still contains dev-password strings after sanitization");
 }
 
 writeFileSync(resolve(outDir, "index.html"), html, "utf8");

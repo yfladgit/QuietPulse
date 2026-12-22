@@ -3,7 +3,7 @@ import { defineConfig } from "vitepress";
 const rawBase = process.env.VITEPRESS_BASE ?? "/";
 const normalizedBase = rawBase.startsWith("/") ? rawBase : `/${rawBase}`;
 const base = normalizedBase.endsWith("/") ? normalizedBase : `${normalizedBase}/`;
-const siteOrigin = (process.env.SITE_ORIGIN ?? "").trim().replace(/\/+$/, "");
+const siteOrigin = (process.env.SITE_ORIGIN ?? "https://yfladgit.github.io").trim().replace(/\/+$/, "");
 const ogImageUrl = `${siteOrigin}${base}social-preview.png`;
 
 export default defineConfig({
@@ -11,11 +11,19 @@ export default defineConfig({
   lang: "zh-CN",
   title: "QuietPulse",
   description:
-    "零远控、零入站端口的 Cloudflare Workers + D1 边缘静默 Linux VPS 监控探针 — 60s 无状态短连接、精准账单续算与防挖矿边沿告警。",
-  cleanUrls: false,
+    "零远控、零入站端口的 Cloudflare Workers + D1 边缘静默服务器监控探针 — 60s 无状态短连接、精准账单续算与防挖矿边沿告警。",
+  cleanUrls: true,
   lastUpdated: true,
   sitemap: {
-    hostname: siteOrigin ? `${siteOrigin}${base}` : "https://yfladgit.github.io/QuietPulse/",
+    hostname: `${siteOrigin}${base}`,
+  },
+
+  transformHead({ pageData }) {
+    const rel = pageData.relativePath
+      .replace(/(^|\/)index\.md$/, "$1")
+      .replace(/\.md$/, "");
+    const canonical = `${siteOrigin}${base}${rel}`;
+    return [["link", { rel: "canonical", href: canonical }]];
   },
 
   head: [
@@ -24,13 +32,13 @@ export default defineConfig({
     ["link", { rel: "icon", type: "image/svg+xml", href: `${base}favicon.svg` }],
     ["meta", { property: "og:type", content: "website" }],
     ["meta", { property: "og:site_name", content: "QuietPulse" }],
-    ["meta", { property: "og:title", content: "QuietPulse — 零远控、零入站端口的边缘静默 VPS 探针" }],
+    ["meta", { property: "og:title", content: "QuietPulse — 零远控、零入站的边缘静默服务器探针" }],
     [
       "meta",
       {
         property: "og:description",
         content:
-          "基于 Cloudflare Workers + D1 的私有极简 Linux 服务器探针：60s 无状态短连接、零主动拨测、精准月流量续算、防挖矿持续告警，免费套餐稳跑 20+ 节点。",
+          "托管在 Cloudflare Workers + D1 的私有服务器监控：60s 无状态短连接、精准月流量续算、Passkey 免密解锁与 8 通道告警。",
       },
     ],
     ["meta", { property: "og:image", content: ogImageUrl }],
@@ -46,14 +54,13 @@ export default defineConfig({
 
     nav: [
       { text: "首页", link: "/" },
-      { text: "AI 一键部署", link: "/guide/ai-deploy" },
-      { text: "图解部署", link: "/guide/getting-started" },
+      { text: "快速部署", link: "/guide/getting-started" },
       {
         text: "运维文档",
         items: [
           { text: "AI Agent 一键部署", link: "/guide/ai-deploy" },
           { text: "图解 0→1 部署指南", link: "/guide/getting-started" },
-          { text: "Linux Agent 接入与管理", link: "/guide/agent-setup" },
+          { text: "Agent 接入与管理", link: "/guide/agent-setup" },
           { text: "计费口径与防挖矿告警", link: "/guide/billing-and-alerts" },
           { text: "安全架构与红线", link: "/guide/security" },
           { text: "故障排查与速查表", link: "/guide/troubleshooting" },
@@ -73,13 +80,13 @@ export default defineConfig({
         {
           text: "入门与部署",
           items: [
-            { text: "AI Agent 一键部署（推荐）", link: "/guide/ai-deploy" },
             { text: "图解 0→1 免费部署指南", link: "/guide/getting-started" },
-            { text: "Linux Agent 接入与管理", link: "/guide/agent-setup" },
+            { text: "AI Agent 一键部署", link: "/guide/ai-deploy" },
+            { text: "Agent 接入与管理", link: "/guide/agent-setup" },
           ],
         },
         {
-          text: "核心能力与架构",
+          text: "核心能力与边界",
           items: [
             { text: "计费口径、告警与 D1 配额", link: "/guide/billing-and-alerts" },
             { text: "安全架构与红线设计", link: "/guide/security" },

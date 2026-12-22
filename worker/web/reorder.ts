@@ -1,3 +1,5 @@
+import { tr } from "./i18n";
+
 export interface ReorderCallbacks {
   isDragging: () => boolean;
   setDragging: (val: boolean) => void;
@@ -226,7 +228,7 @@ export function initCardReorderDelegation(grid: HTMLElement, cb: ReorderCallback
       } else {
         const beforeRects = new Map<HTMLElement, DOMRect>([[card, releasedRect]]);
         flipAnimateCards(grid, beforeRects, card, releasedRect);
-        if (!commit) announceReorder("已取消卡片排序");
+        if (!commit) announceReorder(tr("已取消卡片排序", "Card reorder cancelled"));
       }
 
       window.setTimeout(() => {

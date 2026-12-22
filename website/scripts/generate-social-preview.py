@@ -227,17 +227,17 @@ def render() -> Image.Image:
     # ================= LEFT COLUMN: Brand + Value Prop + 4 Redline Chips =================
     lx = 64
 
-    # Brand mark + Wordmark + v1.4.0 pill
+    # Brand mark + Wordmark + v1.4.2 pill
     draw_logo(img, lx, 62, 66)
     d = ImageDraw.Draw(img)
     d.text(((lx + 84) * S, 58 * S), "QuietPulse", font=f_brand, fill=hex_rgba("#f8fafc"))
 
-    # v1.4.0 Pill dynamically positioned & dead-centered
+    # v1.4.2 Pill dynamically positioned & dead-centered
     brand_w = int(d.textlength("QuietPulse", font=f_brand) / S)
     px0, py0, px1, py1 = lx + 84 + brand_w + 18, 70, lx + 84 + brand_w + 94, 100
     draw_glass_rect(img, (px0, py0, px1, py1), 15, hex_rgba("#10b981", 34), hex_rgba("#10b981", 130), specular=False)
     d = ImageDraw.Draw(img)
-    d.text((((px0 + px1) / 2) * S, ((py0 + py1) / 2) * S), "v1.4.0", font=f_badge, fill=hex_rgba("#34d399"), anchor="mm")
+    d.text((((px0 + px1) / 2) * S, ((py0 + py1) / 2) * S), "v1.4.2", font=f_badge, fill=hex_rgba("#34d399"), anchor="mm")
 
     d.text(((lx + 85) * S, 109 * S), "静默脉搏  ·  Cloudflare Workers + D1 边缘私有监控", font=f_subbrand, fill=hex_rgba("#94a3b8"))
 
@@ -343,7 +343,7 @@ def render() -> Image.Image:
             "code": "JP",
             "code_bg": "#10b981",
             "name": "Tokyo-Edge-01",
-            "meta": "KVM · 1C1G · v1.4.0 · UTC+9",
+            "meta": "KVM · 1C1G · v1.4.2 · UTC+9",
             "cpu": "4.8%",
             "mem": "22%",
             "traffic": "184.6 / 1000 GB",
@@ -355,7 +355,7 @@ def render() -> Image.Image:
             "code": "KR",
             "code_bg": "#06b6d4",
             "name": "Oracle-Seoul-ARM",
-            "meta": "ARM64 · 4C24G · v1.4.0 · TX Only",
+            "meta": "ARM64 · 4C24G · v1.4.2 · TX Only",
             "cpu": "19.4%",
             "mem": "27%",
             "traffic": "612.4 / 10000 GiB",
@@ -367,7 +367,7 @@ def render() -> Image.Image:
             "code": "CN",
             "code_bg": "#f59e0b",
             "name": "CN-Shanghai-ECS",
-            "meta": "国内 12m 防抖 · v1.4.0 · 剩余 6 天",
+            "meta": "国内 12m 防抖 · v1.4.2 · 剩余 6 天",
             "cpu": "13.8%",
             "mem": "58%",
             "traffic": "834.2 / 1000 GiB (83%)",
@@ -425,6 +425,29 @@ def render() -> Image.Image:
     return img.convert("RGB").resize((1280, 640), Image.Resampling.LANCZOS)
 
 
+def emit_webp_assets(cover_img: Image.Image) -> None:
+    pub = REPO_ROOT / "website" / "docs" / "public"
+    cover_img.save(pub / "social-preview-1280.webp", "WEBP", quality=84, method=6)
+    cover_img.resize((640, 320), Image.Resampling.LANCZOS).save(
+        pub / "social-preview-640.webp", "WEBP", quality=82, method=6
+    )
+    arch_png = pub / "diagrams" / "system-architecture.png"
+    if arch_png.exists():
+        arch = Image.open(arch_png)
+        arch.save(pub / "diagrams" / "system-architecture.webp", "WEBP", quality=85, method=6)
+        arch.resize((1120, 740), Image.Resampling.LANCZOS).save(
+            pub / "diagrams" / "system-architecture-1120.webp", "WEBP", quality=84, method=6
+        )
+    for p in [
+        pub / "social-preview-1280.webp",
+        pub / "social-preview-640.webp",
+        pub / "diagrams" / "system-architecture.webp",
+        pub / "diagrams" / "system-architecture-1120.webp",
+    ]:
+        if p.exists():
+            print(f"[QuietPulse] Emitted WebP {p} ({p.stat().st_size / 1024:.1f} KB)")
+
+
 def main() -> None:
     final_img = render()
     assert final_img.size == (1280, 640), f"Unexpected size: {final_img.size}"
@@ -432,6 +455,7 @@ def main() -> None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         final_img.save(out_path, format="PNG", optimize=True)
         print(f"[QuietPulse] Generated {out_path} ({final_img.size[0]}x{final_img.size[1]}, {out_path.stat().st_size:,} bytes)")
+    emit_webp_assets(final_img)
 
 
 if __name__ == "__main__":
