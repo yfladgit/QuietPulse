@@ -1,6 +1,6 @@
 /* =========================================================================
    QuietPulse Zero-Backend Interactive Static Demo Shim
-   Intercepts /api/v1/* in browser memory so the authentic v1.4.2 QuietPulse
+   Intercepts /api/v1/* in browser memory so the authentic v1.4.3 QuietPulse
    dashboard runs with zero servers, zero secrets, and zero external requests.
    ========================================================================= */
 (function initQuietPulseDemo() {
@@ -10,7 +10,7 @@
   const GB_BIN = 1024 ** 3;
   const GB_DEC = 1_000_000_000;
   const MB = 1024 ** 2;
-  const WORKER_VERSION = "1.4.2";
+  const WORKER_VERSION = "1.4.3";
   const DEMO_ORIGIN = "https://pulse.example.com";
 
   // Allow explicit ?theme=dark or ?theme=light embed/link override (per Modern Web Guidance)
@@ -185,7 +185,7 @@
         cpu_cores: 1,
         cpu_model: "AMD EPYC 7763 64-Core Processor",
         virt_type: "KVM",
-        agent_version: "1.4.2",
+        agent_version: "1.4.3",
         boot_id: "tokyo-ed-6240-4a9c-9f12",
         uptime_sec: 18 * 86400 + 14200,
         cpu_pct: 4.8,
@@ -239,7 +239,7 @@
         cpu_cores: 4,
         cpu_model: "Ampere Altra Neoverse-N1",
         virt_type: "KVM",
-        agent_version: "1.4.2",
+        agent_version: "1.4.3",
         boot_id: "oracle-s-8f21-41bb-a72c",
         uptime_sec: 146 * 86400 + 38100,
         cpu_pct: 19.4,
@@ -297,7 +297,7 @@
         cpu_cores: 2,
         cpu_model: "Intel Xeon Platinum 8369B @ 2.70GHz",
         virt_type: "KVM",
-        agent_version: "1.4.2",
+        agent_version: "1.4.3",
         boot_id: "cn-shang-19da-4e88-b310",
         uptime_sec: 63 * 86400 + 8200,
         cpu_pct: 13.8,
@@ -351,7 +351,7 @@
         cpu_cores: 1,
         cpu_model: "AMD EPYC 7443P 24-Core Processor",
         virt_type: "LXC",
-        agent_version: "1.4.2",
+        agent_version: "1.4.3",
         boot_id: "hk-bgp-m-402f-4b11-8c9a",
         uptime_sec: 31 * 86400 + 21600,
         cpu_pct: 7.6,
@@ -455,7 +455,7 @@
         cpu_cores: 2,
         cpu_model: "AMD EPYC 7K62 48-Core Processor",
         virt_type: "KVM",
-        agent_version: "1.4.2",
+        agent_version: "1.4.3",
         boot_id: "cn-guang-54c0-49f1-81ee",
         uptime_sec: 120 * 86400 + 5400,
         cpu_pct: 9.6,

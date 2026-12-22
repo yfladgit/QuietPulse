@@ -1,6 +1,6 @@
 # QuietPulse 部署与运维排障手册（小白 & AI 实施版）
 
-> **适用版本**：QuietPulse Worker `v1.4.2`（D1 Migrations `0001`–`0007`） / Go Agent `v1.4.2`  
+> **适用版本**：QuietPulse Worker `v1.4.3`（D1 Migrations `0001`–`0007`） / Go Agent `v1.4.3`  
 > **适用对象**：零基础运维小白（按步骤复制执行即可） & 接手本项目的 AI Coding Agent（附机器可执行规范、约束红线与验收断言）  
 > **文档范围**：覆盖从 0 到 1 部署、节点接入/升级/轮换/卸载、日常发版与备份回滚、12 类高频故障排查与速查命令。  
 > **安全声明**：本文档不含任何密码、Token、私钥、真实域名或个人邮箱；首次部署前请先执行 `cp worker/wrangler.example.jsonc worker/wrangler.jsonc` 并按实际环境替换其中的 `<YOUR_DOMAIN>` / `<YOUR_D1_DATABASE_ID>`（`worker/wrangler.jsonc` 已被 `.gitignore` 忽略，切勿提交个人生产配置）。
@@ -221,7 +221,7 @@ npx wrangler secret list
 - **操作步骤**：
   1. 登录 Cloudflare 控制台 → 选中发件域名（如 `example.com`）→ **电子邮件 → 电子邮件路由 → 目标地址（Destination addresses）**。
   2. 点击 **添加目标地址** → 填你的常用外部邮箱（如 QQ 邮箱 / Gmail / 163，QQ 邮箱可配合微信提醒实现秒级推送）→ 去收件箱点验证链接，确认后台变为 **已验证（Verified）**。
-  3. Worker 部署上线并登录面板后 → 进入 **「节点接入与告警配置」** → 邮件驱动选 `cf_email`，发件人填 `pulse@example.com`，接收邮箱填刚才验证通过的外部邮箱 → 点击 **保存通知设置** → 点击 **发送测试通知**。
+  3. Worker 部署上线并登录面板后 → 进入 **「设置 → 通知」** → 邮件发送方式选 `Cloudflare Email`，发件地址填 `pulse@example.com`，收件地址填刚才验证通过的外部邮箱 → 点击右侧 **保存** → 点击 **发送测试**。
 
 #### 方案 B：Resend / Brevo HTTP API（可发往任意收件箱，含同域邮箱）
 
@@ -235,14 +235,14 @@ npx wrangler secret put RESEND_API_KEY
 # 若使用 Brevo 则改为: npx wrangler secret put BREVO_API_KEY
 ```
 
-2. 在面板 **「节点接入与告警配置」** 将驱动切换为 `resend`（或 `brevo`），填写已验证的发件人与任意收件邮箱，保存并点 **发送测试通知**。
+2. 在面板 **「设置 → 通知」** 将邮件发送方式切换为 `Resend`（或 `Brevo`），填写已验证的发件地址与任意收件地址，点击 **保存** → **发送测试**。
 
 #### 方案 C（可与邮件并行或独立使用）：7 路 IM / Webhook 通道（企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy）
 
 全部 7 路 IM / Webhook 通道均支持 **面板加密直配** 与 **Cloudflare Secret** 双轨兼容（面板填入后优先使用；点「清除面板凭证」可一键回退到 Cloudflare Secret），以下三种方式任选其一：
 
 1. **方式 1：直接在 QuietPulse 面板配置（免命令、即改即测，推荐）**
-   1. 登录监控面板 → 进入 **「节点接入与告警配置」** → 切换顶部 **「告警通知通道」** 子标签。
+   1. 登录监控面板 → 进入 **「设置」** → 切换到 **「通知」** 子标签。
    2. 按需勾选对应通道并展开凭证折叠面板填入：
       - **企业微信**：官方 Webhook 地址（`https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...`）。
       - **Telegram**：`@BotFather` 申请的 Bot Token、目标 Chat ID（数字 ID / `-100...` 群组 ID / `@频道名`），以及可选公网 HTTPS 反代基址（变更自定义反代基址时需同次填写 Bot Token，防止旧 Token 被重定向外带）。
@@ -251,7 +251,7 @@ npx wrangler secret put RESEND_API_KEY
       - **钉钉**：自定义机器人 Webhook 地址，及可选的 **加签 Secret（`SEC...`）**（自动附加 `timestamp` 与 HMAC-SHA256 `sign`）。
       - **Discord**：频道 Webhook 地址（`https://discord.com/api/webhooks/...`）。
       - **Ntfy**：订阅主题 URL（如 `https://ntfy.sh/<topic>` 或自建 HTTPS 地址）及可选访问令牌（Bearer Token，JSON UTF-8 安全发送）。
-   3. 点击 **保存通知设置** → **发送测试通知** 即可并行验证全部已启用通道。
+   3. 点击右侧 **保存** → **发送测试** 即可并行验证全部已启用通道。
    > **安全说明**：全部 7 路通道凭证均由 Worker 基于 `SESSION_SECRET`（未配时回退 `ADMIN_PASSWORD`）派生的 **AES-256-GCM** 密钥加密后存入 D1，接口**只写不回显**（仅展示尾号掩码与来源标记）；后端强制校验域名/协议白名单、拦截私网/环回 SSRF 地址、禁止重定向跟随，并将环境变量 `TG_BOT_TOKEN` 与面板自定义反代基址严格隔离。建议务必按 2.4 节配置固定的 `SESSION_SECRET`，日后修改 `ADMIN_PASSWORD` 也不会导致面板密文失效。
 
 2. **方式 2：Cloudflare 网页控制台配置 Secret（免命令 / 免 `npx`）**
@@ -278,7 +278,7 @@ npx wrangler secret put TG_CHAT_ID
 # DINGTALK_WEBHOOK_URL / DINGTALK_SIGN_SECRET / DISCORD_WEBHOOK_URL / NTFY_TOPIC_URL / NTFY_TOKEN
 ```
 
-配置完成后在面板 **「节点接入与告警配置」→「告警通知通道」** 勾选对应通道（若无需邮件可将邮件驱动选为「不启用邮件」），点击 **保存通知设置** → **发送测试通知** 即可一次验证全部已启用通道。
+配置完成后在面板 **「设置 → 通知」** 勾选对应通道（若无需邮件可将邮件发送方式选为「不使用邮件」），点击 **保存** → **发送测试** 即可一次验证全部已启用通道。
 
 ### 2.6 准备或构建 4 平台只读 Agent 二进制（同源托管）
 
@@ -388,7 +388,7 @@ curl.exe -sS -X POST -o NUL -w "passkey(no-origin) HTTP %{http_code}`n" --max-ti
 | `GET /install-agent.sh` | `HTTP 200`，包含 `systemctl restart qp-agent.service` 与 `SHA256SUMS.txt` |
 | `GET /releases/SHA256SUMS.txt` | `HTTP 200`，列出 4 平台（`linux/freebsd` × `amd64/arm64`）64 位十六进制哈希 |
 | `GET /theme-init.js` & `POST /api/v1/auth/passkey/login-options` | 静态脚本 `HTTP 200`；无 `Origin` 的 Passkey 请求返回 `HTTP 403` |
-| 浏览器登录面板 + 测试通知 | 密码登录成功，点击「发送测试通知」在 10 秒内收到测试推送，点击「检查 GitHub 新版本」返回当前版本号 |
+| 浏览器登录面板 + 测试通知 | 密码登录成功，在「设置 → 通知」点击「发送测试」在 10 秒内收到测试推送，在「设置 → 系统」点击「检查更新」返回当前版本号 |
 
 ---
 
@@ -398,8 +398,8 @@ curl.exe -sS -X POST -o NUL -w "passkey(no-origin) HTTP %{http_code}`n" --max-ti
 
 最适合快速接入多台 Linux VPS，**零第三方 IP 查询、用完瞬间作废**：
 
-1. 登录面板 → 点击工具栏 **`⚡ 单次自动接入`**（或进入「节点接入与告警配置」顶部卡片）。
-2. （可选）填写「预设节点名称」（保存在服务端 D1，不会拼进命令行），选择未使用有效期（默认 30 分钟），点 **「生成单次接入命令」**。
+1. 登录面板 → 点击总览工具栏 **`+ 添加节点` →「一键接入命令」**（或进入 **「设置 → 节点」** 顶部的「一键接入新节点」卡片）。
+2. （可选）填写「节点名称（可选）」（保存在服务端 D1，不会拼进命令行），选择有效期（默认 30 分钟），点 **「生成接入命令」**。
 3. 复制命令粘贴到目标 Linux 服务器 SSH 中运行：
 
 ```bash
@@ -408,12 +408,12 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- \
 ```
 
 4. **执行机制**：脚本会**先下载并校验 SHA-256 静态二进制**，确认下载成功后再向 `/api/v1/enroll` 原子核销接入码（防止国内机偶发下载超时浪费接入码），Cloudflare 边缘根据 `request.cf` 自动判别国内/海外并设置推荐离线阈值（国内 `12m` / 海外 `3m`），签发该机独立 Token 写入 `/etc/quietpulse/agent.env` 并启动服务。
-5. 回到面板点该卡片 **「配置」**，按需补充月流量配额、计费口径、重置日、到期日、价格与用途备注。
+5. 回到面板点击该卡片右下角 **`⋯` →「编辑节点」**（或点击卡片打开详情弹窗后点「编辑」），按需补充月流量配额、计费方式、每月重置日、到期日、价格与备注。
 
 ### 3.2 方式二：手动新建节点接入
 
-1. 面板点击 **「+ 新增服务器」**，填好节点名、地区、计费口径、重置日与到期日并保存。
-2. 面板会自动弹出居中的 **「节点部署 / 升级脚本」** 弹窗并展示带明文独立 Token 的一键命令（明文仅展示一次），复制到目标 VPS 执行即可。
+1. 面板点击 **`+ 添加节点` →「手动配置」**（或在「设置 → 节点」点击 **`+ 手动添加`**），填好显示名称、地区、月流量计费、续费与备注并保存。
+2. 面板会自动弹出居中脚本弹窗并展示带明文独立 Token 的一键安装命令（明文仅展示一次），复制到目标 VPS 执行即可。
 
 #### `install-agent.sh` 支持的全部参数
 
@@ -441,7 +441,7 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- \
 
 ### 3.3 已有节点无感原地升级 Agent（不更换 Token，通用一条命令）
 
-当你发布了新版 Agent（如升级到 `v1.4.2` 获取 OOM 杀进程监测、双栈 TCP 连接数、多磁盘挂载点、`SIGTERM/SIGINT` 停机排空补采、LXC/OpenRC/OpenWrt/FreeBSD 适配与 `CPU Steal %` 超售观测）时，**所有已接入机器无论 `amd64` 还是 `arm64` 都只需跑下面这同一条命令**，强制通过 ELF + SHA-256 校验、自动同步最新只读沙箱，并**原封不动保留 `/etc/quietpulse/agent.env`（含独立 Token、优选 IP、磁盘挂载点与累计流量）**：
+当你发布了新版 Agent（如升级到 `v1.4.3` 获取 OOM 杀进程监测、双栈 TCP 连接数、多磁盘挂载点、`SIGTERM/SIGINT` 停机排空补采、LXC/OpenRC/OpenWrt/FreeBSD 适配与 `CPU Steal %` 超售观测）时，**所有已接入机器无论 `amd64` 还是 `arm64` 都只需跑下面这同一条命令**，强制通过 ELF + SHA-256 校验、自动同步最新只读沙箱，并**原封不动保留 `/etc/quietpulse/agent.env`（含独立 Token、优选 IP、磁盘挂载点与累计流量）**：
 
 ```bash
 curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --upgrade-only
@@ -453,8 +453,8 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --upgrade-
 
 若某台机器的永久 Token 曾在聊天框或日志中明文露出，按以下 3 步收口：
 
-1. 面板 → 点击对应节点卡片的 **「脚本」**（或进入 **「节点接入与告警配置」→「节点接入与脚本」** 点击 **「部署 / 升级脚本」**）打开居中脚本弹窗 → 点击 **「轮换独立 Token」**（旧 Token 立即失效）。
-2. 点击 **「复制部署命令」**。
+1. 面板 → 点击对应节点卡片右下角 **`⋯` →「安装 / 升级命令」**（或进入 **「设置 → 节点」** 点击 **「安装 / 升级」**）打开居中脚本弹窗 → 点击 **「轮换 Token」**（旧 Token 立即失效）。
+2. 点击 **「复制安装命令」**。
 3. 在对应 VPS 上粘贴执行该命令——新版 `install-agent.sh` 会自动更新 `/etc/quietpulse/agent.env` 并执行 `systemctl restart qp-agent.service`。
 4. 1 分钟后在 VPS 执行 `sudo journalctl -u qp-agent -n 10 --no-pager` 确认无 `HTTP 403`，且面板心跳秒数正常刷新。
 
@@ -618,7 +618,7 @@ Cloudflare D1 免费套餐硬限制：**每日 500 万行读（5M rows read） /
 - **原因**：使用 Cloudflare 原生 `cf_email`（`SEND_EMAIL` 绑定）时，收件邮箱未在 Cloudflare「电子邮件路由 → 目标地址」中验证，或填了发件域名自身的同域邮箱（如 `@example.com`）。
 - **解决**：
   1. 去 Cloudflare 控制台 → 发件域名 → **电子邮件 → 电子邮件路由 → 目标地址** → 添加常用**外部邮箱**并点验证邮件直至状态为 **已验证**（不影响 `cloud-mail` 等现有 Worker 邮箱收发）。
-  2. 回面板将接收邮箱改为该已验证外部邮箱，点 **保存通知设置** 后再点 **发送测试通知**。
+  2. 回面板 **「设置 → 通知」** 将收件地址改为该已验证外部邮箱，点 **保存** 后再点 **发送测试**。
   3. 若必须发到同域邮箱，改用 **Resend / Brevo**（见 2.5 方案 B）。
 
 ### 5.2 登录报 `503`、`401` 或忘记管理员密码
@@ -647,17 +647,17 @@ sudo ls -la /etc/quietpulse/agent.env
 
 ### 5.4 国内机晚高峰偶发掉线但其实机器没宕机
 
-- **排查**：查看面板该节点「配置」→「离线告警判定阈值（分钟）」是否错设成了海外默认的 `3` 分钟。
-- **修复**：改为 **`12` 分钟**，并确认分组为「中国大陆节点」。若长期丢包，见 3.6 配置 `QP_RESOLVE_IP`。
+- **排查**：在面板点击该节点 **`⋯` →「编辑节点」** → 展开 **「高级设置」**，查看「离线判定 (分钟)」是否错设成了海外默认的 `3` 分钟。
+- **修复**：改为 **`12` 分钟**，并确认「网络位置」为「中国大陆」。若长期丢包，见 3.6 配置 `QP_RESOLVE_IP`。
 
 ### 5.5 月流量统计翻倍或异常暴涨
 
-- **排查**：点击节点卡片打开详情弹窗，查看右栏 **「采集网卡」**，或在 D1 查 `detected_nic`：
+- **排查**：点击节点卡片打开详情弹窗，查看右栏 **「网卡」**，或在 D1 查 `detected_nic`：
   - 若看到类似 `eth0,safeline-ce`、`eth0,xxx-br` 等多个网卡名，说明宿主机装了自定义命名的容器/WAF 网桥或 TUN 接口，且 Agent 仍是旧版本 `v1.0`。
 - **修复**：
-  1. 先按 **3.3 节**将主机 Agent 升级到 `v1.4.2`（已内置 Linux sysfs `/bridge`、`/tun_flags` 与 `uevent` 虚拟接口自动排除，覆盖自定义网桥、TUN 与 WireGuard/VXLAN 接口）。
+  1. 先按 **3.3 节**将主机 Agent 升级到 `v1.4.3`（已内置 Linux sysfs `/bridge`、`/tun_flags` 与 `uevent` 虚拟接口自动排除，覆盖自定义网桥、TUN 与 WireGuard/VXLAN 接口）。
   2. 若仍有双物理网卡（如公网 `eth0` + 内网 `eth1`）只想采公网口，在 `/etc/quietpulse/agent.env` 设置 `QP_IFACE=eth0` 并执行 `sudo systemctl restart qp-agent.service`。
-  3. 后端检测到 `detected_nic` 变化会自动静默重设基线（不叠加历史流量），最后在面板「校准当前已用流量」按云商后台对齐一次即可。
+  3. 后端检测到 `detected_nic` 变化会自动静默重设基线（不叠加历史流量），最后在面板编辑弹窗 **「高级设置 → 校准已用流量」** 按云商后台对齐一次即可。
 
 ### 5.6 修改账单重置日或校准已用流量后数值不对
 
@@ -667,7 +667,7 @@ sudo ls -la /etc/quietpulse/agent.env
 ### 5.7 自动接入后国内服务器显示的城市不对（例如上海机显示成北京）
 
 - **原因**：QuietPulse 为保护隐私不让 VPS 外连第三方查 IP，而是直接读取 Cloudflare 边缘自带的国际 GeoIP（MaxMind）城市字段，国内云商 IP 段常被统一标为公司总部城市。**国家代码 `CN` 与国内 `12m` 阈值仍然是准确的，不影响监控与告警。**
-- **修复**：在面板该卡片点 **「配置」**，手动改一下「地区/线路备注」保存即可，无需动服务器。
+- **修复**：在面板该卡片点击 **`⋯` →「编辑节点」**，手动改一下「位置备注」保存即可，无需动服务器。
 
 ### 5.8 运行 `install-agent.sh` 报错 `not a valid Linux ELF binary` 或 `SHA-256 mismatch`
 
@@ -685,14 +685,14 @@ sudo ls -la /etc/quietpulse/agent.env
 ### 5.10 详情弹窗里处理器显示「待升级 Agent 获取」或版本为 `v1.0`
 
 - **原因**：该主机运行的是早期 `v1.0` 二进制（只读请求头识别出 `v1.0`，尚未上报 `cpu_model`、`virt_type`、`load_15`）。
-- **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.4.2`，1 分钟内字段全部补齐。
+- **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.4.3`，1 分钟内字段全部补齐。
 
 ### 5.11 30 天 / 90 天历史图表为空，或怀疑 Cron 未执行
 
 - **排查**：
   1. 新上线不足 1 小时时 `metrics_hourly` 为空属正常（整点后由 Cron 从 `metrics_raw` 聚合并写入 `kv_meta.last_hourly_rollup`）。
   2. 执行 6.2 诊断 SQL #2 检查 `kv_meta` 中的 `last_hourly_rollup` 与 `last_daily_maint` 是否在持续推进。
-  3. 在面板 **「事件与告警流」** 页签右上角点击 **「手动执行一次巡检与小时归档」**（触发 `POST /api/v1/cron/run`），或本地用 `npx wrangler tail` 观察 Cron 实时日志。
+  3. 在面板 **「设置 → 系统」** 点击 **「立即巡检」**（触发 `POST /api/v1/cron/run`），或本地用 `npx wrangler tail` 观察 Cron 实时日志。
 
 ### 5.12 Windows 本地 PowerShell 5.1 常见操作报错
 

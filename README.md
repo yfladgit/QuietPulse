@@ -91,12 +91,12 @@ pnpm run seed:local
 
 3. **配置告警通道（邮件 / 企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy，可单选或多通道并行）**：
    > 所有 IM / Webhook 通道均支持 **三种配置方式（双轨兼容）**：
-   > - **方式 1（QuietPulse 面板直配，最省事）**：部署登录面板后，在「节点接入与告警配置」展开对应通道直接填写 Webhook URL / Token / 加签密钥（服务端使用基于 `SESSION_SECRET` 派生的 **AES-256-GCM** 加密存入 D1，只写不回显，后端强校验官方域名与防 SSRF 规则；随时可一键清除并回退到环境变量）。
+   > - **方式 1（QuietPulse 面板直配，最省事）**：部署登录面板后，在 **「设置 → 通知」** 展开对应通道直接填写 Webhook URL / Token / 加签密钥（服务端使用基于 `SESSION_SECRET` 派生的 **AES-256-GCM** 加密存入 D1，只写不回显，后端强校验官方域名与防 SSRF 规则；随时可一键清除并回退到环境变量）。
    > - **方式 2（Cloudflare 网页控制台，免命令行）**：登录 [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → 选中 `quietpulse` → **Settings** → **Variables and Secrets** → **Add**，类型选 **Secret** 添加并保存部署。
    > - **方式 3（CLI 命令行）**：在 `worker/` 目录执行 `npx wrangler secret put <变量名>` 粘贴值即可。
-   - **Cloudflare 原生邮件 (`cf_email`)**：在 Cloudflare 控制台开启 Email Routing 并验证外部收件邮箱，保留 `wrangler.jsonc` 中的 `send_email` 绑定，部署后在面板「节点接入与告警配置」填写发件/收件邮箱即可。（注：若你的 CF 账号未开启 Email Routing 且仅用 IM / Resend，可将 `wrangler.jsonc` 中的 `send_email` 块删除并将 `ALERT_EMAIL_PROVIDER` 设为 `none` 或 `resend`。）
+   - **Cloudflare 原生邮件 (`cf_email`)**：在 Cloudflare 控制台开启 Email Routing 并验证外部收件邮箱，保留 `wrangler.jsonc` 中的 `send_email` 绑定，部署后在面板 **「设置 → 通知」** 填写发件/收件地址即可。（注：若你的 CF 账号未开启 Email Routing 且仅用 IM / Resend，可将 `wrangler.jsonc` 中的 `send_email` 块删除并将 `ALERT_EMAIL_PROVIDER` 设为 `none` 或 `resend`。）
    - **Resend / Brevo (`resend` / `brevo`)**：通过方式 2 或方式 3 配置 Secret `RESEND_API_KEY`（或 `BREVO_API_KEY`），不改动主域名 MX 记录。
-   - **企业微信 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy**：在面板直接加密填写对应通道地址/密钥并勾选启用（或通过对应环境变量配置；若不需要邮件，可将邮件驱动选为 `不启用邮件`），支持每周健康周报与中/英双语告警模板。
+   - **企业微信 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy**：在面板直接加密填写对应通道地址/密钥并勾选启用（或通过对应环境变量配置；若不需要邮件，可将邮件发送方式选为 `不使用邮件`），支持每周健康周报与中/英双语告警模板。
 
 4. **准备预编译 Agent 二进制（免安装 Go，二选一）并发布上线**：
    ```bash
@@ -129,7 +129,7 @@ pnpm run seed:local
    - **自行从源码审计编译（可选）**：在 `agent/` 目录以 `CGO_ENABLED=0` 交叉编译，或在 Fork 仓库通过 [`.github/workflows/build-agent.yml`](.github/workflows/build-agent.yml) 自动执行 `go vet`、`go test` 并产出二进制与 `SHA256SUMS.txt`。
 
 2. **一键接入 Linux / OpenWrt / FreeBSD 节点（支持单次自动接入或独立 Token 接入）**：
-   - **推荐（单次自动接入，用过即作废）**：在面板点击 `⚡ 单次自动接入` 生成命令并在目标主机执行：
+   - **推荐（一键接入，用过即作废）**：在面板点击 **`+ 添加节点` →「一键接入命令」**（或进入 **「设置 → 节点」**）生成命令并在目标主机执行：
      ```bash
      curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- \
        --enroll-key "qpe_<单次接入码>"

@@ -8,7 +8,7 @@
 
 ## 直接复制下方提示词发给你的 AI Agent
 
-> 你也可以前往官网使用可视化表单按需定制：[QuietPulse AI 一键部署生成器](https://yfladgit.github.io/QuietPulse/guide/ai-deploy.html)
+> 你也可以前往官网使用可视化表单按需定制：[QuietPulse AI 一键部署生成器](https://yfladgit.github.io/QuietPulse/guide/ai-deploy)
 
 ```text
 请作为我的全自动运维助手，帮我把开源项目 QuietPulse (https://github.com/yfladgit/QuietPulse) 从 0 到 1 部署到我的 Cloudflare 免费套餐账号并完成线上验收。
@@ -51,5 +51,5 @@
 5. 二进制源可达（同源模式下 GET /releases/SHA256SUMS.txt 返回 HTTP 200 且列出对应平台 64 位 SHA-256 哈希；直连模式下核对 install-agent.sh 中 RELEASE_BASE 正确）
 6. GET /theme-init.js 返回 HTTP 200
 
-全部通过后，请输出一份简洁的《QuietPulse 生产交付卡片》，包含我的面板地址、配置告警通道指引、绑定硬件 Passkey 入口，以及点击「⚡ 单次自动接入」接入首台 Linux / OpenWrt / FreeBSD 主机的 3 步说明。
+全部通过后，请输出一份简洁的《QuietPulse 生产交付卡片》，包含我的面板地址、在「设置 → 通知」配置告警通道指引、在「设置 → 系统」绑定硬件 Passkey 入口，以及点击「+ 添加节点 → 一键接入命令」接入首台 Linux / OpenWrt / FreeBSD 主机的 3 步说明。
 ```

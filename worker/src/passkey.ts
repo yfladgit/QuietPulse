@@ -686,7 +686,7 @@ export async function createLoginAssertionOptions(
 
   const existing = await loadStoredPasskeys(env);
   if (existing.length === 0) {
-    return { ok: false, status: 404, error: "当前尚未绑定任何 Passkey，请先使用口令登录后在「系统健康与安全」中添加" };
+    return { ok: false, status: 404, error: "当前尚未绑定任何 Passkey，请先使用口令登录后在「设置 → 系统」中添加" };
   }
 
   const { challengeId, challengeB64 } = await issueChallenge(env, "login", rp.rpId, rp.origin);

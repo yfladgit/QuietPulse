@@ -24,18 +24,18 @@ sudo ls -la /etc/quietpulse/agent.env
 - `OOMKilled` / `status=137`：升级至最新脚本确保服务单元含 `GOMEMLIMIT=16MiB`。
 
 ### ④ 国内机晚高峰偶发掉线但机器实际正常
-在面板该节点 **「配置」** 将「离线告警判定阈值」设为 **`12` 分钟**（国内节点推荐值），并勾选分组为「中国大陆节点」；若长期丢包配合 `QP_RESOLVE_IP`。
+在面板点击该节点 **`⋯` →「编辑节点」**，确认「网络位置」为「中国大陆」，并展开 **「高级设置」** 将「离线判定 (分钟)」设为 **`12` 分钟**（国内节点推荐值）；若长期丢包配合 `QP_RESOLVE_IP`。
 
 ### ⑤ 月流量统计翻倍或异常暴涨
-在节点详情弹窗查看 **「采集网卡」**：
-1. 若运行旧版 Agent 混入了自定义网桥/WAF/WireGuard 接口，执行 `--upgrade-only` 升至 `v1.4.2` 自动通过 Linux sysfs 排除。
-2. 若主机有双物理网卡只想采公网口，在 `/etc/quietpulse/agent.env` 设置 `QP_IFACE=eth0` 后重启，并在面板「校准当前已用流量」对齐一次。
+在节点详情弹窗查看 **「网卡」**：
+1. 若运行旧版 Agent 混入了自定义网桥/WAF/WireGuard 接口，执行 `--upgrade-only` 升至 `v1.4.3` 自动通过 Linux sysfs 排除。
+2. 若主机有双物理网卡只想采公网口，在 `/etc/quietpulse/agent.env` 设置 `QP_IFACE=eth0` 后重启，并在面板编辑弹窗 **「高级设置 → 校准已用流量」** 对齐一次。
 
 ### ⑥ 修改重置日或校准已用流量后数值异常
 核对节点 `billing_mode`（如腾讯云轻量应选 `tx_only` 而非 `bidirectional`）、`traffic_unit_base`（`1000` GB vs `1024` GiB）与 `billing_tz_offset_min`（账单时区）。
 
 ### ⑦ 自动接入后国内服务器城市名显示为北京/上海总部
-为保护隐私，QuietPulse 不让 VPS 外连第三方 GeoIP，而是读取 Cloudflare 边缘自带 GeoIP（国内云商 IP 段常标为公司注册地）。国家代码 `CN` 与国内 `12m` 阈值完全准确，直接在面板编辑「地区/线路备注」即可。
+为保护隐私，QuietPulse 不让 VPS 外连第三方 GeoIP，而是读取 Cloudflare 边缘自带 GeoIP（国内云商 IP 段常标为公司注册地）。国家代码 `CN` 与国内 `12m` 阈值完全准确，直接在面板编辑 **「位置备注」** 即可。
 
 ### ⑧ 运行 `install-agent.sh` 报错 `not a valid Linux ELF binary` 或 `SHA-256 mismatch`
 1. 域名叠加了 Cloudflare Access 且未将 `/releases/*` 设为 Bypass（下载到登录页 HTML 被 ELF 校验成功拦截）。
@@ -49,7 +49,7 @@ sudo ls -la /etc/quietpulse/agent.env
 在目标主机执行通用无感升级命令：`curl -fsSL https://<YOUR_DOMAIN>/install-agent.sh | sudo sh -s -- --upgrade-only`，1 分钟内字段全部补齐。
 
 ### ⑪ 30 天 / 90 天历史图表为空或本地调试 Passkey 失败
-- 新上线不足 1 小时时 `metrics_hourly` 尚未整点归档，但 `v1.4.0` 已自动拼接当前小时实时分钟尾段；也可在面板 **「事件与告警流」** 点击 **「手动执行一次巡检与小时归档」** 立即触发聚合。
+- 新上线不足 1 小时时 `metrics_hourly` 尚未整点归档，但 `v1.4.0` 已自动拼接当前小时实时分钟尾段；也可在面板 **「设置 → 系统」** 点击 **「立即巡检」** 立即触发聚合。
 - 本地调试 WebAuthn Passkey 时请用 `http://localhost:8788` 而非 `http://127.0.0.1:8788`（浏览器规范禁止对纯 IP 使用 WebAuthn RP ID）。
 
 ### ⑫ Windows PowerShell 5.1 常见操作坑

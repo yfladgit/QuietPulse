@@ -2,12 +2,12 @@
 
 QuietPulse 的只读 Agent（`qp-agent`）为纯 Go 标准库编译的静态二进制（`CGO_ENABLED=0`），支持 `linux/amd64`、`linux/arm64`、`freebsd/amd64`、`freebsd/arm64`，安装脚本采用纯 POSIX `/bin/sh`（零 bash 依赖，自动兼容 `curl / wget / uclient-fetch / fetch`），运行在 `qpagent` 无登录低权账号与 32MB 只读沙箱中，零入站监听端口。
 
-## 1. 方式一（推荐）：单次自动接入（用过即焚）
+## 1. 方式一（推荐）：一键接入新节点（用过即焚）
 
 适合批量快速接入多台 VPS，**零第三方 IP 查询、用完瞬间原子销毁**：
 
-1. 登录面板 → 点击工具栏 **`⚡ 单次自动接入`**。
-2. （可选）填写预设节点名称，选择未使用有效期（默认 30 分钟），点击 **生成单次接入命令**。
+1. 登录面板 → 点击总览工具栏 **`+ 添加节点` →「一键接入命令」**（或直接进入 **「设置 → 节点」**）。
+2. （可选）填写节点名称，选择有效期（默认 30 分钟），点击 **生成接入命令**。
 3. 在目标主机（Linux / OpenWrt / Alpine / FreeBSD）执行生成的命令：
 
 ```bash
@@ -23,7 +23,7 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- \
 
 ## 2. 方式二：手动新建节点接入
 
-1. 面板点击 **「+ 新增服务器」**，填好名称、地区、计费口径、进制、账单时区与到期日。
+1. 面板点击 **`+ 添加节点` →「手动配置」**（或在「设置 → 节点」点击 **`+ 手动添加`**），填好显示名称、地区、月流量计费与续费信息（进制、计费时区等可在「高级设置」中调整）。
 2. 保存后弹出居中脚本弹窗（含本次明文独立 Token，仅展示一次），复制到目标 VPS 执行：
 
 ```bash
@@ -44,7 +44,7 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --upgrade-
 
 ## 4. 全平台自适应（systemd / LXC / Alpine / OpenWrt / FreeBSD）
 
-`v1.4.2` 纯 POSIX `/bin/sh` 安装脚本自动检测操作系统、init 管理器与内核权限，彻底告别容器与精简固件报错：
+`v1.4.3` 纯 POSIX `/bin/sh` 安装脚本自动检测操作系统、init 管理器与内核权限，彻底告别容器与精简固件报错：
 
 - **systemd 完整沙箱（KVM / 物理机）**：检测到 `CAP_SYS_ADMIN` 时启用完整只读隔离（`ProtectSystem=strict`、`PrivateDevices=yes`、`CapabilityBoundingSet=`、`MemoryMax=32M`、`CPUQuota=5%`）。
 - **非特权 LXC / Podman 容器**：读取 `/proc/self/status` `CapEff` 自动识别无 `CAP_SYS_ADMIN`，降级为兼容安全单元（规避 `226/NAMESPACE` 与 `217/USER` 失败），仍保留 `User=qpagent`、`NoNewPrivileges=yes` 与 `MemoryMax=32M` 限制。
@@ -70,12 +70,12 @@ sudo systemctl restart qp-agent.service
 # Alpine OpenRC 使用: sudo rc-service qp-agent restart
 ```
 
-3. **独立上报域名与协议栈锁定**：在面板 **「节点接入与告警配置 → 告警通知通道」** 填写「自定义 Agent 上报基址（`customReportOrigin`）」可让国内备用上报域名与面板访问域名解耦；需要强制走 IPv4 或 IPv6 时传入 `--ip-family v4` / `--ip-family v6`。
+3. **独立上报域名与协议栈锁定**：在面板 **「设置 → 通知」** 底部的「高级：独立上报域名」填写 **上报域名（可选）**（`customReportOrigin`）可让国内备用上报域名与面板访问域名解耦；需要强制走 IPv4 或 IPv6 时传入 `--ip-family v4` / `--ip-family v6`。
 
 ## 6. 安全轮换单机 Token
 
 若某台机器的永久 Token 曾在日志或终端外泄：
-1. 面板点击对应节点 **「脚本」→「轮换独立 Token」**（旧 Token 立即作废）。
+1. 面板点击对应节点卡片右下角 **`⋯` →「安装 / 升级命令」**（或在「设置 → 节点」点 **「安装 / 升级」**）→ 点击 **「轮换 Token」**（旧 Token 立即作废）。
 2. 复制新命令并在目标 VPS 执行，脚本会原子更新 `/etc/quietpulse/agent.env`（`0640 root:qpagent`）并自动重启服务。
 
 ## 7. `install-agent.sh` 全量参数与 `agent.env` 对照表
@@ -107,4 +107,4 @@ sudo systemctl restart qp-agent.service
 curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --uninstall
 ```
 
-随后在面板对应节点点击 **「配置」→「删除节点」**，即可同步清理 D1 中的主记录与历史时序数据（`events` 审计记录默认保留）。
+随后在面板对应节点卡片点击 **`⋯` →「编辑节点」→「删除节点」**，即可同步清理 D1 中的主记录与历史时序数据（`events` 审计记录默认保留）。

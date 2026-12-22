@@ -1,7 +1,7 @@
 import type { BillingMode } from "./types";
 
 const DEFAULT_TZ_OFFSET_MIN = 480; // Asia/Shanghai (UTC+8)
-export const WORKER_VERSION = "1.4.2";
+export const WORKER_VERSION = "1.4.3";
 
 export function normalizeTrafficUnitBase(raw?: number | null): 1000 | 1024 {
   return Number(raw) === 1000 ? 1000 : 1024;

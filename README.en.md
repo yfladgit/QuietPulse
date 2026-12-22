@@ -63,7 +63,7 @@ pnpm run upgrade -- --skip-git
 
 ### Enroll Any Linux / OpenWrt / Alpine / FreeBSD Host
 
-Generate a single-use enrollment key in your QuietPulse dashboard (**Nodes & Alerts → Auto-Enroll**) and run on the target host:
+Generate a single-use enrollment key in your QuietPulse dashboard (**+ Add Node → Quick enroll command**, or **Settings → Nodes**) and run on the target host:
 
 ```bash
 curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- \

@@ -18,7 +18,7 @@ const regionLabels: Record<string, string> = {
 const alertLabels: Record<string, string> = {
   "panel-later": "先完成部署上线，稍后我自己在面板图形界面配置企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy / 邮件",
   cf_email: "启用 Cloudflare 免费原生邮件 (cf_email)，发件域名与面板主域名一致",
-  "im-only": "不启用邮件 (provider=none)，上线后我在面板里直接加密配置企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy",
+  "im-only": "不使用邮件 (provider=none)，上线后我在面板「设置 → 通知」直接加密配置企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy",
   resend: "使用 Resend 邮件 API（部署后我再按指引配置 RESEND_API_KEY Secret）",
 };
 
@@ -89,7 +89,7 @@ ${domainLine}
   }
 6. GET /theme-init.js 返回 HTTP 200，且未登录 GET /api/v1/system/update-check 返回 HTTP 401
 
-全部通过后，请输出一份简洁的《QuietPulse 生产交付卡片》，包含：我的面板访问地址、下一步在面板里配置告警通道/绑定 Passkey，以及点击「⚡ 单次自动接入」接入首台 Linux / OpenWrt / FreeBSD 主机的 3 步指引。`;
+全部通过后，请输出一份简洁的《QuietPulse 生产交付卡片》，包含：我的面板访问地址、下一步在面板「设置 → 通知」配置告警通道 /「设置 → 系统」绑定 Passkey，以及点击「+ 添加节点 → 一键接入命令」接入首台 Linux / OpenWrt / FreeBSD 主机的 3 步指引。`;
 });
 
 function resetDefaults() {

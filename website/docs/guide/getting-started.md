@@ -1,6 +1,6 @@
 # 图解从 0 到 1 免费部署指南
 
-> **适用版本**：QuietPulse Worker `v1.4.2`（D1 Migrations `0001`–`0007`） / Go Agent `v1.4.2`
+> **适用版本**：QuietPulse Worker `v1.4.3`（D1 Migrations `0001`–`0007`） / Go Agent `v1.4.3`
 
 ## 先搞懂一件事：为什么不能直接把 GitHub 源码上传到 Cloudflare？
 
@@ -149,16 +149,16 @@ pnpm run deploy
 | **未登录拦截** | `curl -sS -o /dev/null -w "%{http_code}\n" https://pulse.example.com/api/v1/overview` | 必须返回 `401`（零 D1 读消耗） |
 | **安装脚本探活** | `curl -sSI https://pulse.example.com/install-agent.sh` | `HTTP 200` + `Cache-Control: no-store` |
 | **二进制校验文件** | `curl -fsSL https://pulse.example.com/releases/SHA256SUMS.txt` | 列出 4 平台（Linux/FreeBSD × `amd64`/`arm64`）64 位 SHA-256（直连模式核对 `RELEASE_BASE`） |
-| **登录与告警测试** | 浏览器打开域名登录面板 | 在「节点接入与告警配置」配置告警通道并点 **发送测试通知**；在「系统健康与安全」可点 **检查新版本** |
+| **登录与告警测试** | 浏览器打开域名登录面板 | 在「设置 → 通知」配置告警通道并点 **发送测试**；在「设置 → 系统」可点 **检查更新** |
 
 ### 7. 配置告警通道、Passkey 与后续一键升级
 
-QuietPulse 支持 **8 大通道并行推送**，也可以纯用 IM / Webhook 不启用邮件：
-- **企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy（免命令行，面板直配）**：登录面板 → **节点接入与告警配置 → 告警通知通道**，勾选通道后直接填写 Webhook URL / Token / 加签密钥并保存（服务端用基于 `SESSION_SECRET` 派生的 **AES-256-GCM** 加密存入 D1，只写不回显；支持中/英双语模板与每周一健康周报）。
-- **Cloudflare 原生免费邮件 (`cf_email`)**：在 Cloudflare 控制台为发件域名开启 **Email Routing**，在 **目标地址** 添加并验证常用外部邮箱（如 QQ 邮箱 / Gmail），回到面板填好收发邮箱保存测试即可。
-- **Resend / Brevo**：在 Cloudflare Secret 添加 `RESEND_API_KEY`（或 `BREVO_API_KEY`），面板切到对应驱动即可。
-- **硬件 Passkey 免密解锁**：登录后在 **节点接入与告警配置 → 系统健康与安全** 绑定 Touch ID / Face ID / Windows Hello / YubiKey（最多 5 把）。
-- **版本检测与后续一键升级**：在面板 **系统健康与安全** 可按需点击「检查新版本」（边缘匿名查询、零浏览器外连，也可在 `wrangler.jsonc` 设 `UPDATE_CHECK_ENABLED="false"` 彻底关闭）；需要升级时在 `worker/` 执行 `pnpm run upgrade`，自动完成拉取 tag、远程 D1 增量迁移、静态二进制 SHA-256 校验、36 项全量测试与发布。
+QuietPulse 支持 **8 大通道并行推送**，也可以纯用 IM / Webhook 不使用邮件：
+- **企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy（免命令行，面板直配）**：登录面板 → **设置 → 通知**，开启通道后直接填写 Webhook URL / Token / 加签密钥并点右侧 **保存**（服务端用基于 `SESSION_SECRET` 派生的 **AES-256-GCM** 加密存入 D1，只写不回显；支持中/英双语模板与每周一健康周报）。
+- **Cloudflare 原生免费邮件 (`cf_email`)**：在 Cloudflare 控制台为发件域名开启 **Email Routing**，在 **目标地址** 添加并验证常用外部邮箱（如 QQ 邮箱 / Gmail），回到面板填好收发地址保存测试即可。
+- **Resend / Brevo**：在 Cloudflare Secret 添加 `RESEND_API_KEY`（或 `BREVO_API_KEY`），面板切到对应发送方式即可。
+- **硬件 Passkey 免密解锁**：登录后在 **设置 → 系统** 的「Passkey 免密登录」点击 **+ 绑定此设备**，绑定 Touch ID / Face ID / Windows Hello / YubiKey（最多 5 把）。
+- **版本检测与后续一键升级**：在面板 **设置 → 系统** 可按需点击 **「检查更新」**（边缘匿名查询、零浏览器外连，也可在 `wrangler.jsonc` 设 `UPDATE_CHECK_ENABLED="false"` 彻底关闭）；需要升级时在 `worker/` 执行 `pnpm run upgrade`，自动完成拉取 tag、远程 D1 增量迁移、静态二进制 SHA-256 校验、36 项全量测试与发布。
 
 ---
 
