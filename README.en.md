@@ -85,3 +85,9 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --upgrade-
 - Security architecture & vulnerability disclosure: [SECURITY.md](SECURITY.md)
 - Operations & D1 budget manual: [OPS_MANUAL.md](OPS_MANUAL.md)
 - Released under the [MIT License](LICENSE).
+
+---
+
+## Community & Friends
+
+- **[LINUX DO](https://linux.do/)** — Where possible begins.

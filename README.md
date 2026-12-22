@@ -159,3 +159,9 @@ pnpm run seed:local
 - 安全架构说明与漏洞披露：[SECURITY.md](SECURITY.md)
 - 参与贡献与开发规范：[CONTRIBUTING.md](CONTRIBUTING.md)
 - 开源协议：[MIT License](LICENSE)
+
+---
+
+## 友情链接
+
+- **[LINUX DO](https://linux.do/)** — 新的理想型社区，真诚、友善、团结、专业，共建你我引以为荣之社区。
