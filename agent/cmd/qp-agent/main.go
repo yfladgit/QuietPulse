@@ -165,7 +165,10 @@ func (c *clockCalibrator) ObserveResponse(statusCode int, dateHeader string, t0,
 	}
 	serverDate, err := http.ParseTime(dateHeader)
 	if err != nil {
-		return false, 0
+		serverDate, err = time.Parse(time.RFC1123, dateHeader)
+		if err != nil {
+			return false, 0
+		}
 	}
 	rawOffset := serverDate.Add(rtt / 2).Sub(t1)
 	prev := c.offset
