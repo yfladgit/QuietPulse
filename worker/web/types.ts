@@ -103,6 +103,7 @@ export interface NotifySummary {
   dingtalk_enabled?: boolean;
   discord_enabled?: boolean;
   ntfy_enabled?: boolean;
+  custom_webhook_enabled?: boolean;
   weekly_digest_enabled?: boolean;
   config_ready?: boolean;
   config_issue?: string;
@@ -149,7 +150,13 @@ export interface EnrollTokenItem {
 
 export type NotifyCredentialSource = "panel" | "env" | "none";
 
-export type ExtraVaultChannelKey = "bark" | "feishu" | "dingtalk" | "discord" | "ntfy";
+export type ExtraVaultChannelKey =
+  | "bark"
+  | "feishu"
+  | "dingtalk"
+  | "discord"
+  | "ntfy"
+  | "custom_webhook";
 
 export interface ExtraChannelBindingStatus {
   configured: boolean;
@@ -166,6 +173,14 @@ export interface ExtraChannelBindingStatus {
 
 export interface NotifyBindings {
   has_cf_send_email: boolean;
+  has_smtp?: boolean;
+  has_smtp_pass?: boolean;
+  smtp_pass_source?: NotifyCredentialSource;
+  smtp_pass_hint?: string;
+  smtp_pass_has_env?: boolean;
+  smtp_pass_decrypt_error?: boolean;
+  smtp_has_env_host?: boolean;
+  smtp_has_env_user?: boolean;
   has_resend_key: boolean;
   has_brevo_key: boolean;
   has_wecom: boolean;
@@ -242,6 +257,11 @@ export interface SettingsResponse {
     provider: string;
     emailFrom: string;
     emailTo: string;
+    emailTemplate?: "card_html" | "plain_standard" | "plain_compact";
+    smtpHost?: string;
+    smtpPort?: number;
+    smtpSecurity?: "tls" | "starttls";
+    smtpUser?: string;
     enabled: boolean;
     alertLocale?: "zh" | "en";
     wecomEnabled?: boolean;
@@ -253,6 +273,10 @@ export interface SettingsResponse {
     dingtalkEnabled?: boolean;
     discordEnabled?: boolean;
     ntfyEnabled?: boolean;
+    customWebhookEnabled?: boolean;
+    customWebhookContentType?: "application/json" | "application/x-www-form-urlencoded";
+    customWebhookBodyTemplate?: string;
+    customWebhookHeaderName?: string;
     weeklyDigestEnabled?: boolean;
     weeklyDigestCheckUpdates?: boolean;
     resourceAlertsEnabled?: boolean;
@@ -260,6 +284,8 @@ export interface SettingsResponse {
     cpuAlertMinutes?: number;
     diskAlertPct?: number;
     swapAlertPct?: number;
+    tcpInuseAlertThreshold?: number;
+    tcpTwAlertThreshold?: number;
     customReportOrigin?: string;
   };
   notify_status?: {

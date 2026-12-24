@@ -43,10 +43,16 @@ import {
   loadResolvedNotifyState,
   loadRuntimeNotifySettings,
   normalizeAlertLocale,
+  normalizeCustomWebhookContentType,
+  normalizeEmailTemplate,
   resolveNotifyStateFromRaw,
   sanitizeEmailHeader,
   validateBarkWebhookUrl,
   validateCustomReportOrigin,
+  validateCustomWebhookHeaderName,
+  validateCustomWebhookHeaderValue,
+  validateCustomWebhookTemplate,
+  validateCustomWebhookUrl,
   validateDingTalkWebhookUrl,
   validateDiscordWebhookUrl,
   validateFeishuWebhookUrl,
@@ -61,6 +67,14 @@ import {
   type StoredNotifySettings,
   type StoredVaultItem,
 } from "./notify";
+import {
+  normalizeSmtpSecurity,
+  validateSmtpHost,
+  validateSmtpPassword,
+  validateSmtpPort,
+  validateSmtpSecurityForPort,
+  validateSmtpUser,
+} from "./smtp";
 import {
   createLoginAssertionOptions,
   createRegistrationOptions,
@@ -632,6 +646,7 @@ export async function handleOverview(env: Env, req?: Request): Promise<Response>
       dingtalk_enabled: notifySettings.dingtalkEnabled,
       discord_enabled: notifySettings.discordEnabled,
       ntfy_enabled: notifySettings.ntfyEnabled,
+      custom_webhook_enabled: notifySettings.customWebhookEnabled,
       weekly_digest_enabled: notifySettings.weeklyDigestEnabled,
       config_ready: notifyStatus.ready,
       config_issue: notifyStatus.issue,
@@ -1616,6 +1631,13 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     provider?: unknown;
     emailFrom?: unknown;
     emailTo?: unknown;
+    emailTemplate?: unknown;
+    smtpHost?: unknown;
+    smtpPort?: unknown;
+    smtpSecurity?: unknown;
+    smtpUser?: unknown;
+    smtpPass?: unknown;
+    clearSmtpPass?: unknown;
     enabled?: unknown;
     alertLocale?: unknown;
     wecomEnabled?: unknown;
@@ -1648,6 +1670,14 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     clearNtfyTopic?: unknown;
     ntfyToken?: unknown;
     clearNtfyToken?: unknown;
+    customWebhookEnabled?: unknown;
+    customWebhookUrl?: unknown;
+    clearCustomWebhookUrl?: unknown;
+    customWebhookContentType?: unknown;
+    customWebhookBodyTemplate?: unknown;
+    customWebhookHeaderName?: unknown;
+    customWebhookHeaderValue?: unknown;
+    clearCustomWebhookHeaderValue?: unknown;
     weeklyDigestEnabled?: unknown;
     weeklyDigestCheckUpdates?: unknown;
     resourceAlertsEnabled?: unknown;
@@ -1655,6 +1685,8 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     cpuAlertMinutes?: unknown;
     diskAlertPct?: unknown;
     swapAlertPct?: unknown;
+    tcpInuseAlertThreshold?: unknown;
+    tcpTwAlertThreshold?: unknown;
     customReportOrigin?: unknown;
   };
   const allowDevKey = isLocalRequest(req);
@@ -1670,7 +1702,101 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
   ).trim();
   if (!isValidNotifyProvider(nextProvider)) {
     return Response.json(
-      { ok: false, error: "不支持的邮件驱动，仅允许 cf_email / resend / brevo / console / none" },
+      { ok: false, error: "不支持的邮件驱动，仅允许 cf_email / smtp / resend / brevo / console / none" },
+      { status: 400 }
+    );
+  }
+
+  const nextEmailTemplate =
+    body.emailTemplate !== undefined
+      ? normalizeEmailTemplate(body.emailTemplate)
+      : normalizeEmailTemplate(cur.emailTemplate);
+
+  // Direct SMTP configuration & write-only encrypted password
+  const prevSmtpHost = (cur.smtpHost || "").trim().toLowerCase();
+  let nextSmtpHost = prevSmtpHost;
+  if (body.smtpHost !== undefined) {
+    if (typeof body.smtpHost !== "string") {
+      return Response.json({ ok: false, error: "SMTP 服务器地址必须是字符串" }, { status: 400 });
+    }
+    const hostRes = validateSmtpHost(body.smtpHost);
+    if (!hostRes.ok) {
+      return Response.json({ ok: false, error: hostRes.error }, { status: 400 });
+    }
+    nextSmtpHost = hostRes.value;
+  }
+
+  const prevSmtpPort = cur.smtpPort || 465;
+  const smtpPortRes = validateSmtpPort(body.smtpPort, prevSmtpPort);
+  if (!smtpPortRes.ok) {
+    return Response.json({ ok: false, error: smtpPortRes.error }, { status: 400 });
+  }
+  const nextSmtpPort = smtpPortRes.value;
+
+  const nextSmtpSecurity =
+    body.smtpSecurity !== undefined
+      ? normalizeSmtpSecurity(body.smtpSecurity, nextSmtpPort)
+      : body.smtpPort !== undefined
+        ? normalizeSmtpSecurity(undefined, nextSmtpPort)
+        : normalizeSmtpSecurity(cur.smtpSecurity, nextSmtpPort);
+  const secPortCheck = validateSmtpSecurityForPort(nextSmtpPort, nextSmtpSecurity);
+  if (!secPortCheck.ok) {
+    return Response.json({ ok: false, error: secPortCheck.error }, { status: 400 });
+  }
+
+  let nextSmtpUser = (cur.smtpUser || "").trim();
+  if (body.smtpUser !== undefined) {
+    if (typeof body.smtpUser !== "string") {
+      return Response.json({ ok: false, error: "SMTP 用户名必须是字符串" }, { status: 400 });
+    }
+    const userRes = validateSmtpUser(body.smtpUser);
+    if (!userRes.ok) {
+      return Response.json({ ok: false, error: userRes.error }, { status: 400 });
+    }
+    nextSmtpUser = userRes.value;
+  }
+
+  let nextSmtpPassEnc = cur.smtpPassEnc;
+  let nextSmtpPassHint = cur.smtpPassHint;
+  let providedNewSmtpPass = false;
+  if (body.clearSmtpPass === true) {
+    nextSmtpPassEnc = undefined;
+    nextSmtpPassHint = undefined;
+  } else if (body.smtpPass !== undefined) {
+    if (typeof body.smtpPass !== "string") {
+      return Response.json({ ok: false, error: "SMTP 密码/授权码必须是字符串" }, { status: 400 });
+    }
+    if (body.smtpPass !== "") {
+      const passRes = validateSmtpPassword(body.smtpPass);
+      if (!passRes.ok) {
+        return Response.json({ ok: false, error: passRes.error }, { status: 400 });
+      }
+      if (!hasVaultMasterKey(env, allowDevKey)) {
+        return Response.json(
+          { ok: false, error: "服务端未配置 SESSION_SECRET 或 ADMIN_PASSWORD，无法加密保存面板凭证" },
+          { status: 503 }
+        );
+      }
+      nextSmtpPassEnc = await encryptVaultSecret(env, passRes.value, allowDevKey);
+      nextSmtpPassHint = passRes.hint;
+      providedNewSmtpPass = true;
+    }
+  }
+
+  // Prevent credential exfiltration via SMTP host/port redirection of a write-only saved password
+  const smtpEndpointChanged = nextSmtpHost !== prevSmtpHost || nextSmtpPort !== prevSmtpPort;
+  if (
+    smtpEndpointChanged &&
+    nextSmtpHost !== "" &&
+    Boolean(cur.smtpPassEnc) &&
+    !providedNewSmtpPass &&
+    body.clearSmtpPass !== true
+  ) {
+    return Response.json(
+      {
+        ok: false,
+        error: "变更 SMTP 服务器或端口时，为防止已有密码/授权码被重定向外带，请同次重新填写密码或先清除已存凭证",
+      },
       { status: 400 }
     );
   }
@@ -1824,6 +1950,90 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
   const swapAlertRes = parseValidatedNumber(body.swapAlertPct, cur.swapAlertPct, 50, 99, "Swap 告警阈值", true);
   if (!swapAlertRes.ok) return Response.json({ ok: false, error: swapAlertRes.error }, { status: 400 });
 
+  const parseOptionalTcpThresh = (
+    raw: unknown,
+    fallback: number,
+    label: string
+  ): { ok: true; value: number } | { ok: false; error: string } => {
+    if (raw === undefined || raw === null || raw === "") return { ok: true, value: fallback };
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return { ok: false, error: `${label}必须是有效数字` };
+    const r = Math.round(n);
+    if (r <= 0) return { ok: true, value: 0 };
+    if (r < 200 || r > 500_000) {
+      return { ok: false, error: `${label}需为 0（关闭）或 200 ~ 500000 之间的整数` };
+    }
+    return { ok: true, value: r };
+  };
+  const tcpInuseRes = parseOptionalTcpThresh(
+    body.tcpInuseAlertThreshold,
+    cur.tcpInuseAlertThreshold || 0,
+    "TCP 活跃连接阈值"
+  );
+  if (!tcpInuseRes.ok) return Response.json({ ok: false, error: tcpInuseRes.error }, { status: 400 });
+  const tcpTwRes = parseOptionalTcpThresh(
+    body.tcpTwAlertThreshold,
+    cur.tcpTwAlertThreshold || 0,
+    "TCP TIME_WAIT 阈值"
+  );
+  if (!tcpTwRes.ok) return Response.json({ ok: false, error: tcpTwRes.error }, { status: 400 });
+
+  // Custom Template Webhook public settings (Content-Type, body template, optional header name)
+  const nextCustomWebhookContentType =
+    body.customWebhookContentType !== undefined
+      ? normalizeCustomWebhookContentType(body.customWebhookContentType)
+      : normalizeCustomWebhookContentType(cur.customWebhookContentType);
+  let nextCustomWebhookTemplate = cur.customWebhookBodyTemplate;
+  if (body.customWebhookBodyTemplate !== undefined || body.customWebhookContentType !== undefined) {
+    const rawTpl =
+      body.customWebhookBodyTemplate !== undefined
+        ? typeof body.customWebhookBodyTemplate === "string"
+          ? body.customWebhookBodyTemplate
+          : ""
+        : cur.customWebhookBodyTemplate;
+    if (body.customWebhookBodyTemplate !== undefined && typeof body.customWebhookBodyTemplate !== "string") {
+      return Response.json({ ok: false, error: "自定义 Webhook 正文模板必须是字符串" }, { status: 400 });
+    }
+    const tplRes = validateCustomWebhookTemplate(rawTpl, nextCustomWebhookContentType);
+    if (!tplRes.ok) {
+      return Response.json({ ok: false, error: tplRes.error }, { status: 400 });
+    }
+    nextCustomWebhookTemplate = tplRes.value;
+  }
+
+  let nextCustomWebhookHeaderName = (cur.customWebhookHeaderName || "").trim();
+  if (body.customWebhookHeaderName !== undefined) {
+    if (typeof body.customWebhookHeaderName !== "string") {
+      return Response.json({ ok: false, error: "自定义 Webhook 请求头名称必须是字符串" }, { status: 400 });
+    }
+    const hnRes = validateCustomWebhookHeaderName(body.customWebhookHeaderName);
+    if (!hnRes.ok) {
+      return Response.json({ ok: false, error: hnRes.error }, { status: 400 });
+    }
+    nextCustomWebhookHeaderName = hnRes.value;
+  }
+
+  // Anti-exfiltration: changing custom Webhook URL while a write-only Header secret is stored requires re-entering or clearing the Header secret
+  const hasSavedWebhookHeaderSecret = Boolean(cur.extraVault?.custom_webhook?.secretEnc);
+  const changingWebhookUrl =
+    typeof body.customWebhookUrl === "string" && body.customWebhookUrl.trim() !== "";
+  const providingNewWebhookHeaderSecret =
+    typeof body.customWebhookHeaderValue === "string" && body.customWebhookHeaderValue.trim() !== "";
+  if (
+    hasSavedWebhookHeaderSecret &&
+    changingWebhookUrl &&
+    !providingNewWebhookHeaderSecret &&
+    body.clearCustomWebhookHeaderValue !== true
+  ) {
+    return Response.json(
+      {
+        ok: false,
+        error: "变更自定义 Webhook URL 时，为防止已有自定义 Header 密钥被重定向外带，请同次重新填写请求头密钥或先清除",
+      },
+      { status: 400 }
+    );
+  }
+
   let nextCustomReportOrigin = cur.customReportOrigin || "";
   if (body.customReportOrigin !== undefined) {
     if (typeof body.customReportOrigin !== "string") {
@@ -1941,6 +2151,17 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
       validateNtfyAccessToken,
       "Ntfy 访问令牌"
     ),
+    await applyExtraVaultField(
+      "custom_webhook",
+      body.customWebhookUrl,
+      body.clearCustomWebhookUrl,
+      validateCustomWebhookUrl,
+      "自定义 Webhook 地址",
+      body.customWebhookHeaderValue,
+      body.clearCustomWebhookHeaderValue,
+      validateCustomWebhookHeaderValue,
+      "自定义 Webhook 请求头密钥"
+    ),
   ].filter((e): e is string => Boolean(e));
 
   if (vaultErrors.length > 0) {
@@ -1953,6 +2174,11 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     provider: nextProvider,
     emailFrom: nextEmailFrom,
     emailTo: nextEmailTo,
+    emailTemplate: nextEmailTemplate,
+    smtpHost: nextSmtpHost,
+    smtpPort: nextSmtpPort,
+    smtpSecurity: nextSmtpSecurity,
+    smtpUser: nextSmtpUser,
     enabled: typeof body.enabled === "boolean" ? body.enabled : cur.enabled,
     alertLocale:
       body.alertLocale !== undefined
@@ -1973,6 +2199,13 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     discordEnabled:
       typeof body.discordEnabled === "boolean" ? body.discordEnabled : Boolean(cur.discordEnabled),
     ntfyEnabled: typeof body.ntfyEnabled === "boolean" ? body.ntfyEnabled : Boolean(cur.ntfyEnabled),
+    customWebhookEnabled:
+      typeof body.customWebhookEnabled === "boolean"
+        ? body.customWebhookEnabled
+        : Boolean(cur.customWebhookEnabled),
+    customWebhookContentType: nextCustomWebhookContentType,
+    customWebhookBodyTemplate: nextCustomWebhookTemplate,
+    customWebhookHeaderName: nextCustomWebhookHeaderName,
     weeklyDigestEnabled:
       typeof body.weeklyDigestEnabled === "boolean"
         ? body.weeklyDigestEnabled
@@ -1989,7 +2222,10 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     cpuAlertMinutes: cpuMinRes.value,
     diskAlertPct: diskAlertRes.value,
     swapAlertPct: swapAlertRes.value,
+    tcpInuseAlertThreshold: tcpInuseRes.value,
+    tcpTwAlertThreshold: tcpTwRes.value,
     customReportOrigin: nextCustomReportOrigin,
+    ...(nextSmtpPassEnc ? { smtpPassEnc: nextSmtpPassEnc, smtpPassHint: nextSmtpPassHint || "" } : {}),
     ...(nextWecomEnc ? { wecomWebhookEnc: nextWecomEnc, wecomWebhookHint: nextWecomHint || "" } : {}),
     ...(nextTgTokenEnc ? { tgBotTokenEnc: nextTgTokenEnc, tgBotTokenHint: nextTgTokenHint || "" } : {}),
     ...(Object.keys(nextExtraVault).length > 0 ? { extraVault: nextExtraVault } : {}),
@@ -2118,6 +2354,11 @@ export async function handleBackupExport(env: Env, req?: Request): Promise<Respo
     provider: pub.provider,
     emailFrom: pub.emailFrom,
     emailTo: pub.emailTo,
+    emailTemplate: pub.emailTemplate,
+    smtpHost: pub.smtpHost,
+    smtpPort: pub.smtpPort,
+    smtpSecurity: pub.smtpSecurity,
+    smtpUser: pub.smtpUser,
     wecomEnabled: pub.wecomEnabled,
     telegramEnabled: pub.telegramEnabled,
     tgChatId: pub.tgChatId,
@@ -2126,6 +2367,10 @@ export async function handleBackupExport(env: Env, req?: Request): Promise<Respo
     dingtalkEnabled: pub.dingtalkEnabled,
     discordEnabled: pub.discordEnabled,
     ntfyEnabled: pub.ntfyEnabled,
+    customWebhookEnabled: pub.customWebhookEnabled,
+    customWebhookContentType: pub.customWebhookContentType,
+    customWebhookBodyTemplate: pub.customWebhookBodyTemplate,
+    customWebhookHeaderName: pub.customWebhookHeaderName,
     weeklyDigestEnabled: pub.weeklyDigestEnabled,
     weeklyDigestCheckUpdates: pub.weeklyDigestCheckUpdates,
     resourceAlertsEnabled: pub.resourceAlertsEnabled,
@@ -2133,6 +2378,8 @@ export async function handleBackupExport(env: Env, req?: Request): Promise<Respo
     cpuAlertMinutes: pub.cpuAlertMinutes,
     diskAlertPct: pub.diskAlertPct,
     swapAlertPct: pub.swapAlertPct,
+    tcpInuseAlertThreshold: pub.tcpInuseAlertThreshold,
+    tcpTwAlertThreshold: pub.tcpTwAlertThreshold,
     customReportOrigin: pub.customReportOrigin,
   };
 
@@ -2351,12 +2598,73 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
     const cpuM = parseValidatedNumber(n.cpuAlertMinutes, cur.cpuAlertMinutes, 2, 30, "CPU分钟", true);
     const diskP = parseValidatedNumber(n.diskAlertPct, cur.diskAlertPct, 60, 99, "磁盘", true);
     const swapP = parseValidatedNumber(n.swapAlertPct, cur.swapAlertPct, 50, 99, "Swap", true);
+    const parseImportTcp = (raw: unknown, fb: number): number => {
+      if (raw === undefined || raw === null || raw === "") return fb;
+      const num = Math.round(Number(raw));
+      if (!Number.isFinite(num)) return fb;
+      if (num <= 0) return 0;
+      return Math.max(200, Math.min(500_000, num));
+    };
+
+    // Never redirect an already-saved panel SMTP password to a different host/port during backup import
+    const canRestoreSmtpHost = !cur.smtpPassEnc;
+    const impSmtpHost =
+      canRestoreSmtpHost && typeof n.smtpHost === "string"
+        ? (() => {
+            const r = validateSmtpHost(n.smtpHost);
+            return r.ok ? r.value : cur.smtpHost;
+          })()
+        : cur.smtpHost;
+    const impSmtpPort =
+      canRestoreSmtpHost && n.smtpPort !== undefined
+        ? (() => {
+            const r = validateSmtpPort(n.smtpPort, cur.smtpPort || 465);
+            return r.ok ? r.value : cur.smtpPort || 465;
+          })()
+        : cur.smtpPort || 465;
+    const impSmtpSec = normalizeSmtpSecurity(
+      canRestoreSmtpHost && n.smtpSecurity !== undefined ? n.smtpSecurity : cur.smtpSecurity,
+      impSmtpPort
+    );
+    const impSmtpUser =
+      typeof n.smtpUser === "string"
+        ? (() => {
+            const r = validateSmtpUser(n.smtpUser);
+            return r.ok ? r.value : cur.smtpUser;
+          })()
+        : cur.smtpUser;
+    const impWhCt =
+      n.customWebhookContentType !== undefined
+        ? normalizeCustomWebhookContentType(n.customWebhookContentType)
+        : normalizeCustomWebhookContentType(cur.customWebhookContentType);
+    const impWhTpl =
+      typeof n.customWebhookBodyTemplate === "string"
+        ? (() => {
+            const r = validateCustomWebhookTemplate(n.customWebhookBodyTemplate, impWhCt);
+            return r.ok ? r.value : cur.customWebhookBodyTemplate;
+          })()
+        : cur.customWebhookBodyTemplate;
+    const impWhHdr =
+      typeof n.customWebhookHeaderName === "string"
+        ? (() => {
+            const r = validateCustomWebhookHeaderName(n.customWebhookHeaderName);
+            return r.ok ? r.value : cur.customWebhookHeaderName;
+          })()
+        : cur.customWebhookHeaderName;
 
     const merged: StoredNotifySettings = {
       ...cur,
       provider: nextProvider,
       emailFrom: nextFrom,
       emailTo: nextTo,
+      emailTemplate:
+        n.emailTemplate !== undefined
+          ? normalizeEmailTemplate(n.emailTemplate)
+          : normalizeEmailTemplate(cur.emailTemplate),
+      smtpHost: impSmtpHost,
+      smtpPort: impSmtpPort,
+      smtpSecurity: impSmtpSec,
+      smtpUser: impSmtpUser,
       enabled: typeof n.enabled === "boolean" ? n.enabled : cur.enabled,
       alertLocale:
         n.alertLocale !== undefined
@@ -2374,6 +2682,13 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
       discordEnabled:
         typeof n.discordEnabled === "boolean" ? n.discordEnabled : Boolean(cur.discordEnabled),
       ntfyEnabled: typeof n.ntfyEnabled === "boolean" ? n.ntfyEnabled : Boolean(cur.ntfyEnabled),
+      customWebhookEnabled:
+        typeof n.customWebhookEnabled === "boolean"
+          ? n.customWebhookEnabled
+          : Boolean(cur.customWebhookEnabled),
+      customWebhookContentType: impWhCt,
+      customWebhookBodyTemplate: impWhTpl,
+      customWebhookHeaderName: impWhHdr,
       weeklyDigestEnabled:
         typeof n.weeklyDigestEnabled === "boolean"
           ? n.weeklyDigestEnabled
@@ -2390,6 +2705,8 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
       cpuAlertMinutes: cpuM.ok ? cpuM.value : cur.cpuAlertMinutes,
       diskAlertPct: diskP.ok ? diskP.value : cur.diskAlertPct,
       swapAlertPct: swapP.ok ? swapP.value : cur.swapAlertPct,
+      tcpInuseAlertThreshold: parseImportTcp(n.tcpInuseAlertThreshold, cur.tcpInuseAlertThreshold || 0),
+      tcpTwAlertThreshold: parseImportTcp(n.tcpTwAlertThreshold, cur.tcpTwAlertThreshold || 0),
       customReportOrigin: originRes?.ok ? originRes.value : cur.customReportOrigin,
     };
     stmts.push(

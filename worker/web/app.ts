@@ -100,6 +100,90 @@ let cachedBindings: NotifyBindings | null = null;
 let notifyFormDirty = false;
 let notifySettingsLoaded = false;
 let savedTgApiBase = "";
+let savedSmtpHost = "";
+let savedSmtpPort = 465;
+
+const DEFAULT_CUSTOM_WEBHOOK_TEMPLATE = [
+  "{",
+  '  "title": "{{subject}}",',
+  '  "server": "{{server}}",',
+  '  "server_id": "{{server_id}}",',
+  '  "severity": "{{severity}}",',
+  '  "summary": "{{summary}}",',
+  '  "content": "{{details_md}}",',
+  '  "time": "{{time}}"',
+  "}",
+].join("\n");
+
+const SMTP_PRESETS: Record<string, { host: string; port: number; security: "tls" | "starttls" }> = {
+  qq: { host: "smtp.qq.com", port: 465, security: "tls" },
+  "163": { host: "smtp.163.com", port: 465, security: "tls" },
+  exmail: { host: "smtp.exmail.qq.com", port: 465, security: "tls" },
+  aliyun: { host: "smtp.qiye.aliyun.com", port: 465, security: "tls" },
+  gmail: { host: "smtp.gmail.com", port: 465, security: "tls" },
+  outlook: { host: "smtp.office365.com", port: 587, security: "starttls" },
+  fastmail: { host: "smtp.fastmail.com", port: 465, security: "tls" },
+};
+
+const WEBHOOK_PRESETS: Record<
+  string,
+  { contentType: "application/json" | "application/x-www-form-urlencoded"; template: string }
+> = {
+  serverchan: {
+    contentType: "application/x-www-form-urlencoded",
+    template: "title={{subject}}&desp={{summary}}%0A%0A{{details_md}}",
+  },
+  gotify: {
+    contentType: "application/json",
+    template: JSON.stringify(
+      {
+        title: "{{severity_emoji}} {{subject}}",
+        message: "{{summary}}\n\n{{details_md}}",
+        priority: 5,
+      },
+      null,
+      2
+    ),
+  },
+  wxpusher: {
+    contentType: "application/json",
+    template: JSON.stringify(
+      {
+        summary: "{{subject}}",
+        content: "### {{subject}}\n\n**{{server}}** (`{{server_id}}`)\n\n{{summary}}\n\n{{details_md}}",
+        contentType: 3,
+      },
+      null,
+      2
+    ),
+  },
+  pushplus: {
+    contentType: "application/json",
+    template: JSON.stringify(
+      {
+        title: "{{subject}}",
+        content: "### {{subject}}\n\n{{summary}}\n\n{{details_md}}",
+        template: "markdown",
+      },
+      null,
+      2
+    ),
+  },
+  slack: {
+    contentType: "application/json",
+    template: JSON.stringify(
+      {
+        text: "{{severity_emoji}} *{{subject}}*\n> {{summary}}\n{{details_md}}",
+      },
+      null,
+      2
+    ),
+  },
+  generic: {
+    contentType: "application/json",
+    template: DEFAULT_CUSTOM_WEBHOOK_TEMPLATE,
+  },
+};
 let settingsLoadPromise: Promise<void> | null = null;
 let enrollLoadPromise: Promise<void> | null = null;
 
@@ -2033,6 +2117,13 @@ function renderNotifyBindingWarning(): void {
       { key: "dingtalk", tagId: "tag-dingtalk-status", barId: "dingtalk-vault-bar", noteId: "dingtalk-vault-note", secLabel: tr("加签", "SEC") },
       { key: "discord", tagId: "tag-discord-status", barId: "discord-vault-bar", noteId: "discord-vault-note" },
       { key: "ntfy", tagId: "tag-ntfy-status", barId: "ntfy-vault-bar", noteId: "ntfy-vault-note", secLabel: "Token" },
+      {
+        key: "custom_webhook",
+        tagId: "tag-webhook-status",
+        barId: "webhook-vault-bar",
+        noteId: "webhook-vault-note",
+        secLabel: tr("请求头密钥", "Header"),
+      },
     ];
     for (const item of extraUiMap) {
       const st = b.extra_channels?.[item.key];
@@ -2077,11 +2168,32 @@ function renderNotifyBindingWarning(): void {
         noteEl.textContent = `${tr("已加密保存", "Saved")}: ${chunks.join(" · ")}${fb}`;
       }
     }
+
+    // 4. Direct SMTP vault status bar
+    const smtpVaultBar = $("smtp-vault-bar");
+    const smtpVaultNote = $("smtp-vault-note");
+    const showSmtpVault = b.smtp_pass_source === "panel" || Boolean(b.smtp_pass_decrypt_error);
+    smtpVaultBar.hidden = !showSmtpVault;
+    if (showSmtpVault) {
+      const fb = b.smtp_pass_has_env
+        ? tr("（清除后回退到 CF Secret）", " (falls back to CF Secret)")
+        : "";
+      smtpVaultNote.textContent = b.smtp_pass_decrypt_error
+        ? tr(
+            `SMTP 授权码密文失效，请重新保存或清除${fb}`,
+            `Stored SMTP password cannot be decrypted; re-save or clear${fb}`
+          )
+        : tr(
+            `已加密保存 SMTP 密码：${b.smtp_pass_hint || "已存"}${fb}`,
+            `SMTP password saved in vault: ${b.smtp_pass_hint || "saved"}${fb}`
+          );
+    }
   }
 
   // Hide AND disable From/To email fields when email channel is disabled (`none`) so native HTML5
   // constraint validation never blocks pure-IM submission on hidden email inputs.
   const isNoEmail = provider === "none";
+  const isSmtp = provider === "smtp";
   const emailAddrRow = document.getElementById("email-addr-row");
   if (emailAddrRow) {
     emailAddrRow.hidden = isNoEmail;
@@ -2089,17 +2201,33 @@ function renderNotifyBindingWarning(): void {
   ($("cfg-notify-from") as HTMLInputElement).disabled = isNoEmail;
   ($("cfg-notify-to") as HTMLInputElement).disabled = isNoEmail;
 
+  const emailTplWrap = $("email-template-wrap");
+  emailTplWrap.hidden = isNoEmail || provider === "console";
+  ($("cfg-email-template") as HTMLSelectElement).disabled = isNoEmail || provider === "console";
+
+  $("smtp-config-box").hidden = !isSmtp;
+  (["cfg-smtp-preset", "cfg-smtp-host", "cfg-smtp-port", "cfg-smtp-security", "cfg-smtp-user", "cfg-smtp-pass"] as const).forEach(
+    (id) => {
+      ($(id) as HTMLInputElement | HTMLSelectElement).disabled = !isSmtp;
+    }
+  );
+
   const weeklyEnabled = ($("cfg-weekly-digest") as HTMLInputElement).checked;
   const weeklyUpdateCheck = $("cfg-weekly-digest-updates") as HTMLInputElement;
   weeklyUpdateCheck.disabled = !weeklyEnabled || !projectMeta.update_check_enabled;
   $("wrap-weekly-digest-updates").hidden = !projectMeta.update_check_enabled;
 
   const resEnabled = ($("cfg-res-alerts-enabled") as HTMLInputElement).checked;
-  (["cfg-res-cpu-pct", "cfg-res-cpu-min", "cfg-res-disk-pct", "cfg-res-swap-pct"] as const).forEach(
-    (id) => {
-      ($(id) as HTMLInputElement).disabled = !resEnabled;
-    }
-  );
+  ([
+    "cfg-res-cpu-pct",
+    "cfg-res-cpu-min",
+    "cfg-res-disk-pct",
+    "cfg-res-swap-pct",
+    "cfg-res-tcp-inuse",
+    "cfg-res-tcp-tw",
+  ] as const).forEach((id) => {
+    ($(id) as HTMLInputElement).disabled = !resEnabled;
+  });
 
   const notifySubBadge = document.getElementById("subtab-notify-badge");
   const dirtyBadge = document.getElementById("notify-dirty-badge");
@@ -2110,6 +2238,7 @@ function renderNotifyBindingWarning(): void {
   const dingtalkEnabled = ($("cfg-notify-dingtalk") as HTMLInputElement).checked;
   const discordEnabled = ($("cfg-notify-discord") as HTMLInputElement).checked;
   const ntfyEnabled = ($("cfg-notify-ntfy") as HTMLInputElement).checked;
+  const webhookEnabled = ($("cfg-notify-webhook") as HTMLInputElement).checked;
 
   // Render live enabled-channel summary in the right sticky aside
   const asideSummary = document.getElementById("notify-active-summary");
@@ -2119,6 +2248,7 @@ function renderNotifyBindingWarning(): void {
     } else {
       const activeNames: string[] = [];
       if (provider === "cf_email") activeNames.push(tr("邮件 (CF)", "Email (CF)"));
+      else if (provider === "smtp") activeNames.push("SMTP");
       else if (provider === "resend") activeNames.push("Resend");
       else if (provider === "brevo") activeNames.push("Brevo");
       else if (provider === "console") activeNames.push(tr("仅日志", "Log only"));
@@ -2129,6 +2259,7 @@ function renderNotifyBindingWarning(): void {
       if (dingtalkEnabled) activeNames.push(tr("钉钉", "DingTalk"));
       if (discordEnabled) activeNames.push("Discord");
       if (ntfyEnabled) activeNames.push("Ntfy");
+      if (webhookEnabled) activeNames.push(tr("自定义 Webhook", "Custom Webhook"));
       asideSummary.innerHTML =
         activeNames.length > 0
           ? activeNames.map((n) => `<span class="qp-aside-chip">${esc(n)}</span>`).join("")
@@ -2151,6 +2282,7 @@ function renderNotifyBindingWarning(): void {
   const draftDingtalkUrl = ($("cfg-dingtalk-url") as HTMLInputElement).value.trim();
   const draftDiscordUrl = ($("cfg-discord-url") as HTMLInputElement).value.trim();
   const draftNtfyUrl = ($("cfg-ntfy-url") as HTMLInputElement).value.trim();
+  const draftWebhookUrl = ($("cfg-webhook-url") as HTMLInputElement).value.trim();
 
   const issues: string[] = [];
   if (
@@ -2161,12 +2293,13 @@ function renderNotifyBindingWarning(): void {
     !feishuEnabled &&
     !dingtalkEnabled &&
     !discordEnabled &&
-    !ntfyEnabled
+    !ntfyEnabled &&
+    !webhookEnabled
   ) {
     issues.push(
       tr(
-        "当前未启用任何告警通道（请至少选择一种邮件驱动，或勾选企微 / TG / Bark / 飞书 / 钉钉 / Discord / Ntfy）",
-        "no alert channel is enabled (choose an email provider or enable at least one chat/push channel)"
+        "当前未启用任何告警通道（请至少选择一种邮件驱动，或勾选任一即时通讯 / Webhook 通道）",
+        "no alert channel is enabled (choose an email provider or enable at least one chat/webhook channel)"
       )
     );
   }
@@ -2180,6 +2313,40 @@ function renderNotifyBindingWarning(): void {
             "SEND_EMAIL binding is missing on Worker (add send_email in wrangler.jsonc and redeploy)"
           )
         );
+      } else if (provider === "smtp") {
+        const draftSmtpHost = ($("cfg-smtp-host") as HTMLInputElement).value.trim().toLowerCase();
+        const draftSmtpPort = Number(($("cfg-smtp-port") as HTMLSelectElement).value || "465");
+        const draftSmtpUser = ($("cfg-smtp-user") as HTMLInputElement).value.trim();
+        const draftSmtpPass = ($("cfg-smtp-pass") as HTMLInputElement).value;
+        const hasHost = Boolean(draftSmtpHost || cachedBindings.smtp_has_env_host);
+        const hasUser = Boolean(draftSmtpUser || cachedBindings.smtp_has_env_user);
+        const hasPass = Boolean(draftSmtpPass || cachedBindings.has_smtp_pass);
+        if (!hasHost) {
+          issues.push(tr("未填写 SMTP 服务器地址", "SMTP host is empty"));
+        }
+        if (!hasUser) {
+          issues.push(tr("未填写 SMTP 用户名", "SMTP username is empty"));
+        }
+        if (!hasPass) {
+          issues.push(
+            cachedBindings.smtp_pass_decrypt_error
+              ? tr("SMTP 面板授权码密文失效，请重新填写并保存", "stored SMTP password cannot be decrypted; re-enter and save")
+              : tr("未填写 SMTP 密码/授权码", "SMTP password / app token is empty")
+          );
+        }
+        if (
+          cachedBindings.smtp_pass_source === "panel" &&
+          draftSmtpHost &&
+          (draftSmtpHost !== savedSmtpHost || draftSmtpPort !== savedSmtpPort) &&
+          !draftSmtpPass
+        ) {
+          issues.push(
+            tr(
+              "变更 SMTP 服务器或端口时，保存需同次重新填写密码/授权码",
+              "re-enter SMTP password when changing SMTP host or port"
+            )
+          );
+        }
       } else if (provider === "resend" && !cachedBindings.has_resend_key) {
         issues.push(
           tr(
@@ -2272,6 +2439,7 @@ function renderNotifyBindingWarning(): void {
     { key: "dingtalk", label: tr("钉钉", "DingTalk"), on: dingtalkEnabled, draft: draftDingtalkUrl },
     { key: "discord", label: "Discord", on: discordEnabled, draft: draftDiscordUrl },
     { key: "ntfy", label: "Ntfy", on: ntfyEnabled, draft: draftNtfyUrl },
+    { key: "custom_webhook", label: tr("自定义 Webhook", "Custom Webhook"), on: webhookEnabled, draft: draftWebhookUrl },
   ];
   for (const ec of extraChecks) {
     const st = cachedBindings?.extra_channels?.[ec.key];
@@ -2368,6 +2536,8 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
       customReportOrigin = (data.notify.customReportOrigin || "").trim().replace(/\/+$/, "");
       cachedBindings = data.bindings || null;
       savedTgApiBase = (data.notify.tgApiBase || "").trim().replace(/\/+$/, "");
+      savedSmtpHost = (data.notify.smtpHost || "").trim().toLowerCase();
+      savedSmtpPort = Number(data.notify.smtpPort || 465);
 
       // Preserve unsaved user drafts across manage sub-tab switches unless explicitly forced
       if (force || !notifyFormDirty || !notifySettingsLoaded) {
@@ -2375,6 +2545,15 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
         ($("cfg-alert-locale") as HTMLSelectElement).value =
           data.notify.alertLocale === "en" ? "en" : "zh";
         ($("cfg-notify-provider") as HTMLSelectElement).value = data.notify.provider || "console";
+        ($("cfg-email-template") as HTMLSelectElement).value =
+          data.notify.emailTemplate || "plain_standard";
+        ($("cfg-smtp-preset") as HTMLSelectElement).value = "";
+        ($("cfg-smtp-host") as HTMLInputElement).value = data.notify.smtpHost || "";
+        ($("cfg-smtp-port") as HTMLSelectElement).value = String(data.notify.smtpPort || 465);
+        ($("cfg-smtp-security") as HTMLSelectElement).value =
+          data.notify.smtpSecurity === "starttls" ? "starttls" : "tls";
+        ($("cfg-smtp-user") as HTMLInputElement).value = data.notify.smtpUser || "";
+        ($("cfg-smtp-pass") as HTMLInputElement).value = "";
         ($("cfg-notify-from") as HTMLInputElement).value = data.notify.emailFrom || "";
         ($("cfg-notify-to") as HTMLInputElement).value = data.notify.emailTo || "";
         ($("cfg-notify-wecom") as HTMLInputElement).checked = Boolean(data.notify.wecomEnabled);
@@ -2384,6 +2563,20 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
         ($("cfg-notify-dingtalk") as HTMLInputElement).checked = Boolean(data.notify.dingtalkEnabled);
         ($("cfg-notify-discord") as HTMLInputElement).checked = Boolean(data.notify.discordEnabled);
         ($("cfg-notify-ntfy") as HTMLInputElement).checked = Boolean(data.notify.ntfyEnabled);
+        ($("cfg-notify-webhook") as HTMLInputElement).checked = Boolean(
+          data.notify.customWebhookEnabled
+        );
+        ($("cfg-webhook-preset") as HTMLSelectElement).value = "";
+        ($("cfg-webhook-content-type") as HTMLSelectElement).value =
+          data.notify.customWebhookContentType === "application/x-www-form-urlencoded"
+            ? "application/x-www-form-urlencoded"
+            : "application/json";
+        ($("cfg-webhook-template") as HTMLTextAreaElement).value =
+          data.notify.customWebhookBodyTemplate || DEFAULT_CUSTOM_WEBHOOK_TEMPLATE;
+        ($("cfg-webhook-header-name") as HTMLInputElement).value =
+          data.notify.customWebhookHeaderName || "";
+        ($("cfg-webhook-url") as HTMLInputElement).value = "";
+        ($("cfg-webhook-header-value") as HTMLInputElement).value = "";
         ($("cfg-weekly-digest") as HTMLInputElement).checked = Boolean(
           data.notify.weeklyDigestEnabled
         );
@@ -2409,9 +2602,16 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
         ($("cfg-res-cpu-min") as HTMLInputElement).value = String(data.notify.cpuAlertMinutes ?? 5);
         ($("cfg-res-disk-pct") as HTMLInputElement).value = String(data.notify.diskAlertPct ?? 90);
         ($("cfg-res-swap-pct") as HTMLInputElement).value = String(data.notify.swapAlertPct ?? 85);
+        ($("cfg-res-tcp-inuse") as HTMLInputElement).value = String(
+          data.notify.tcpInuseAlertThreshold ?? 0
+        );
+        ($("cfg-res-tcp-tw") as HTMLInputElement).value = String(
+          data.notify.tcpTwAlertThreshold ?? 0
+        );
         ($("cfg-custom-report-origin") as HTMLInputElement).value =
           data.notify.customReportOrigin || "";
         [
+          "cfg-smtp-pass",
           "cfg-wecom-url",
           "cfg-tg-token",
           "cfg-bark-url",
@@ -2422,6 +2622,8 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
           "cfg-discord-url",
           "cfg-ntfy-url",
           "cfg-ntfy-token",
+          "cfg-webhook-url",
+          "cfg-webhook-header-value",
         ].forEach(resetSecretVisibility);
         notifyFormDirty = false;
         notifySettingsLoaded = true;
@@ -2439,6 +2641,13 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
             cachedBindings.tg_token_decrypt_error)
         ) {
           ($("tg-cred-details") as HTMLDetailsElement).open = true;
+        }
+        const whStatus = cachedBindings?.extra_channels?.custom_webhook;
+        if (
+          whStatus &&
+          ((data.notify.customWebhookEnabled && !whStatus.configured) || whStatus.decrypt_error)
+        ) {
+          ($("webhook-cred-details") as HTMLDetailsElement).open = true;
         }
       }
 
@@ -2665,6 +2874,8 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   notifyFormDirty = false;
   notifySettingsLoaded = false;
   savedTgApiBase = "";
+  savedSmtpHost = "";
+  savedSmtpPort = 465;
   customReportOrigin = "";
   lastOverviewFetchedAtMs = 0;
 
@@ -2683,6 +2894,9 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   [
     "passkey-password-input",
     "passkey-label-input",
+    "cfg-smtp-host",
+    "cfg-smtp-user",
+    "cfg-smtp-pass",
     "cfg-wecom-url",
     "cfg-tg-token",
     "cfg-bark-url",
@@ -2693,6 +2907,9 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
     "cfg-discord-url",
     "cfg-ntfy-url",
     "cfg-ntfy-token",
+    "cfg-webhook-url",
+    "cfg-webhook-header-name",
+    "cfg-webhook-header-value",
     "cfg-tg-chat-id",
     "cfg-tg-api-base",
     "cfg-custom-report-origin",
@@ -2701,6 +2918,7 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   });
   setPasskeyPasswordInvalid($("passkey-password-input") as HTMLInputElement, false);
   [
+    "cfg-smtp-pass",
     "cfg-wecom-url",
     "cfg-tg-token",
     "cfg-bark-url",
@@ -2711,6 +2929,8 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
     "cfg-discord-url",
     "cfg-ntfy-url",
     "cfg-ntfy-token",
+    "cfg-webhook-url",
+    "cfg-webhook-header-value",
   ].forEach(resetSecretVisibility);
   setPasskeyMsg("", "ok");
   setNotifyMsg("", "ok");
@@ -3830,6 +4050,12 @@ async function bootstrap(): Promise<void> {
     "cfg-notify-enabled",
     "cfg-alert-locale",
     "cfg-notify-provider",
+    "cfg-email-template",
+    "cfg-smtp-host",
+    "cfg-smtp-port",
+    "cfg-smtp-security",
+    "cfg-smtp-user",
+    "cfg-smtp-pass",
     "cfg-notify-from",
     "cfg-notify-to",
     "cfg-notify-wecom",
@@ -3839,6 +4065,12 @@ async function bootstrap(): Promise<void> {
     "cfg-notify-dingtalk",
     "cfg-notify-discord",
     "cfg-notify-ntfy",
+    "cfg-notify-webhook",
+    "cfg-webhook-content-type",
+    "cfg-webhook-template",
+    "cfg-webhook-header-name",
+    "cfg-webhook-header-value",
+    "cfg-webhook-url",
     "cfg-weekly-digest",
     "cfg-weekly-digest-updates",
     "cfg-wecom-url",
@@ -3858,6 +4090,8 @@ async function bootstrap(): Promise<void> {
     "cfg-res-cpu-min",
     "cfg-res-disk-pct",
     "cfg-res-swap-pct",
+    "cfg-res-tcp-inuse",
+    "cfg-res-tcp-tw",
     "cfg-custom-report-origin",
   ].forEach((id) => {
     const el = $(id);
@@ -3867,6 +4101,93 @@ async function bootstrap(): Promise<void> {
     };
     el.addEventListener("change", onDirty);
     el.addEventListener("input", onDirty);
+  });
+
+  // Switching email provider to Direct SMTP auto-selects Card HTML when currently on default plain_standard
+  $("cfg-notify-provider").addEventListener("change", () => {
+    const prov = ($("cfg-notify-provider") as HTMLSelectElement).value;
+    const tplSel = $("cfg-email-template") as HTMLSelectElement;
+    if (prov === "smtp" && tplSel.value === "plain_standard") {
+      tplSel.value = "card_html";
+    }
+    renderNotifyBindingWarning();
+  });
+
+  // Quick-fill SMTP provider presets & auto-sync port <-> encryption mode
+  $("cfg-smtp-preset").addEventListener("change", () => {
+    const presetKey = ($("cfg-smtp-preset") as HTMLSelectElement).value;
+    if (!presetKey) return;
+    const preset = SMTP_PRESETS[presetKey];
+    if (preset) {
+      ($("cfg-smtp-host") as HTMLInputElement).value = preset.host;
+      ($("cfg-smtp-port") as HTMLSelectElement).value = String(preset.port);
+      ($("cfg-smtp-security") as HTMLSelectElement).value = preset.security;
+      notifyFormDirty = true;
+      renderNotifyBindingWarning();
+    } else if (presetKey === "custom") {
+      ($("cfg-smtp-host") as HTMLInputElement).focus();
+    }
+  });
+  $("cfg-smtp-port").addEventListener("change", () => {
+    const port = Number(($("cfg-smtp-port") as HTMLSelectElement).value || "465");
+    ($("cfg-smtp-security") as HTMLSelectElement).value = port === 465 ? "tls" : "starttls";
+    renderNotifyBindingWarning();
+  });
+  $("cfg-smtp-security").addEventListener("change", () => {
+    const sec = ($("cfg-smtp-security") as HTMLSelectElement).value;
+    const portSel = $("cfg-smtp-port") as HTMLSelectElement;
+    if (sec === "tls" && portSel.value !== "465") {
+      portSel.value = "465";
+    } else if (sec === "starttls" && portSel.value === "465") {
+      portSel.value = "587";
+    }
+    renderNotifyBindingWarning();
+  });
+
+  // Quick-fill Custom Webhook template presets
+  $("cfg-webhook-preset").addEventListener("change", () => {
+    const presetKey = ($("cfg-webhook-preset") as HTMLSelectElement).value;
+    const preset = WEBHOOK_PRESETS[presetKey];
+    if (!preset) return;
+    ($("cfg-webhook-content-type") as HTMLSelectElement).value = preset.contentType;
+    ($("cfg-webhook-template") as HTMLTextAreaElement).value = preset.template;
+    notifyFormDirty = true;
+    renderNotifyBindingWarning();
+  });
+
+  // Clear panel-encrypted SMTP password
+  $("btn-clear-smtp-pass").addEventListener("click", async () => {
+    const btn = $("btn-clear-smtp-pass") as HTMLButtonElement;
+    if (btn.disabled) return;
+    const fb = cachedBindings?.smtp_pass_has_env
+      ? tr("清除后将回退使用环境变量中的 SMTP_PASS。", "It will fall back to the SMTP_PASS environment secret.")
+      : tr("清除后需重新填写授权码才能继续使用 SMTP 发送。", "You will need to re-enter an SMTP password to keep sending.");
+    if (!window.confirm(tr(`确定清除已保存的 SMTP 密码/授权码吗？\n${fb}`, `Clear saved SMTP password?\n${fb}`))) {
+      return;
+    }
+    btn.disabled = true;
+    try {
+      const resp = await fetch("/api/v1/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clearSmtpPass: true }),
+      });
+      const res = (await resp.json().catch(() => ({ ok: false }))) as SettingsResponse & { error?: string };
+      if (resp.ok && res.ok) {
+        if (res.bindings) cachedBindings = res.bindings;
+        ($("cfg-smtp-pass") as HTMLInputElement).value = "";
+        resetSecretVisibility("cfg-smtp-pass");
+        setNotifyMsg(tr("✓ 已清除 SMTP 面板凭证", "✓ SMTP password cleared"), "ok");
+        renderNotifyBindingWarning();
+        void refreshOverview();
+      } else {
+        setNotifyMsg(res.error || tr("清除失败", "Failed to clear"), "error");
+      }
+    } catch {
+      setNotifyMsg(tr("网络异常，清除失败", "Network error"), "error");
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   // Auto-open credential panel when toggling on an unconfigured IM channel
@@ -3889,6 +4210,7 @@ async function bootstrap(): Promise<void> {
       ["cfg-notify-dingtalk", "dingtalk", "dingtalk-cred-details"],
       ["cfg-notify-discord", "discord", "discord-cred-details"],
       ["cfg-notify-ntfy", "ntfy", "ntfy-cred-details"],
+      ["cfg-notify-webhook", "custom_webhook", "webhook-cred-details"],
     ] as Array<[string, ExtraVaultChannelKey, string]>
   ).forEach(([chkId, key, detailsId]) => {
     $(chkId).addEventListener("change", () => {
@@ -4029,12 +4351,26 @@ async function bootstrap(): Promise<void> {
         body: { clearNtfyTopic: true, clearNtfyToken: true },
         inputs: ["cfg-ntfy-url", "cfg-ntfy-token"],
       },
+      {
+        btnId: "btn-clear-webhook",
+        label: "自定义 Webhook",
+        key: "custom_webhook" as ExtraVaultChannelKey,
+        body: { clearCustomWebhookUrl: true, clearCustomWebhookHeaderValue: true },
+        inputs: ["cfg-webhook-url", "cfg-webhook-header-value"],
+      },
     ] as const
   ).forEach((cfg) => {
     $(cfg.btnId).addEventListener("click", async () => {
       const btn = $(cfg.btnId) as HTMLButtonElement;
       if (btn.disabled) return;
-      const label = cfg.key === "feishu" ? tr("飞书", "Feishu") : cfg.key === "dingtalk" ? tr("钉钉", "DingTalk") : cfg.label;
+      const label =
+        cfg.key === "feishu"
+          ? tr("飞书", "Feishu")
+          : cfg.key === "dingtalk"
+            ? tr("钉钉", "DingTalk")
+            : cfg.key === "custom_webhook"
+              ? tr("自定义 Webhook", "Custom Webhook")
+              : cfg.label;
       const hasEnv = cachedBindings?.extra_channels?.[cfg.key]?.has_env;
       const fb = hasEnv
         ? tr(`清除后将回退使用环境变量中的 ${label} Secret。`, `It will fall back to the ${label} environment secret.`)
@@ -4079,6 +4415,12 @@ async function bootstrap(): Promise<void> {
     saveBtn.disabled = true;
 
     const provider = ($("cfg-notify-provider") as HTMLSelectElement).value;
+    const emailTemplate = ($("cfg-email-template") as HTMLSelectElement).value;
+    const smtpHost = ($("cfg-smtp-host") as HTMLInputElement).value.trim();
+    const smtpPort = Number(($("cfg-smtp-port") as HTMLSelectElement).value || "465");
+    const smtpSecurity = ($("cfg-smtp-security") as HTMLSelectElement).value;
+    const smtpUser = ($("cfg-smtp-user") as HTMLInputElement).value.trim();
+    const smtpPass = ($("cfg-smtp-pass") as HTMLInputElement).value;
     const wecomWebhookUrl = ($("cfg-wecom-url") as HTMLInputElement).value.trim();
     const tgBotToken = ($("cfg-tg-token") as HTMLInputElement).value.trim();
     const tgChatId = ($("cfg-tg-chat-id") as HTMLInputElement).value.trim();
@@ -4091,11 +4433,14 @@ async function bootstrap(): Promise<void> {
     const discordWebhookUrl = ($("cfg-discord-url") as HTMLInputElement).value.trim();
     const ntfyTopicUrl = ($("cfg-ntfy-url") as HTMLInputElement).value.trim();
     const ntfyToken = ($("cfg-ntfy-token") as HTMLInputElement).value.trim();
+    const customWebhookUrl = ($("cfg-webhook-url") as HTMLInputElement).value.trim();
+    const customWebhookHeaderValue = ($("cfg-webhook-header-value") as HTMLInputElement).value.trim();
 
     const payload: Record<string, unknown> = {
       enabled: ($("cfg-notify-enabled") as HTMLInputElement).checked,
       alertLocale: ($("cfg-alert-locale") as HTMLSelectElement).value === "en" ? "en" : "zh",
       provider,
+      emailTemplate,
       wecomEnabled: ($("cfg-notify-wecom") as HTMLInputElement).checked,
       telegramEnabled: ($("cfg-notify-telegram") as HTMLInputElement).checked,
       barkEnabled: ($("cfg-notify-bark") as HTMLInputElement).checked,
@@ -4103,6 +4448,10 @@ async function bootstrap(): Promise<void> {
       dingtalkEnabled: ($("cfg-notify-dingtalk") as HTMLInputElement).checked,
       discordEnabled: ($("cfg-notify-discord") as HTMLInputElement).checked,
       ntfyEnabled: ($("cfg-notify-ntfy") as HTMLInputElement).checked,
+      customWebhookEnabled: ($("cfg-notify-webhook") as HTMLInputElement).checked,
+      customWebhookContentType: ($("cfg-webhook-content-type") as HTMLSelectElement).value,
+      customWebhookBodyTemplate: ($("cfg-webhook-template") as HTMLTextAreaElement).value,
+      customWebhookHeaderName: ($("cfg-webhook-header-name") as HTMLInputElement).value.trim(),
       weeklyDigestEnabled: ($("cfg-weekly-digest") as HTMLInputElement).checked,
       weeklyDigestCheckUpdates: ($("cfg-weekly-digest-updates") as HTMLInputElement).checked,
       tgChatId,
@@ -4112,11 +4461,20 @@ async function bootstrap(): Promise<void> {
       cpuAlertMinutes: Number(($("cfg-res-cpu-min") as HTMLInputElement).value),
       diskAlertPct: Number(($("cfg-res-disk-pct") as HTMLInputElement).value),
       swapAlertPct: Number(($("cfg-res-swap-pct") as HTMLInputElement).value),
+      tcpInuseAlertThreshold: Number(($("cfg-res-tcp-inuse") as HTMLInputElement).value || "0"),
+      tcpTwAlertThreshold: Number(($("cfg-res-tcp-tw") as HTMLInputElement).value || "0"),
       customReportOrigin: ($("cfg-custom-report-origin") as HTMLInputElement).value.trim(),
     };
     if (provider !== "none") {
       payload.emailFrom = ($("cfg-notify-from") as HTMLInputElement).value.trim();
       payload.emailTo = ($("cfg-notify-to") as HTMLInputElement).value.trim();
+    }
+    if (provider === "smtp") {
+      payload.smtpHost = smtpHost;
+      payload.smtpPort = smtpPort;
+      payload.smtpSecurity = smtpSecurity;
+      payload.smtpUser = smtpUser;
+      if (smtpPass) payload.smtpPass = smtpPass;
     }
     if (wecomWebhookUrl) payload.wecomWebhookUrl = wecomWebhookUrl;
     if (tgBotToken) payload.tgBotToken = tgBotToken;
@@ -4128,9 +4486,12 @@ async function bootstrap(): Promise<void> {
     if (discordWebhookUrl) payload.discordWebhookUrl = discordWebhookUrl;
     if (ntfyTopicUrl) payload.ntfyTopicUrl = ntfyTopicUrl;
     if (ntfyToken) payload.ntfyToken = ntfyToken;
+    if (customWebhookUrl) payload.customWebhookUrl = customWebhookUrl;
+    if (customWebhookHeaderValue) payload.customWebhookHeaderValue = customWebhookHeaderValue;
 
     const anyNewSecret = Boolean(
-      wecomWebhookUrl ||
+      (provider === "smtp" && smtpPass) ||
+        wecomWebhookUrl ||
         tgBotToken ||
         barkWebhookUrl ||
         feishuWebhookUrl ||
@@ -4139,7 +4500,9 @@ async function bootstrap(): Promise<void> {
         dingtalkSignSecret ||
         discordWebhookUrl ||
         ntfyTopicUrl ||
-        ntfyToken
+        ntfyToken ||
+        customWebhookUrl ||
+        customWebhookHeaderValue
     );
 
     try {
@@ -4154,9 +4517,12 @@ async function bootstrap(): Promise<void> {
       if (resp.ok && res.ok) {
         if (res.bindings) cachedBindings = res.bindings;
         savedTgApiBase = (res.notify?.tgApiBase || "").trim().replace(/\/+$/, "");
+        savedSmtpHost = (res.notify?.smtpHost || "").trim().toLowerCase();
+        savedSmtpPort = Number(res.notify?.smtpPort || 465);
         customReportOrigin = (res.notify?.customReportOrigin || "").trim().replace(/\/+$/, "");
         // Clear write-only plaintext secret drafts from DOM immediately after encrypted save
         [
+          "cfg-smtp-pass",
           "cfg-wecom-url",
           "cfg-tg-token",
           "cfg-bark-url",
@@ -4167,10 +4533,27 @@ async function bootstrap(): Promise<void> {
           "cfg-discord-url",
           "cfg-ntfy-url",
           "cfg-ntfy-token",
+          "cfg-webhook-url",
+          "cfg-webhook-header-value",
         ].forEach((inId) => {
           ($(inId) as HTMLInputElement).value = "";
           resetSecretVisibility(inId);
         });
+        ($("cfg-email-template") as HTMLSelectElement).value =
+          res.notify?.emailTemplate || "plain_standard";
+        ($("cfg-smtp-host") as HTMLInputElement).value = res.notify?.smtpHost || "";
+        ($("cfg-smtp-port") as HTMLSelectElement).value = String(res.notify?.smtpPort || 465);
+        ($("cfg-smtp-security") as HTMLSelectElement).value =
+          res.notify?.smtpSecurity === "starttls" ? "starttls" : "tls";
+        ($("cfg-smtp-user") as HTMLInputElement).value = res.notify?.smtpUser || "";
+        ($("cfg-webhook-content-type") as HTMLSelectElement).value =
+          res.notify?.customWebhookContentType === "application/x-www-form-urlencoded"
+            ? "application/x-www-form-urlencoded"
+            : "application/json";
+        ($("cfg-webhook-template") as HTMLTextAreaElement).value =
+          res.notify?.customWebhookBodyTemplate || DEFAULT_CUSTOM_WEBHOOK_TEMPLATE;
+        ($("cfg-webhook-header-name") as HTMLInputElement).value =
+          res.notify?.customWebhookHeaderName || "";
         ($("cfg-tg-chat-id") as HTMLInputElement).value = res.notify?.tgChatId || "";
         ($("cfg-tg-api-base") as HTMLInputElement).value = res.notify?.tgApiBase || "";
         ($("cfg-alert-locale") as HTMLSelectElement).value =
@@ -4188,6 +4571,12 @@ async function bootstrap(): Promise<void> {
         ($("cfg-res-cpu-min") as HTMLInputElement).value = String(res.notify?.cpuAlertMinutes ?? 5);
         ($("cfg-res-disk-pct") as HTMLInputElement).value = String(res.notify?.diskAlertPct ?? 90);
         ($("cfg-res-swap-pct") as HTMLInputElement).value = String(res.notify?.swapAlertPct ?? 85);
+        ($("cfg-res-tcp-inuse") as HTMLInputElement).value = String(
+          res.notify?.tcpInuseAlertThreshold ?? 0
+        );
+        ($("cfg-res-tcp-tw") as HTMLInputElement).value = String(
+          res.notify?.tcpTwAlertThreshold ?? 0
+        );
         ($("cfg-custom-report-origin") as HTMLInputElement).value =
           res.notify?.customReportOrigin || "";
         notifyFormDirty = false;

@@ -1,5 +1,20 @@
 import { decryptVaultSecret, readBoundedPrefixText } from "./auth";
+import {
+  normalizeSmtpSecurity,
+  sendSmtpMail,
+  validateSmtpHost,
+  validateSmtpPort,
+  validateSmtpSecurityForPort,
+  type SmtpConnectFn,
+  type SmtpSecurity,
+} from "./smtp";
 import type { Env, EventSeverity } from "./types";
+
+let testSmtpConnectOverride: SmtpConnectFn | null = null;
+
+export function setSmtpConnectForTest(fn: SmtpConnectFn | null): void {
+  testSmtpConnectOverride = fn;
+}
 
 export interface AlertMessage {
   serverId: string;
@@ -24,18 +39,50 @@ export interface NotifyResult {
   channels?: ChannelDeliveryResult[];
 }
 
-export const VALID_NOTIFY_PROVIDERS = ["cf_email", "resend", "brevo", "console", "none"] as const;
+export const VALID_NOTIFY_PROVIDERS = ["cf_email", "smtp", "resend", "brevo", "console", "none"] as const;
 export type NotifyProvider = (typeof VALID_NOTIFY_PROVIDERS)[number];
 export type AlertLocale = "zh" | "en";
+export type EmailFormatTemplate = "card_html" | "plain_standard" | "plain_compact";
+export type CustomWebhookContentType = "application/json" | "application/x-www-form-urlencoded";
+
+export const DEFAULT_CUSTOM_WEBHOOK_TEMPLATE = [
+  "{",
+  '  "title": "{{subject}}",',
+  '  "server": "{{server}}",',
+  '  "server_id": "{{server_id}}",',
+  '  "severity": "{{severity}}",',
+  '  "summary": "{{summary}}",',
+  '  "content": "{{details_md}}",',
+  '  "time": "{{time}}"',
+  "}",
+].join("\n");
 
 export function normalizeAlertLocale(raw?: unknown): AlertLocale {
   return raw === "en" ? "en" : "zh";
 }
 
+export function normalizeEmailTemplate(raw?: unknown): EmailFormatTemplate {
+  if (raw === "card_html" || raw === "plain_compact" || raw === "plain_standard") {
+    return raw;
+  }
+  return "plain_standard";
+}
+
+export function normalizeCustomWebhookContentType(raw?: unknown): CustomWebhookContentType {
+  return raw === "application/x-www-form-urlencoded"
+    ? "application/x-www-form-urlencoded"
+    : "application/json";
+}
+
 export interface RuntimeNotifySettings {
-  provider: string; // cf_email | resend | brevo | console | none
+  provider: string; // cf_email | smtp | resend | brevo | console | none
   emailFrom: string;
   emailTo: string;
+  emailTemplate: EmailFormatTemplate;
+  smtpHost: string;
+  smtpPort: number;
+  smtpSecurity: SmtpSecurity;
+  smtpUser: string;
   enabled: boolean;
   alertLocale: AlertLocale;
   wecomEnabled: boolean;
@@ -47,6 +94,10 @@ export interface RuntimeNotifySettings {
   dingtalkEnabled: boolean;
   discordEnabled: boolean;
   ntfyEnabled: boolean;
+  customWebhookEnabled: boolean;
+  customWebhookContentType: CustomWebhookContentType;
+  customWebhookBodyTemplate: string;
+  customWebhookHeaderName: string;
   weeklyDigestEnabled: boolean;
   weeklyDigestCheckUpdates: boolean;
   resourceAlertsEnabled: boolean;
@@ -54,6 +105,8 @@ export interface RuntimeNotifySettings {
   cpuAlertMinutes: number;
   diskAlertPct: number;
   swapAlertPct: number;
+  tcpInuseAlertThreshold: number;
+  tcpTwAlertThreshold: number;
   customReportOrigin: string;
 }
 
@@ -64,13 +117,21 @@ export interface StoredVaultItem {
   secretHint?: string;
 }
 
-export type ExtraVaultChannelKey = "bark" | "feishu" | "dingtalk" | "discord" | "ntfy";
+export type ExtraVaultChannelKey =
+  | "bark"
+  | "feishu"
+  | "dingtalk"
+  | "discord"
+  | "ntfy"
+  | "custom_webhook";
 
 /**
  * Internal persistence model stored in kv_meta('notify_settings').
  * Encrypted fields MUST NEVER be serialized into public API responses.
  */
 export interface StoredNotifySettings extends RuntimeNotifySettings {
+  smtpPassEnc?: string;
+  smtpPassHint?: string;
   wecomWebhookEnc?: string;
   wecomWebhookHint?: string;
   tgBotTokenEnc?: string;
@@ -94,6 +155,19 @@ export interface ResolvedExtraChannelCred {
 }
 
 export interface ResolvedNotifyCredentials {
+  smtpHost: string;
+  smtpHostSource: NotifyCredentialSource;
+  smtpHostHasEnv: boolean;
+  smtpPort: number;
+  smtpSecurity: SmtpSecurity;
+  smtpUser: string;
+  smtpUserSource: NotifyCredentialSource;
+  smtpUserHasEnv: boolean;
+  smtpPass: string;
+  smtpPassSource: NotifyCredentialSource;
+  smtpPassHint: string;
+  smtpPassHasEnv: boolean;
+  smtpPassDecryptError: boolean;
   wecomWebhookUrl: string;
   wecomSource: NotifyCredentialSource;
   wecomHint: string;
@@ -127,6 +201,14 @@ export interface ExtraChannelBindingStatus {
 
 export interface NotifyBindingsSnapshot {
   has_cf_send_email: boolean;
+  has_smtp: boolean;
+  has_smtp_pass: boolean;
+  smtp_pass_source: NotifyCredentialSource;
+  smtp_pass_hint: string;
+  smtp_pass_has_env: boolean;
+  smtp_pass_decrypt_error: boolean;
+  smtp_has_env_host: boolean;
+  smtp_has_env_user: boolean;
   has_resend_key: boolean;
   has_brevo_key: boolean;
   has_wecom: boolean;
@@ -165,6 +247,7 @@ const EXTRA_CHANNEL_KEYS: readonly ExtraVaultChannelKey[] = [
   "dingtalk",
   "discord",
   "ntfy",
+  "custom_webhook",
 ];
 
 const EXTRA_CHANNEL_LABELS: Record<ExtraVaultChannelKey, string> = {
@@ -173,6 +256,7 @@ const EXTRA_CHANNEL_LABELS: Record<ExtraVaultChannelKey, string> = {
   dingtalk: "钉钉",
   discord: "Discord",
   ntfy: "Ntfy",
+  custom_webhook: "自定义 Webhook",
 };
 
 export function sanitizeEmailHeader(input: string): string {
@@ -520,6 +604,170 @@ export function validateNtfyAccessToken(
   };
 }
 
+const FORBIDDEN_CUSTOM_WEBHOOK_HEADERS = new Set<string>([
+  "host",
+  "content-length",
+  "cookie",
+  "transfer-encoding",
+  "connection",
+  "content-type",
+  "te",
+  "upgrade",
+  "proxy-authorization",
+  "keep-alive",
+  "expect",
+]);
+
+export function validateCustomWebhookUrl(
+  raw: string
+): { ok: true; value: string; hint: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { ok: false, error: "自定义 Webhook 地址不能为空" };
+  }
+  if (trimmed.length > 512 || /[\r\n\s]/.test(trimmed)) {
+    return { ok: false, error: "自定义 Webhook 地址长度超限或包含非法空白字符" };
+  }
+  let u: URL;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "自定义 Webhook 地址不是合法的 URL" };
+  }
+  if (u.protocol !== "https:") {
+    return { ok: false, error: "自定义 Webhook 仅允许使用 https:// 协议" };
+  }
+  if (u.username || u.password || u.hash) {
+    return { ok: false, error: "自定义 Webhook URL 不允许包含认证凭据或 # 片段" };
+  }
+  if (!isAllowedPublicProxyHost(u.hostname)) {
+    return {
+      ok: false,
+      error: "自定义 Webhook 仅允许公网 HTTPS 域名（禁止 IP 字面量与内网/保留域名）",
+    };
+  }
+  const hostLower = u.hostname.toLowerCase();
+  const cleanPath = u.pathname.replace(/\/+$/, "");
+  const tail = cleanPath.length > 4 ? `...${cleanPath.slice(-4)}` : cleanPath || "/";
+  return {
+    ok: true,
+    value: trimmed,
+    hint: `${hostLower}${tail.startsWith("/") ? tail : `/${tail}`}`,
+  };
+}
+
+export function validateCustomWebhookHeaderName(
+  raw: string
+): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return { ok: true, value: "" };
+  if (!/^[A-Za-z0-9-]{1,64}$/.test(trimmed)) {
+    return {
+      ok: false,
+      error: "自定义请求头名称仅支持字母、数字与连字符（如 Authorization / X-Webhook-Token）",
+    };
+  }
+  if (FORBIDDEN_CUSTOM_WEBHOOK_HEADERS.has(trimmed.toLowerCase())) {
+    return { ok: false, error: `出于安全限制，不允许覆盖 ${trimmed} 请求头` };
+  }
+  return { ok: true, value: trimmed };
+}
+
+export function validateCustomWebhookHeaderValue(
+  raw: string
+): { ok: true; value: string; hint: string } | { ok: false; error: string } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) {
+    return { ok: false, error: "自定义请求头密钥值不能为空" };
+  }
+  if (trimmed.length > 512 || /[\r\n]/.test(trimmed)) {
+    return { ok: false, error: "自定义请求头密钥值不能包含换行符且长度不超过 512 字符" };
+  }
+  return {
+    ok: true,
+    value: trimmed,
+    hint: trimmed.length >= 8 ? `...${trimmed.slice(-4)}` : "***",
+  };
+}
+
+export function renderWebhookTemplate(
+  template: string,
+  contentType: CustomWebhookContentType,
+  msg: AlertMessage,
+  loc: AlertLocale = "zh"
+): string {
+  const iso = formatShanghaiTime(msg.occurredAtSec);
+  const emoji = severityEmoji(msg.severity);
+  const detailsText = msg.details.map((d) => `• ${d}`).join("\n");
+  const detailsMd = msg.details.map((d) => `- ${d}`).join("\n");
+  const fullSummary =
+    loc === "en"
+      ? `${msg.summary}${detailsMd ? `\n${detailsMd}` : ""}`
+      : `${msg.summary}${detailsMd ? `\n${detailsMd}` : ""}`;
+
+  const vars: Record<string, string> = {
+    severity: msg.severity,
+    severity_emoji: emoji,
+    server: msg.serverName,
+    server_id: msg.serverId,
+    subject: msg.subject,
+    summary: msg.summary,
+    details: detailsText || fullSummary,
+    details_md: detailsMd || msg.summary,
+    time: `${iso} (UTC+8)`,
+    timestamp: String(msg.occurredAtSec),
+  };
+
+  const escapeVal = (v: string): string => {
+    if (contentType === "application/x-www-form-urlencoded") {
+      return encodeURIComponent(v);
+    }
+    // JSON string-context escaping: strips surrounding quotes from JSON.stringify
+    return JSON.stringify(v).slice(1, -1);
+  };
+
+  const tpl = (template || "").trim() || DEFAULT_CUSTOM_WEBHOOK_TEMPLATE;
+  return tpl.replace(/\{\{\s*([a-z_]+)\s*\}\}/g, (match, key: string) => {
+    if (Object.prototype.hasOwnProperty.call(vars, key)) {
+      return escapeVal(vars[key]);
+    }
+    return match;
+  });
+}
+
+export function validateCustomWebhookTemplate(
+  rawTemplate: string,
+  contentType: CustomWebhookContentType
+): { ok: true; value: string } | { ok: false; error: string } {
+  const trimmed = (rawTemplate || "").trim();
+  const effective = trimmed || DEFAULT_CUSTOM_WEBHOOK_TEMPLATE;
+  if (effective.length > 4096) {
+    return { ok: false, error: "自定义 Webhook 模板正文不能超过 4096 字符" };
+  }
+  if (contentType === "application/json") {
+    const sampleMsg: AlertMessage = {
+      serverId: "test-node",
+      serverName: 'Edge "Alpha" \\ Node',
+      severity: "warn",
+      subject: '[测试] "引号" & 换行\n检测',
+      summary: "摘要测试\\反斜杠",
+      details: ['指标: CPU "95%"', "路径: C:\\logs\\app"],
+      occurredAtSec: 1797678000,
+    };
+    const rendered = renderWebhookTemplate(effective, "application/json", sampleMsg, "zh");
+    try {
+      JSON.parse(rendered);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "JSON 语法错误";
+      return {
+        ok: false,
+        error: `自定义 Webhook JSON 模板预渲染校验失败（请确认占位符放在双引号内且 JSON 语法合法）: ${reason}`,
+      };
+    }
+  }
+  return { ok: true, value: effective };
+}
+
 export const OFFICIAL_TELEGRAM_API_BASE = "https://api.telegram.org";
 
 export function redactSecrets(text: string, secrets: Array<string | undefined>): string {
@@ -619,11 +867,27 @@ function clampThreshold(raw: unknown, fallback: number, min: number, max: number
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
+function clampOptionalTcpThreshold(raw: unknown, fallback: number): number {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  const rounded = Math.round(n);
+  if (rounded <= 0) return 0;
+  return Math.max(200, Math.min(500_000, rounded));
+}
+
 export function defaultNotifySettings(env: Env): RuntimeNotifySettings {
+  const envSmtpPortRes = validateSmtpPort(env.SMTP_PORT, 465);
+  const smtpPort = envSmtpPortRes.ok ? envSmtpPortRes.value : 465;
   return {
     provider: (env.ALERT_EMAIL_PROVIDER || "console").trim(),
     emailFrom: (env.ALERT_EMAIL_FROM || "pulse@example.com").trim(),
     emailTo: (env.ALERT_EMAIL_TO || "").trim(),
+    emailTemplate: "plain_standard",
+    smtpHost: "",
+    smtpPort,
+    smtpSecurity: normalizeSmtpSecurity(env.SMTP_SECURITY, smtpPort),
+    smtpUser: "",
     enabled: true,
     alertLocale: "zh",
     wecomEnabled: hasWeComBinding(env),
@@ -635,6 +899,10 @@ export function defaultNotifySettings(env: Env): RuntimeNotifySettings {
     dingtalkEnabled: Boolean((env.DINGTALK_WEBHOOK_URL || "").trim()),
     discordEnabled: Boolean((env.DISCORD_WEBHOOK_URL || "").trim()),
     ntfyEnabled: Boolean((env.NTFY_TOPIC_URL || "").trim()),
+    customWebhookEnabled: Boolean((env.CUSTOM_WEBHOOK_URL || "").trim()),
+    customWebhookContentType: "application/json",
+    customWebhookBodyTemplate: DEFAULT_CUSTOM_WEBHOOK_TEMPLATE,
+    customWebhookHeaderName: "",
     weeklyDigestEnabled: false,
     weeklyDigestCheckUpdates: false,
     resourceAlertsEnabled: false,
@@ -642,15 +910,24 @@ export function defaultNotifySettings(env: Env): RuntimeNotifySettings {
     cpuAlertMinutes: 5,
     diskAlertPct: 90,
     swapAlertPct: 85,
+    tcpInuseAlertThreshold: 0,
+    tcpTwAlertThreshold: 0,
     customReportOrigin: "",
   };
 }
 
 export function extractPublicNotifySettings(s: StoredNotifySettings): RuntimeNotifySettings {
+  const portRes = validateSmtpPort(s.smtpPort, 465);
+  const smtpPort = portRes.ok ? portRes.value : 465;
   return {
     provider: s.provider,
     emailFrom: s.emailFrom,
     emailTo: s.emailTo,
+    emailTemplate: normalizeEmailTemplate(s.emailTemplate),
+    smtpHost: (s.smtpHost || "").trim(),
+    smtpPort,
+    smtpSecurity: normalizeSmtpSecurity(s.smtpSecurity, smtpPort),
+    smtpUser: (s.smtpUser || "").trim(),
     enabled: s.enabled,
     alertLocale: normalizeAlertLocale(s.alertLocale),
     wecomEnabled: s.wecomEnabled,
@@ -662,6 +939,13 @@ export function extractPublicNotifySettings(s: StoredNotifySettings): RuntimeNot
     dingtalkEnabled: Boolean(s.dingtalkEnabled),
     discordEnabled: Boolean(s.discordEnabled),
     ntfyEnabled: Boolean(s.ntfyEnabled),
+    customWebhookEnabled: Boolean(s.customWebhookEnabled),
+    customWebhookContentType: normalizeCustomWebhookContentType(s.customWebhookContentType),
+    customWebhookBodyTemplate:
+      typeof s.customWebhookBodyTemplate === "string" && s.customWebhookBodyTemplate.trim()
+        ? s.customWebhookBodyTemplate
+        : DEFAULT_CUSTOM_WEBHOOK_TEMPLATE,
+    customWebhookHeaderName: (s.customWebhookHeaderName || "").trim(),
     weeklyDigestEnabled: Boolean(s.weeklyDigestEnabled),
     weeklyDigestCheckUpdates: Boolean(s.weeklyDigestCheckUpdates),
     resourceAlertsEnabled: Boolean(s.resourceAlertsEnabled),
@@ -669,6 +953,8 @@ export function extractPublicNotifySettings(s: StoredNotifySettings): RuntimeNot
     cpuAlertMinutes: clampThreshold(s.cpuAlertMinutes, 5, 2, 30),
     diskAlertPct: clampThreshold(s.diskAlertPct, 90, 60, 99),
     swapAlertPct: clampThreshold(s.swapAlertPct, 85, 50, 99),
+    tcpInuseAlertThreshold: clampOptionalTcpThreshold(s.tcpInuseAlertThreshold, 0),
+    tcpTwAlertThreshold: clampOptionalTcpThreshold(s.tcpTwAlertThreshold, 0),
     customReportOrigin: s.customReportOrigin || "",
   };
 }
@@ -681,10 +967,17 @@ export function mergeStoredNotifySettings(
   if (!rawJson) return { ...defaults };
   try {
     const parsed = JSON.parse(rawJson) as Partial<StoredNotifySettings>;
+    const portRes = validateSmtpPort(parsed.smtpPort, defaults.smtpPort);
+    const smtpPort = portRes.ok ? portRes.value : defaults.smtpPort;
     const out: StoredNotifySettings = {
       provider: (parsed.provider || defaults.provider).trim(),
       emailFrom: (parsed.emailFrom || defaults.emailFrom).trim(),
       emailTo: (parsed.emailTo ?? defaults.emailTo).trim(),
+      emailTemplate: normalizeEmailTemplate(parsed.emailTemplate),
+      smtpHost: typeof parsed.smtpHost === "string" ? parsed.smtpHost.trim() : defaults.smtpHost,
+      smtpPort,
+      smtpSecurity: normalizeSmtpSecurity(parsed.smtpSecurity, smtpPort),
+      smtpUser: typeof parsed.smtpUser === "string" ? parsed.smtpUser.trim() : defaults.smtpUser,
       enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : defaults.enabled,
       alertLocale: normalizeAlertLocale(parsed.alertLocale),
       wecomEnabled:
@@ -709,6 +1002,20 @@ export function mergeStoredNotifySettings(
           : defaults.discordEnabled,
       ntfyEnabled:
         typeof parsed.ntfyEnabled === "boolean" ? parsed.ntfyEnabled : defaults.ntfyEnabled,
+      customWebhookEnabled:
+        typeof parsed.customWebhookEnabled === "boolean"
+          ? parsed.customWebhookEnabled
+          : defaults.customWebhookEnabled,
+      customWebhookContentType: normalizeCustomWebhookContentType(parsed.customWebhookContentType),
+      customWebhookBodyTemplate:
+        typeof parsed.customWebhookBodyTemplate === "string" &&
+        parsed.customWebhookBodyTemplate.trim()
+          ? parsed.customWebhookBodyTemplate.slice(0, 4096)
+          : defaults.customWebhookBodyTemplate,
+      customWebhookHeaderName:
+        typeof parsed.customWebhookHeaderName === "string"
+          ? parsed.customWebhookHeaderName.trim().slice(0, 64)
+          : "",
       weeklyDigestEnabled:
         typeof parsed.weeklyDigestEnabled === "boolean"
           ? parsed.weeklyDigestEnabled
@@ -725,9 +1032,22 @@ export function mergeStoredNotifySettings(
       cpuAlertMinutes: clampThreshold(parsed.cpuAlertMinutes, defaults.cpuAlertMinutes, 2, 30),
       diskAlertPct: clampThreshold(parsed.diskAlertPct, defaults.diskAlertPct, 60, 99),
       swapAlertPct: clampThreshold(parsed.swapAlertPct, defaults.swapAlertPct, 50, 99),
+      tcpInuseAlertThreshold: clampOptionalTcpThreshold(
+        parsed.tcpInuseAlertThreshold,
+        defaults.tcpInuseAlertThreshold
+      ),
+      tcpTwAlertThreshold: clampOptionalTcpThreshold(
+        parsed.tcpTwAlertThreshold,
+        defaults.tcpTwAlertThreshold
+      ),
       customReportOrigin:
         typeof parsed.customReportOrigin === "string" ? parsed.customReportOrigin.trim() : "",
     };
+    if (typeof parsed.smtpPassEnc === "string" && parsed.smtpPassEnc.trim()) {
+      out.smtpPassEnc = parsed.smtpPassEnc.trim();
+      out.smtpPassHint =
+        typeof parsed.smtpPassHint === "string" ? parsed.smtpPassHint.trim() : "";
+    }
     if (typeof parsed.wecomWebhookEnc === "string" && parsed.wecomWebhookEnc.trim()) {
       out.wecomWebhookEnc = parsed.wecomWebhookEnc.trim();
       out.wecomWebhookHint =
@@ -797,6 +1117,11 @@ function getEnvForExtraChannel(
         primary: (env.NTFY_TOPIC_URL || "").trim(),
         secondary: (env.NTFY_TOKEN || "").trim(),
       };
+    case "custom_webhook":
+      return {
+        primary: (env.CUSTOM_WEBHOOK_URL || "").trim(),
+        secondary: (env.CUSTOM_WEBHOOK_HEADER_VALUE || "").trim(),
+      };
   }
 }
 
@@ -807,6 +1132,8 @@ export function buildNotifyBindingsSnapshot(
   const hasWecom = Boolean(creds.wecomWebhookUrl);
   const hasTgToken = Boolean(creds.tgBotToken);
   const hasTgChatId = Boolean(creds.tgChatId);
+  const hasSmtpPass = Boolean(creds.smtpPass);
+  const hasSmtp = Boolean(creds.smtpHost && creds.smtpUser && hasSmtpPass);
   const extraSnap = {} as Record<ExtraVaultChannelKey, ExtraChannelBindingStatus>;
   for (const key of EXTRA_CHANNEL_KEYS) {
     const c = creds.extra[key];
@@ -825,6 +1152,14 @@ export function buildNotifyBindingsSnapshot(
   }
   return {
     has_cf_send_email: Boolean(env.SEND_EMAIL),
+    has_smtp: hasSmtp,
+    has_smtp_pass: hasSmtpPass,
+    smtp_pass_source: creds.smtpPassSource,
+    smtp_pass_hint: creds.smtpPassHint,
+    smtp_pass_has_env: creds.smtpPassHasEnv,
+    smtp_pass_decrypt_error: creds.smtpPassDecryptError,
+    smtp_has_env_host: creds.smtpHostHasEnv,
+    smtp_has_env_user: creds.smtpUserHasEnv,
     has_resend_key: Boolean((env.RESEND_API_KEY || "").trim()),
     has_brevo_key: Boolean((env.BREVO_API_KEY || "").trim()),
     has_wecom: hasWecom,
@@ -853,6 +1188,60 @@ export async function resolveNotifyStateFromRaw(
 ): Promise<LoadedNotifyState> {
   const stored = mergeStoredNotifySettings(env, rawJson);
   const publicSettings = extractPublicNotifySettings(stored);
+
+  // Direct SMTP resolution (strictly isolates panel host from Worker Secret SMTP_PASS to prevent exfiltration)
+  const envSmtpHost = (env.SMTP_HOST || "").trim().toLowerCase();
+  const envSmtpUser = (env.SMTP_USER || "").trim();
+  const envSmtpPass = env.SMTP_PASS || "";
+  const panelSmtpHost = (stored.smtpHost || "").trim().toLowerCase();
+  const panelSmtpUser = (stored.smtpUser || "").trim();
+
+  let smtpHost = "";
+  let smtpHostSource: NotifyCredentialSource = "none";
+  if (panelSmtpHost) {
+    smtpHost = panelSmtpHost;
+    smtpHostSource = "panel";
+  } else if (envSmtpHost) {
+    smtpHost = envSmtpHost;
+    smtpHostSource = "env";
+  }
+
+  const smtpPort = publicSettings.smtpPort;
+  const smtpSecurity = publicSettings.smtpSecurity;
+
+  let smtpUser = "";
+  let smtpUserSource: NotifyCredentialSource = "none";
+  if (panelSmtpUser) {
+    smtpUser = panelSmtpUser;
+    smtpUserSource = "panel";
+  } else if (envSmtpUser) {
+    smtpUser = envSmtpUser;
+    smtpUserSource = "env";
+  }
+
+  let smtpPass = "";
+  let smtpPassSource: NotifyCredentialSource = "none";
+  let smtpPassHint = "";
+  let smtpPassDecryptError = false;
+  const canUseEnvSmtpPass = Boolean(envSmtpPass) && (smtpHostSource === "env" || (smtpHost && smtpHost === envSmtpHost));
+
+  if (stored.smtpPassEnc) {
+    const dec = await decryptVaultSecret(env, stored.smtpPassEnc, allowDevFallback);
+    if (dec.ok && dec.value) {
+      smtpPass = dec.value;
+      smtpPassSource = "panel";
+      smtpPassHint = stored.smtpPassHint || "";
+    } else {
+      smtpPassDecryptError = true;
+      if (canUseEnvSmtpPass) {
+        smtpPass = envSmtpPass;
+        smtpPassSource = "env";
+      }
+    }
+  } else if (canUseEnvSmtpPass) {
+    smtpPass = envSmtpPass;
+    smtpPassSource = "env";
+  }
 
   const envWecom = (env.WECOM_WEBHOOK_URL || "").trim();
   const envTgToken = (env.TG_BOT_TOKEN || "").trim();
@@ -958,24 +1347,25 @@ export async function resolveNotifyStateFromRaw(
     let secondaryHint = "";
     let secondaryDecryptError = false;
 
-    // Bind secondary signing/access secret strictly to the same source tier unless primary is configured:
-    // if primary comes from panel, prefer panel secret (do not mix panel Ntfy custom host with env NTFY_TOKEN!)
+    // Bind secondary signing/access secret strictly to the same source tier for arbitrary-host channels
+    // (never pair a panel-supplied custom Ntfy/Webhook host with Worker Secret NTFY_TOKEN / CUSTOM_WEBHOOK_HEADER_VALUE!)
+    const strictTierBound = key === "ntfy" || key === "custom_webhook";
     if (item?.secretEnc) {
       const decSec = await decryptVaultSecret(env, item.secretEnc, allowDevFallback);
       if (decSec.ok && decSec.value.trim()) {
-        if (source === "panel" || key !== "ntfy") {
+        if (source === "panel" || !strictTierBound) {
           secondarySecret = decSec.value.trim();
           secondarySource = "panel";
           secondaryHint = item.secretHint || "";
         }
       } else {
         secondaryDecryptError = true;
-        if (envVals.secondary && (source === "env" || key !== "ntfy")) {
+        if (envVals.secondary && (source === "env" || !strictTierBound)) {
           secondarySecret = envVals.secondary;
           secondarySource = "env";
         }
       }
-    } else if (envVals.secondary && (source === "env" || key !== "ntfy")) {
+    } else if (envVals.secondary && (source === "env" || !strictTierBound)) {
       secondarySecret = envVals.secondary;
       secondarySource = "env";
     }
@@ -995,6 +1385,19 @@ export async function resolveNotifyStateFromRaw(
   }
 
   const credentials: ResolvedNotifyCredentials = {
+    smtpHost,
+    smtpHostSource,
+    smtpHostHasEnv: Boolean(envSmtpHost),
+    smtpPort,
+    smtpSecurity,
+    smtpUser,
+    smtpUserSource,
+    smtpUserHasEnv: Boolean(envSmtpUser),
+    smtpPass,
+    smtpPassSource,
+    smtpPassHint,
+    smtpPassHasEnv: Boolean(envSmtpPass),
+    smtpPassDecryptError,
     wecomWebhookUrl,
     wecomSource,
     wecomHint,
@@ -1055,7 +1458,8 @@ export function evaluateNotifyConfigStatus(
     cfg.feishuEnabled ||
     cfg.dingtalkEnabled ||
     cfg.discordEnabled ||
-    cfg.ntfyEnabled;
+    cfg.ntfyEnabled ||
+    cfg.customWebhookEnabled;
 
   if (!emailActive && !cfg.wecomEnabled && !cfg.telegramEnabled && !anyExtraActive) {
     return { ready: false, issue: "未启用任何告警通道" };
@@ -1064,6 +1468,21 @@ export function evaluateNotifyConfigStatus(
   const issues: string[] = [];
   if (provider === "cf_email") {
     if (!env.SEND_EMAIL) issues.push("未绑定 SEND_EMAIL");
+    if (!sanitizeEmailHeader(cfg.emailTo)) issues.push("未配置收件邮箱");
+    if (!sanitizeEmailHeader(cfg.emailFrom)) issues.push("未配置发件地址");
+  } else if (provider === "smtp") {
+    const effHost = creds ? creds.smtpHost : (cfg.smtpHost || env.SMTP_HOST || "").trim();
+    const effUser = creds ? creds.smtpUser : (cfg.smtpUser || env.SMTP_USER || "").trim();
+    const effPass = creds ? creds.smtpPass : env.SMTP_PASS || "";
+    if (!effHost) issues.push("未配置 SMTP 服务器地址");
+    if (!effUser) issues.push("未配置 SMTP 用户名");
+    if (!effPass) {
+      issues.push(
+        creds?.smtpPassDecryptError
+          ? "SMTP 面板密文已失效，请重新保存授权码"
+          : "未配置 SMTP 密码/授权码"
+      );
+    }
     if (!sanitizeEmailHeader(cfg.emailTo)) issues.push("未配置收件邮箱");
     if (!sanitizeEmailHeader(cfg.emailFrom)) issues.push("未配置发件地址");
   } else if (provider === "resend") {
@@ -1106,6 +1525,7 @@ export function evaluateNotifyConfigStatus(
     dingtalk: Boolean(cfg.dingtalkEnabled),
     discord: Boolean(cfg.discordEnabled),
     ntfy: Boolean(cfg.ntfyEnabled),
+    custom_webhook: Boolean(cfg.customWebhookEnabled),
   };
   for (const key of EXTRA_CHANNEL_KEYS) {
     if (!extraFlags[key]) continue;
@@ -1193,6 +1613,81 @@ function formatCompactAlertBody(msg: AlertMessage, loc: AlertLocale = "zh"): str
     `摘要: ${msg.summary}`,
     ...msg.details.map((d) => `• ${d}`),
   ].join("\n");
+}
+
+function escapeHtml(raw: string): string {
+  return (raw || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function formatAlertCompactText(msg: AlertMessage, loc: AlertLocale = "zh"): string {
+  const iso = formatShanghaiTime(msg.occurredAtSec);
+  const emoji = severityEmoji(msg.severity);
+  if (loc === "en") {
+    return [
+      `${emoji} ${msg.subject}`,
+      `Node: ${msg.serverName} (${msg.serverId}) | ${iso} UTC+8`,
+      `Summary: ${msg.summary}`,
+      ...msg.details.map((d) => `- ${d}`),
+    ].join("\r\n");
+  }
+  return [
+    `${emoji} ${msg.subject}`,
+    `节点: ${msg.serverName} (${msg.serverId}) | ${iso} UTC+8`,
+    `摘要: ${msg.summary}`,
+    ...msg.details.map((d) => `- ${d}`),
+  ].join("\r\n");
+}
+
+export function formatAlertHtml(msg: AlertMessage, loc: AlertLocale = "zh"): string {
+  const iso = formatShanghaiTime(msg.occurredAtSec);
+  const palette =
+    msg.severity === "critical"
+      ? { accent: "#dc2626", bg: "#fef2f2", fg: "#991b1b", label: loc === "en" ? "CRITICAL" : "严重告警" }
+      : msg.severity === "warn"
+        ? { accent: "#d97706", bg: "#fffbeb", fg: "#92400e", label: loc === "en" ? "WARNING" : "预警" }
+        : msg.severity === "ok"
+          ? { accent: "#059669", bg: "#ecfdf5", fg: "#065f46", label: loc === "en" ? "RECOVERED / OK" : "恢复 / 正常" }
+          : { accent: "#0284c7", bg: "#f0f9ff", fg: "#075985", label: loc === "en" ? "INFO" : "通知" };
+
+  const detailsRows = msg.details
+    .map(
+      (d) =>
+        `<tr><td style="padding:6px 0;font-size:13px;line-height:1.55;color:#334155;border-top:1px solid #f1f5f9;">&#8226;&nbsp;${escapeHtml(d)}</td></tr>`
+    )
+    .join("");
+
+  const lblServer = loc === "en" ? "Server" : "节点";
+  const lblTime = loc === "en" ? "Time" : "时间";
+  const lblSummary = loc === "en" ? "Summary" : "摘要";
+  const footerTxt =
+    loc === "en"
+      ? "QuietPulse Edge Monitor · Automated alert notification"
+      : "QuietPulse 边缘监控 · 自动告警通知";
+
+  return [
+    "<!doctype html>",
+    "<html><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head>",
+    "<body style=\"margin:0;padding:18px 12px;background-color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'PingFang SC','Microsoft YaHei',sans-serif;color:#0f172a;\">",
+    "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"max-width:560px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden;\">",
+    `<tr><td style="height:4px;background:${palette.accent};font-size:0;line-height:0;">&nbsp;</td></tr>`,
+    "<tr><td style=\"padding:20px 22px 16px;\">",
+    `<div style="margin-bottom:10px;"><span style="display:inline-block;padding:3px 9px;border-radius:999px;background:${palette.bg};color:${palette.fg};font-size:11px;font-weight:700;letter-spacing:0.04em;">${escapeHtml(palette.label)}</span></div>`,
+    `<h1 style="margin:0 0 14px;font-size:17px;line-height:1.4;font-weight:700;color:#0f172a;">${escapeHtml(msg.subject)}</h1>`,
+    "<table role=\"presentation\" width=\"100%\" cellpadding=\"0\" cellspacing=\"0\" style=\"background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:14px;\">",
+    `<tr><td style="padding:10px 14px;font-size:13px;line-height:1.6;color:#334155;"><div><strong style="color:#0f172a;">${lblServer}:</strong> ${escapeHtml(msg.serverName)} <span style="color:#64748b;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;">(${escapeHtml(msg.serverId)})</span></div><div><strong style="color:#0f172a;">${lblTime}:</strong> ${escapeHtml(iso)} (UTC+8)</div><div><strong style="color:#0f172a;">${lblSummary}:</strong> ${escapeHtml(msg.summary)}</div></td></tr>`,
+    "</table>",
+    detailsRows
+      ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0">${detailsRows}</table>`
+      : "",
+    "</td></tr>",
+    `<tr><td style="padding:12px 22px;background:#f8fafc;border-top:1px solid #e2e8f0;font-size:11px;color:#64748b;">${escapeHtml(footerTxt)}</td></tr>`,
+    "</table></body></html>",
+  ].join("");
 }
 
 export function formatWeComMarkdown(msg: AlertMessage, loc: AlertLocale = "zh"): string {
@@ -1322,7 +1817,8 @@ export function buildRawMimeEmail(
   from: string,
   to: string,
   subject: string,
-  bodyText: string
+  bodyText: string,
+  bodyHtml?: string
 ): string {
   const safeFrom = sanitizeEmailHeader(from);
   const safeTo = sanitizeEmailHeader(to);
@@ -1330,8 +1826,26 @@ export function buildRawMimeEmail(
   const fromDomain = safeFrom.includes("@") ? safeFrom.split("@")[1].trim() : "quietpulse.local";
   const msgId = `<${crypto.randomUUID()}@${fromDomain}>`;
   const dateHdr = new Date().toUTCString();
-  const bodyB64 = encodeBase64Utf8(bodyText).replace(/(.{76})/g, "$1\r\n");
+  const textB64 = encodeBase64Utf8(bodyText).replace(/(.{76})/g, "$1\r\n");
 
+  if (!bodyHtml) {
+    return [
+      `From: QuietPulse <${safeFrom}>`,
+      `To: <${safeTo}>`,
+      `Subject: ${encodedSubject}`,
+      `Message-ID: ${msgId}`,
+      `Date: ${dateHdr}`,
+      `MIME-Version: 1.0`,
+      `Content-Type: text/plain; charset="UTF-8"`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      textB64,
+      ``,
+    ].join("\r\n");
+  }
+
+  const boundary = `qp_alt_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  const htmlB64 = encodeBase64Utf8(bodyHtml).replace(/(.{76})/g, "$1\r\n");
   return [
     `From: QuietPulse <${safeFrom}>`,
     `To: <${safeTo}>`,
@@ -1339,10 +1853,21 @@ export function buildRawMimeEmail(
     `Message-ID: ${msgId}`,
     `Date: ${dateHdr}`,
     `MIME-Version: 1.0`,
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    ``,
+    `--${boundary}`,
     `Content-Type: text/plain; charset="UTF-8"`,
     `Content-Transfer-Encoding: base64`,
     ``,
-    bodyB64,
+    textB64,
+    ``,
+    `--${boundary}`,
+    `Content-Type: text/html; charset="UTF-8"`,
+    `Content-Transfer-Encoding: base64`,
+    ``,
+    htmlB64,
+    ``,
+    `--${boundary}--`,
     ``,
   ].join("\r\n");
 }
@@ -1350,8 +1875,10 @@ export function buildRawMimeEmail(
 async function sendPrimaryEmailAlert(
   env: Env,
   cfg: RuntimeNotifySettings,
+  creds: ResolvedNotifyCredentials,
   msg: AlertMessage,
-  bodyText: string
+  bodyText: string,
+  bodyHtml?: string
 ): Promise<ChannelDeliveryResult> {
   const provider = (cfg.provider || "").trim();
   const safeFrom = sanitizeEmailHeader(cfg.emailFrom);
@@ -1369,13 +1896,49 @@ async function sendPrimaryEmailAlert(
       if (!safeTo) {
         return { sent: false, channel: "cf_email", error: "Recipient emailTo is empty" };
       }
-      const rawMime = buildRawMimeEmail(safeFrom, safeTo, msg.subject, bodyText);
+      const rawMime = buildRawMimeEmail(safeFrom, safeTo, msg.subject, bodyText, bodyHtml);
       const mod = (await import("cloudflare:email")) as {
         EmailMessage: new (from: string, to: string, raw: string) => unknown;
       };
       const emailMsg = new mod.EmailMessage(safeFrom, safeTo, rawMime);
       await env.SEND_EMAIL.send(emailMsg);
       return { sent: true, channel: "cf_email" };
+    }
+
+    if (provider === "smtp") {
+      if (!creds.smtpHost || !creds.smtpUser || !creds.smtpPass) {
+        return {
+          sent: false,
+          channel: "smtp",
+          error: creds.smtpPassDecryptError
+            ? "SMTP 面板密码密文已失效，请重新保存授权码"
+            : "SMTP 配置不完整（请填写服务器地址、用户名与密码/授权码）",
+        };
+      }
+      if (!safeTo || !safeFrom) {
+        return { sent: false, channel: "smtp", error: "SMTP 发件地址或收件地址为空" };
+      }
+      const hostCheck = validateSmtpHost(creds.smtpHost);
+      if (!hostCheck.ok || !hostCheck.value) {
+        return { sent: false, channel: "smtp", error: hostCheck.ok ? "SMTP 服务器地址为空" : hostCheck.error };
+      }
+      const secCheck = validateSmtpSecurityForPort(creds.smtpPort, creds.smtpSecurity);
+      if (!secCheck.ok) {
+        return { sent: false, channel: "smtp", error: secCheck.error };
+      }
+      const rawMime = buildRawMimeEmail(safeFrom, safeTo, msg.subject, bodyText, bodyHtml);
+      await sendSmtpMail({
+        host: hostCheck.value,
+        port: creds.smtpPort,
+        security: creds.smtpSecurity,
+        user: creds.smtpUser,
+        pass: creds.smtpPass,
+        from: safeFrom,
+        to: safeTo,
+        rawMime,
+        connectFn: testSmtpConnectOverride ?? undefined,
+      });
+      return { sent: true, channel: "smtp" };
     }
 
     if (provider === "resend") {
@@ -1395,6 +1958,7 @@ async function sendPrimaryEmailAlert(
           to: [safeTo],
           subject: msg.subject,
           text: bodyText,
+          ...(bodyHtml ? { html: bodyHtml } : {}),
         }),
       });
       if (!resp.ok) {
@@ -1426,6 +1990,7 @@ async function sendPrimaryEmailAlert(
           to: [{ email: safeTo }],
           subject: msg.subject,
           textContent: bodyText,
+          ...(bodyHtml ? { htmlContent: bodyHtml } : {}),
         }),
       });
       if (!resp.ok) {
@@ -1454,6 +2019,8 @@ async function sendPrimaryEmailAlert(
     const safeErr = redactSecrets(err instanceof Error ? err.message : String(err), [
       env.RESEND_API_KEY,
       env.BREVO_API_KEY,
+      creds.smtpPass,
+      env.SMTP_PASS,
     ]);
     return {
       sent: false,
@@ -1995,10 +2562,82 @@ async function sendNtfyAlert(
   }
 }
 
+async function sendCustomWebhookAlert(
+  cred: ResolvedExtraChannelCred,
+  cfg: RuntimeNotifySettings,
+  msg: AlertMessage,
+  loc: AlertLocale
+): Promise<ChannelDeliveryResult> {
+  const val = validateCustomWebhookUrl(cred.primaryUrl);
+  if (!val.ok) {
+    return {
+      sent: false,
+      channel: "custom_webhook",
+      error: cred.decryptError ? "面板加密的自定义 Webhook 已失效，请重新保存" : val.error,
+    };
+  }
+
+  const secretTokens: string[] = [val.value, cred.secondarySecret];
+  try {
+    const u = new URL(val.value);
+    u.searchParams.forEach((v) => {
+      if (v.length >= 4) secretTokens.push(v);
+    });
+    const pathSegs = u.pathname.split("/").filter((s) => s.length >= 8);
+    secretTokens.push(...pathSegs);
+  } catch {
+    // ignore
+  }
+
+  const contentType = normalizeCustomWebhookContentType(cfg.customWebhookContentType);
+  const body = renderWebhookTemplate(cfg.customWebhookBodyTemplate, contentType, msg, loc);
+  const headers: Record<string, string> = {
+    "Content-Type": `${contentType}; charset=utf-8`,
+  };
+  const headerNameRes = validateCustomWebhookHeaderName(cfg.customWebhookHeaderName);
+  if (headerNameRes.ok && headerNameRes.value && cred.secondarySecret) {
+    headers[headerNameRes.value] = cred.secondarySecret;
+  }
+
+  try {
+    const resp = await fetch(val.value, {
+      method: "POST",
+      redirect: "manual",
+      signal: AbortSignal.timeout(8000),
+      headers,
+      body,
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      await resp.body?.cancel().catch(() => undefined);
+      return {
+        sent: false,
+        channel: "custom_webhook",
+        error: `HTTP ${resp.status}: 已拦截重定向（防 SSRF），请填写最终 HTTPS 回调地址`,
+      };
+    }
+    if (!resp.ok) {
+      const raw = await readBoundedPrefixText(resp, 16 * 1024);
+      return {
+        sent: false,
+        channel: "custom_webhook",
+        error: `HTTP ${resp.status}: ${redactSecrets(raw, secretTokens).slice(0, 140)}`,
+      };
+    }
+    await resp.body?.cancel().catch(() => undefined);
+    return { sent: true, channel: "custom_webhook" };
+  } catch (err) {
+    return {
+      sent: false,
+      channel: "custom_webhook",
+      error: redactSecrets(err instanceof Error ? err.message : String(err), secretTokens),
+    };
+  }
+}
+
 /**
  * Dispatches alert notifications across all enabled channels in parallel:
- * - Primary Email driver (cf_email / resend / brevo / console / none)
- * - Multi-channel IM & Push: WeCom, Telegram, Bark, Feishu/Lark, DingTalk, Discord, Ntfy
+ * - Primary Email driver (cf_email / smtp / resend / brevo / console / none)
+ * - Multi-channel IM & Push: WeCom, Telegram, Bark, Feishu/Lark, DingTalk, Discord, Ntfy, Custom Webhook
  */
 export async function dispatchAlert(
   env: Env,
@@ -2012,12 +2651,15 @@ export async function dispatchAlert(
   }
 
   const loc = normalizeAlertLocale(cfg.alertLocale);
-  const bodyText = formatAlertText(msg, loc);
+  const emailTpl = normalizeEmailTemplate(cfg.emailTemplate);
+  const bodyText =
+    emailTpl === "plain_compact" ? formatAlertCompactText(msg, loc) : formatAlertText(msg, loc);
+  const bodyHtml = emailTpl === "card_html" ? formatAlertHtml(msg, loc) : undefined;
   const provider = (cfg.provider || "").trim();
 
   const tasks: Promise<ChannelDeliveryResult>[] = [];
   if (provider !== "none") {
-    tasks.push(sendPrimaryEmailAlert(env, cfg, msg, bodyText));
+    tasks.push(sendPrimaryEmailAlert(env, cfg, state.credentials, msg, bodyText, bodyHtml));
   }
   if (cfg.wecomEnabled) {
     tasks.push(sendWeComAlert(state.credentials, msg, loc));
@@ -2040,12 +2682,15 @@ export async function dispatchAlert(
   if (cfg.ntfyEnabled) {
     tasks.push(sendNtfyAlert(state.credentials.extra.ntfy, msg, loc));
   }
+  if (cfg.customWebhookEnabled) {
+    tasks.push(sendCustomWebhookAlert(state.credentials.extra.custom_webhook, cfg, msg, loc));
+  }
 
   if (tasks.length === 0) {
     return {
       sent: false,
       channel: "none",
-      error: "未启用任何告警通道（邮件 / 企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy）",
+      error: "未启用任何告警通道（邮件 / 企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy / 自定义 Webhook）",
       channels: [],
     };
   }

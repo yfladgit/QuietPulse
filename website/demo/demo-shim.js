@@ -724,6 +724,11 @@
         provider: "cf_email",
         emailFrom: "pulse@example.com",
         emailTo: "ops@example.com",
+        emailTemplate: "card_html",
+        smtpHost: "",
+        smtpPort: 465,
+        smtpSecurity: "tls",
+        smtpUser: "",
         enabled: true,
         alertLocale: "zh",
         wecomEnabled: true,
@@ -733,6 +738,10 @@
         dingtalkEnabled: false,
         discordEnabled: false,
         ntfyEnabled: false,
+        customWebhookEnabled: false,
+        customWebhookContentType: "application/json",
+        customWebhookBodyTemplate: '{\n  "title": "{{subject}}",\n  "server": "{{server}}",\n  "severity": "{{severity}}",\n  "summary": "{{summary}}",\n  "content": "{{details_md}}",\n  "time": "{{time}}"\n}',
+        customWebhookHeaderName: "",
         weeklyDigestEnabled: true,
         weeklyDigestCheckUpdates: false,
         tgChatId: "-1001987654321",
@@ -742,10 +751,20 @@
         cpuAlertMinutes: 5,
         diskAlertPct: 90,
         swapAlertPct: 85,
+        tcpInuseAlertThreshold: 2000,
+        tcpTwAlertThreshold: 5000,
         customReportOrigin: DEMO_ORIGIN,
       },
       bindings: {
         has_cf_send_email: true,
+        has_smtp: false,
+        has_smtp_pass: false,
+        smtp_pass_source: "none",
+        smtp_pass_hint: "",
+        smtp_pass_has_env: false,
+        smtp_pass_decrypt_error: false,
+        smtp_has_env_host: false,
+        smtp_has_env_user: false,
         has_resend_key: false,
         has_brevo_key: false,
         has_wecom: true,
@@ -769,6 +788,7 @@
           dingtalk: { configured: false, source: "none", hint: "", has_env: false, decrypt_error: false, has_secret: false, secret_source: "none", secret_hint: "", secret_has_env: false, secret_decrypt_error: false },
           discord: { configured: false, source: "none", hint: "", has_env: false, decrypt_error: false, has_secret: false, secret_source: "none", secret_hint: "", secret_has_env: false, secret_decrypt_error: false },
           ntfy: { configured: false, source: "none", hint: "", has_env: false, decrypt_error: false, has_secret: false, secret_source: "none", secret_hint: "", secret_has_env: false, secret_decrypt_error: false },
+          custom_webhook: { configured: false, source: "none", hint: "", has_env: false, decrypt_error: false, has_secret: false, secret_source: "none", secret_hint: "", secret_has_env: false, secret_decrypt_error: false },
         },
       },
       cronHealth: {
@@ -1348,6 +1368,11 @@
         "provider",
         "emailFrom",
         "emailTo",
+        "emailTemplate",
+        "smtpHost",
+        "smtpPort",
+        "smtpSecurity",
+        "smtpUser",
         "wecomEnabled",
         "telegramEnabled",
         "barkEnabled",
@@ -1355,6 +1380,10 @@
         "dingtalkEnabled",
         "discordEnabled",
         "ntfyEnabled",
+        "customWebhookEnabled",
+        "customWebhookContentType",
+        "customWebhookBodyTemplate",
+        "customWebhookHeaderName",
         "weeklyDigestEnabled",
         "weeklyDigestCheckUpdates",
         "tgChatId",
@@ -1364,17 +1393,31 @@
         "cpuAlertMinutes",
         "diskAlertPct",
         "swapAlertPct",
+        "tcpInuseAlertThreshold",
+        "tcpTwAlertThreshold",
         "customReportOrigin",
       ];
       copyKeys.forEach((k) => {
         if (body[k] !== undefined) state.notify[k] = body[k];
       });
+      if (body.clearSmtpPass) {
+        state.bindings.has_smtp_pass = false;
+        state.bindings.has_smtp = false;
+        state.bindings.smtp_pass_source = "none";
+        state.bindings.smtp_pass_hint = "";
+      } else if (typeof body.smtpPass === "string" && body.smtpPass) {
+        state.bindings.has_smtp_pass = true;
+        state.bindings.has_smtp = Boolean(state.notify.smtpHost && state.notify.smtpUser);
+        state.bindings.smtp_pass_source = "panel";
+        state.bindings.smtp_pass_hint = body.smtpPass.length >= 8 ? `...${body.smtpPass.slice(-4)}` : "***";
+      }
       const extraClearMap = [
         ["clearBarkWebhook", "bark"],
         ["clearFeishuWebhook", "feishu"],
         ["clearDingtalkWebhook", "dingtalk"],
         ["clearDiscordWebhook", "discord"],
         ["clearNtfyTopic", "ntfy"],
+        ["clearCustomWebhookUrl", "custom_webhook"],
       ];
       extraClearMap.forEach(([flag, key]) => {
         if (body[flag] && state.bindings.extra_channels?.[key]) {
@@ -1395,6 +1438,7 @@
         ["dingtalkWebhookUrl", "dingtalk", "dingtalkSignSecret"],
         ["discordWebhookUrl", "discord", null],
         ["ntfyTopicUrl", "ntfy", "ntfyToken"],
+        ["customWebhookUrl", "custom_webhook", "customWebhookHeaderValue"],
       ];
       extraSetMap.forEach(([uField, key, sField]) => {
         if (typeof body[uField] === "string" && body[uField].trim()) {
@@ -1440,6 +1484,9 @@
           channels.push(k);
         }
       });
+      if (state.notify.customWebhookEnabled && state.bindings.extra_channels?.custom_webhook?.configured) {
+        channels.push("custom_webhook");
+      }
       const chStr = channels.length ? channels.join("+") : "console";
       state.events.unshift({
         id: state.nextEventId++,
@@ -1524,9 +1571,18 @@
           provider: n.provider,
           emailFrom: n.emailFrom,
           emailTo: n.emailTo,
+          emailTemplate: n.emailTemplate,
+          smtpHost: n.smtpHost,
+          smtpPort: n.smtpPort,
+          smtpSecurity: n.smtpSecurity,
+          smtpUser: n.smtpUser,
           wecomEnabled: n.wecomEnabled,
           telegramEnabled: n.telegramEnabled,
           tgChatId: n.tgChatId,
+          customWebhookEnabled: n.customWebhookEnabled,
+          customWebhookContentType: n.customWebhookContentType,
+          customWebhookBodyTemplate: n.customWebhookBodyTemplate,
+          customWebhookHeaderName: n.customWebhookHeaderName,
           weeklyDigestEnabled: n.weeklyDigestEnabled,
           weeklyDigestCheckUpdates: n.weeklyDigestCheckUpdates,
           resourceAlertsEnabled: n.resourceAlertsEnabled,
@@ -1534,6 +1590,8 @@
           cpuAlertMinutes: n.cpuAlertMinutes,
           diskAlertPct: n.diskAlertPct,
           swapAlertPct: n.swapAlertPct,
+          tcpInuseAlertThreshold: n.tcpInuseAlertThreshold,
+          tcpTwAlertThreshold: n.tcpTwAlertThreshold,
           customReportOrigin: n.customReportOrigin,
         },
       });

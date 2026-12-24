@@ -19,6 +19,7 @@ await build({
     resolve(root, "src/auth.ts"),
     resolve(root, "src/passkey.ts"),
     resolve(root, "src/notify.ts"),
+    resolve(root, "src/smtp.ts"),
     resolve(root, "src/enroll.ts"),
     resolve(root, "src/api.ts"),
     resolve(root, "src/ingest.ts"),
@@ -34,7 +35,7 @@ await build({
   format: "esm",
   platform: "node",
   target: ["node22"],
-  external: ["cloudflare:email"],
+  external: ["cloudflare:email", "cloudflare:sockets"],
 });
 
 const workerEntry = (await import(pathToFileURL(join(tmp, "src/index.js")).href)).default;
@@ -42,6 +43,7 @@ const billing = await import(pathToFileURL(join(tmp, "src/billing.js")).href);
 const auth = await import(pathToFileURL(join(tmp, "src/auth.js")).href);
 const passkey = await import(pathToFileURL(join(tmp, "src/passkey.js")).href);
 const notify = await import(pathToFileURL(join(tmp, "src/notify.js")).href);
+const smtp = await import(pathToFileURL(join(tmp, "src/smtp.js")).href);
 const enroll = await import(pathToFileURL(join(tmp, "src/enroll.js")).href);
 const api = await import(pathToFileURL(join(tmp, "src/api.js")).href);
 const ingest = await import(pathToFileURL(join(tmp, "src/ingest.js")).href);
@@ -5272,6 +5274,518 @@ test("v1.5.0 M2: rolling N-day billing cycle, remaining value FinOps, auto-renew
   assert.equal(legacyRow.billing_anchor_date, "");
   assert.equal(legacyRow.auto_renew, 0);
   assert.equal(legacyRow.auto_renew_months, 1);
+});
+
+test("v1.5.0 M3: TCP sustained alerts, Custom Template Webhook escaping/SSRF, Direct SMTP mock sockets, and 3 email templates", async () => {
+  // 1. Sustained TCP alerts (bits 8 & 16): 0 extra D1 reads on low-TCP healthy ticks, 3-tick trigger & <=80% recovery
+  const queryLog = [];
+  const db = createTestD1(queryLog);
+  const env = {
+    DB: db,
+    SESSION_SECRET: "m3-test-vault-master-secret-987654321",
+    ADMIN_PASSWORD: "m3-admin-password",
+    ALERT_EMAIL_PROVIDER: "console",
+  };
+
+  const setTcpResp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        provider: "console",
+        resourceAlertsEnabled: true,
+        tcpInuseAlertThreshold: 1000,
+        tcpTwAlertThreshold: 2000,
+      }),
+    }),
+    env
+  );
+  assert.equal(setTcpResp.status, 200);
+
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({ name: "TCP-Guard-Node", region_code: "JP" }),
+      }),
+      env
+    )
+  ).json();
+
+  const baseTs = Math.floor(Date.now() / 1000) - 360;
+  const sendTcpTick = async (offsetSec, tcpInuse, tcpTw) => {
+    const resp = await ingest.handleAgentReport(
+      new Request("https://pulse.example.com/api/v1/report", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cr.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          samples: [
+            {
+              ts: baseTs + offsetSec,
+              boot_id: "boot-tcp-1",
+              uptime_sec: 1000 + offsetSec,
+              cpu_pct: 10,
+              load_1: 0.2,
+              mem_used_bytes: 200,
+              mem_total_bytes: 1000,
+              disk_used_bytes: 200,
+              disk_total_bytes: 1000,
+              rx_total_bytes: 1000 + offsetSec * 10,
+              tx_total_bytes: 1000 + offsetSec * 10,
+              tcp_inuse: tcpInuse,
+              tcp_tw: tcpTw,
+              tcp_orphan: 2,
+              nic: "eth0",
+            },
+          ],
+        }),
+      }),
+      env
+    );
+    assert.equal(resp.status, 200);
+  };
+
+  // Baseline healthy low-TCP tick must NOT query kv_meta('notify_settings')
+  queryLog.length = 0;
+  await sendTcpTick(0, 45, 12);
+  assert.equal(
+    queryLog.some((q) => q.includes("kv_meta")),
+    false,
+    "healthy low-TCP tick must incur 0 kv_meta D1 reads"
+  );
+
+  // 2 high tcp_inuse ticks -> streak=2, mask still 0
+  await sendTcpTick(60, 1200, 50);
+  await sendTcpTick(120, 1250, 60);
+  let srvState = await db
+    .prepare("SELECT tcp_high_streak, resource_alert_mask FROM servers WHERE id = ?")
+    .bind(cr.id)
+    .first();
+  assert.equal(srvState.tcp_high_streak, 2);
+  assert.equal(srvState.resource_alert_mask, 0);
+
+  // 3rd consecutive high tick -> bit 8 triggered!
+  await sendTcpTick(180, 1300, 70);
+  srvState = await db
+    .prepare("SELECT tcp_high_streak, resource_alert_mask FROM servers WHERE id = ?")
+    .bind(cr.id)
+    .first();
+  assert.equal(srvState.tcp_high_streak, 3);
+  assert.equal(srvState.resource_alert_mask, 8);
+  assert.ok(webFormat.describeResourceAlertMask(8).length === 1);
+
+  // Drop to <= 80% of 1000 (750) -> bit 8 cleared & recovery logged
+  await sendTcpTick(240, 750, 40);
+  srvState = await db
+    .prepare("SELECT tcp_high_streak, resource_alert_mask FROM servers WHERE id = ?")
+    .bind(cr.id)
+    .first();
+  assert.equal(srvState.resource_alert_mask, 0);
+  assert.equal(srvState.tcp_high_streak, 0);
+
+  // 3 consecutive high tcp_tw ticks -> bit 16 triggered, then recovers <= 1600
+  await sendTcpTick(270, 80, 2100);
+  await sendTcpTick(300, 80, 2200);
+  await sendTcpTick(330, 80, 2300);
+  srvState = await db
+    .prepare("SELECT resource_alert_mask FROM servers WHERE id = ?")
+    .bind(cr.id)
+    .first();
+  assert.equal(srvState.resource_alert_mask, 16);
+  assert.ok(webFormat.describeResourceAlertMask(16).length === 1);
+
+  await sendTcpTick(360, 80, 1500);
+  srvState = await db
+    .prepare("SELECT resource_alert_mask FROM servers WHERE id = ?")
+    .bind(cr.id)
+    .first();
+  assert.equal(srvState.resource_alert_mask, 0);
+
+  // 2. Custom Template Webhook: validation, JSON/form context-aware escaping, SSRF/redirect defense & anti-exfiltration
+  const badUrlResp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({ customWebhookUrl: "http://hooks.example.com/notify" }),
+    }),
+    env
+  );
+  assert.equal(badUrlResp.status, 400);
+
+  const badIpResp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({ customWebhookUrl: "https://127.0.0.1/hook" }),
+    }),
+    env
+  );
+  assert.equal(badIpResp.status, 400);
+
+  const badHeaderResp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({ customWebhookHeaderName: "Host" }),
+    }),
+    env
+  );
+  assert.equal(badHeaderResp.status, 400);
+
+  const badJsonTplResp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        customWebhookContentType: "application/json",
+        customWebhookBodyTemplate: '{"broken": {{subject}}',
+      }),
+    }),
+    env
+  );
+  assert.equal(badJsonTplResp.status, 400);
+
+  // Context-aware JSON injection resistance
+  const evilMsg = {
+    serverId: "evil-1",
+    serverName: 'Node","injected":true,"x":"line1\nline2\\end',
+    severity: "critical",
+    subject: 'Alert "quoted" & param=1',
+    summary: "Summary&extra=hacked",
+    details: ['CPU "99%"', "Path C:\\temp"],
+    occurredAtSec: 1797678000,
+  };
+  const renderedJson = notify.renderWebhookTemplate(
+    '{"server":"{{server}}","subject":"{{subject}}","details":"{{details}}"}',
+    "application/json",
+    evilMsg,
+    "en"
+  );
+  const parsedRendered = JSON.parse(renderedJson);
+  assert.equal(parsedRendered.server, evilMsg.serverName);
+  assert.equal(Object.prototype.hasOwnProperty.call(parsedRendered, "injected"), false);
+
+  // Context-aware form-urlencoded injection resistance
+  const renderedForm = notify.renderWebhookTemplate(
+    "title={{subject}}&desp={{summary}}",
+    "application/x-www-form-urlencoded",
+    evilMsg,
+    "zh"
+  );
+  const formParams = new URLSearchParams(renderedForm);
+  assert.equal(formParams.get("title"), evilMsg.subject);
+  assert.equal(formParams.get("desp"), evilMsg.summary);
+  assert.equal(formParams.get("extra"), null);
+
+  // Save valid Custom Webhook + encrypted Header secret
+  const saveWhResp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        provider: "none",
+        customWebhookEnabled: true,
+        customWebhookUrl: "https://hooks.example.com/v1/alert?token=wh_secret_9988",
+        customWebhookContentType: "application/json",
+        customWebhookBodyTemplate: '{"title":"{{subject}}","node":"{{server}}"}',
+        customWebhookHeaderName: "X-Webhook-Token",
+        customWebhookHeaderValue: "Bearer hdr_secret_4455",
+      }),
+    }),
+    env
+  );
+  assert.equal(saveWhResp.status, 200);
+
+  // Anti-exfiltration: changing webhook URL without re-entering saved header secret MUST fail (400)
+  const hijackWhResp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({ customWebhookUrl: "https://attacker.example.com/steal" }),
+    }),
+    env
+  );
+  assert.equal(hijackWhResp.status, 400);
+
+  // Dispatch Custom Webhook: 302 redirect rejected; 200 succeeds with custom header & escaped JSON
+  const origFetch = globalThis.fetch;
+  let capturedWhReq = null;
+  try {
+    globalThis.fetch = async (url, init) => {
+      capturedWhReq = { url: String(url), init };
+      return new Response("", { status: 302, headers: { Location: "https://internal.local/" } });
+    };
+    const redirRes = await notify.dispatchAlert(env, evilMsg, true);
+    assert.equal(redirRes.sent, false);
+    assert.match(redirRes.error || "", /302/);
+
+    globalThis.fetch = async (url, init) => {
+      capturedWhReq = { url: String(url), init };
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const okWhRes = await notify.dispatchAlert(env, evilMsg, true);
+    assert.equal(okWhRes.sent, true);
+    assert.equal(okWhRes.channel, "custom_webhook");
+    assert.equal(capturedWhReq.init.redirect, "manual");
+    assert.equal(capturedWhReq.init.headers["X-Webhook-Token"], "Bearer hdr_secret_4455");
+    assert.equal(JSON.parse(capturedWhReq.init.body).node, evilMsg.serverName);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 3. Direct SMTP over Mock Sockets: port 25 rejection, anti-exfiltration, 465 implicit TLS + HTML card, 587 STARTTLS + AUTH LOGIN + dot-stuffing
+  const port25Resp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({ provider: "smtp", smtpHost: "smtp.qq.com", smtpPort: 25 }),
+    }),
+    env
+  );
+  assert.equal(port25Resp.status, 400);
+
+  const mismatchSecResp = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        provider: "smtp",
+        smtpHost: "smtp.qq.com",
+        smtpPort: 465,
+        smtpSecurity: "starttls",
+      }),
+    }),
+    env
+  );
+  assert.equal(mismatchSecResp.status, 400);
+
+  // Helper to create an interactive Mock Cloudflare Socket
+  function createMockSmtpConnect(handler) {
+    const trace = {
+      connectOpts: null,
+      startTlsCalled: false,
+      commands: [],
+      dataBody: "",
+    };
+    const connectFn = (addr, opts) => {
+      trace.connectOpts = { addr, opts };
+      let inData = false;
+      let dataBuf = "";
+      let isTls = opts.secureTransport === "on";
+      let readCtrl = null;
+
+      const makeStreamPair = () => {
+        const readable = new ReadableStream({
+          start(controller) {
+            readCtrl = controller;
+          },
+        });
+        let lineBuf = "";
+        const writable = new WritableStream({
+          write(chunk) {
+            const text = new TextDecoder().decode(chunk);
+            if (inData) {
+              dataBuf += text;
+              if (dataBuf.endsWith("\r\n.\r\n")) {
+                trace.dataBody = dataBuf;
+                inData = false;
+                dataBuf = "";
+                const reply = handler("DATA_END", { isTls });
+                if (reply) readCtrl.enqueue(new TextEncoder().encode(`${reply}\r\n`));
+              }
+              return;
+            }
+            lineBuf += text;
+            while (lineBuf.includes("\r\n")) {
+              const idx = lineBuf.indexOf("\r\n");
+              const line = lineBuf.slice(0, idx);
+              lineBuf = lineBuf.slice(idx + 2);
+              trace.commands.push({ line, isTls });
+              if (line.toUpperCase() === "DATA") {
+                inData = true;
+              }
+              const reply = handler(line, { isTls });
+              if (reply) readCtrl.enqueue(new TextEncoder().encode(`${reply}\r\n`));
+            }
+          },
+        });
+        return { readable, writable };
+      };
+
+      let pair = makeStreamPair();
+      // Emit initial 220 greeting
+      readCtrl.enqueue(new TextEncoder().encode("220 mock.smtp.test ESMTP Ready\r\n"));
+
+      const sock = {
+        get readable() {
+          return pair.readable;
+        },
+        get writable() {
+          return pair.writable;
+        },
+        async close() {
+          try {
+            readCtrl?.close();
+          } catch {
+            // ignore
+          }
+        },
+        startTls() {
+          if (pair.readable.locked || pair.writable.locked) {
+            throw new Error("Stream locks were NOT released before startTls()!");
+          }
+          trace.startTlsCalled = true;
+          isTls = true;
+          pair = makeStreamPair();
+          return sock;
+        },
+      };
+      return sock;
+    };
+    return { connectFn, trace };
+  }
+
+  // Save SMTP 465 SSL/TLS + card_html
+  const saveSmtp465 = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        provider: "smtp",
+        emailFrom: "alerts@example.com",
+        emailTo: "ops@example.com",
+        emailTemplate: "card_html",
+        customWebhookEnabled: false,
+        smtpHost: "smtp.qq.com",
+        smtpPort: 465,
+        smtpSecurity: "tls",
+        smtpUser: "alerts@example.com",
+        smtpPass: "qq_auth_code_998877",
+      }),
+    }),
+    env
+  );
+  assert.equal(saveSmtp465.status, 200);
+
+  // Anti-exfiltration: changing SMTP host without re-entering password MUST fail (400)
+  const hijackSmtpHost = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({ smtpHost: "evil.example.com" }),
+    }),
+    env
+  );
+  assert.equal(hijackSmtpHost.status, 400);
+
+  // Backup export must NOT leak SMTP password or Custom Webhook URL/header secrets
+  const bkp = await (await api.handleBackupExport(env)).json();
+  const bkpStr = JSON.stringify(bkp);
+  assert.equal(bkpStr.includes("qq_auth_code_998877"), false);
+  assert.equal(bkpStr.includes("wh_secret_9988"), false);
+  assert.equal(bkpStr.includes("hdr_secret_4455"), false);
+  assert.equal(bkp.notify.emailTemplate, "card_html");
+  assert.equal(bkp.notify.smtpHost, "smtp.qq.com");
+
+  // Dispatch via 465 TLS mock socket with card_html multipart/alternative
+  const mock465 = createMockSmtpConnect((line) => {
+    if (line === "DATA_END") return "250 2.0.0 Queued";
+    if (line.startsWith("EHLO ")) return "250-smtp.qq.com\r\n250 AUTH PLAIN LOGIN";
+    if (line.startsWith("AUTH PLAIN ")) return "235 2.7.0 Auth OK";
+    if (line.startsWith("MAIL FROM:")) return "250 2.1.0 OK";
+    if (line.startsWith("RCPT TO:")) return "250 2.1.5 OK";
+    if (line === "DATA") return "354 End data with <CR><LF>.<CR><LF>";
+    if (line === "QUIT") return "221 Bye";
+    return "500 Unknown";
+  });
+  notify.setSmtpConnectForTest(mock465.connectFn);
+  try {
+    const smtpRes = await notify.dispatchAlert(
+      env,
+      {
+        serverId: "edge-01",
+        serverName: "<script>alert(1)</script> Node",
+        severity: "critical",
+        subject: "[离线告警] Edge-01 离线",
+        summary: "连续 3 分钟未收到心跳",
+        details: ["最后在线: 12:00"],
+        occurredAtSec: 1797678000,
+      },
+      true
+    );
+    assert.equal(smtpRes.sent, true);
+    assert.equal(smtpRes.channel, "smtp");
+    assert.equal(mock465.trace.connectOpts.opts.secureTransport, "on");
+    assert.equal(mock465.trace.connectOpts.addr.port, 465);
+    assert.match(mock465.trace.dataBody, /multipart\/alternative/);
+    assert.match(mock465.trace.dataBody, /text\/plain; charset="UTF-8"/);
+    assert.match(mock465.trace.dataBody, /text\/html; charset="UTF-8"/);
+    // Verify HTML card escapes <script>
+    const htmlCard = notify.formatAlertHtml(
+      {
+        serverId: "edge-01",
+        serverName: "<script>alert(1)</script>",
+        severity: "critical",
+        subject: "Test",
+        summary: "Summary",
+        details: [],
+        occurredAtSec: 1797678000,
+      },
+      "zh"
+    );
+    assert.equal(htmlCard.includes("<script>"), false);
+    assert.equal(htmlCard.includes("&lt;script&gt;"), true);
+  } finally {
+    notify.setSmtpConnectForTest(null);
+  }
+
+  // Test 587 STARTTLS + lock release + second EHLO + AUTH LOGIN fallback + RFC 5321 dot-stuffing + CRLF sanitize
+  let loginStep = 0;
+  const mock587 = createMockSmtpConnect((line, ctx) => {
+    if (line === "DATA_END") return "250 OK";
+    if (line.startsWith("EHLO ")) {
+      return ctx.isTls
+        ? "250-smtp.office365.com\r\n250 AUTH LOGIN"
+        : "250-smtp.office365.com\r\n250 STARTTLS";
+    }
+    if (line === "STARTTLS") return "220 Ready to start TLS";
+    if (line === "AUTH LOGIN") {
+      loginStep = 1;
+      return "334 VXNlcm5hbWU6";
+    }
+    if (loginStep === 1) {
+      loginStep = 2;
+      return "334 UGFzc3dvcmQ6";
+    }
+    if (loginStep === 2) {
+      loginStep = 3;
+      return "235 Auth succeeded";
+    }
+    if (line.startsWith("MAIL FROM:")) return "250 OK";
+    if (line.startsWith("RCPT TO:")) return "250 OK";
+    if (line === "DATA") return "354 Start mail input";
+    if (line === "QUIT") return "221 Bye";
+    return "500 Unknown";
+  });
+
+  await smtp.sendSmtpMail({
+    host: "smtp.office365.com",
+    port: 587,
+    security: "starttls",
+    user: "alerts@outlook.com",
+    pass: "outlook_app_pass_1234",
+    from: "alerts@outlook.com\r\nRCPT TO:<evil@attacker.com>",
+    to: "ops@example.com",
+    rawMime: "Subject: DotTest\r\n\r\n.leading-dot-line\r\nnormal-line",
+    connectFn: mock587.connectFn,
+  });
+  assert.equal(mock587.trace.connectOpts.opts.secureTransport, "starttls");
+  assert.equal(mock587.trace.startTlsCalled, true);
+  const ehloCmds = mock587.trace.commands.filter((c) => c.line.startsWith("EHLO "));
+  assert.equal(ehloCmds.length, 2);
+  assert.equal(ehloCmds[0].isTls, false);
+  assert.equal(ehloCmds[1].isTls, true);
+  assert.ok(mock587.trace.commands.some((c) => c.line === "AUTH LOGIN" && c.isTls));
+  // CRLF injection stripped from MAIL FROM
+  const mailFromCmd = mock587.trace.commands.find((c) => c.line.startsWith("MAIL FROM:"));
+  assert.equal(mailFromCmd.line.includes("\r"), false);
+  assert.equal(mailFromCmd.line.includes("\n"), false);
+  // RFC 5321 dot-stuffing doubled leading "." line
+  assert.ok(mock587.trace.dataBody.includes("\r\n..leading-dot-line\r\n"));
+
+  // Compact email template formatting check
+  const compactText = notify.formatAlertCompactText(evilMsg, "en");
+  assert.ok(compactText.includes("Node: "));
+  assert.ok(compactText.includes("\r\n"));
 });
 
 

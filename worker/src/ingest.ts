@@ -28,6 +28,9 @@ const SPARKLINE_MAX_POINTS = 28;
 const RES_ALERT_CPU_BIT = 1;
 const RES_ALERT_DISK_BIT = 2;
 const RES_ALERT_SWAP_BIT = 4;
+const RES_ALERT_TCP_INUSE_BIT = 8;
+const RES_ALERT_TCP_TW_BIT = 16;
+const TCP_ALERT_REQUIRED_TICKS = 3;
 const MIN_SWAP_BYTES_FOR_ALERT = 128 * 1024 * 1024;
 const CLOCK_SKEW_ALIGN_THRESHOLD_SEC = 300; // Only shift timestamps when host clock deviates >5m from UTC
 
@@ -614,6 +617,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       : Math.max(0, Math.floor(server.tcp_orphan || 0));
 
   let nextCpuHighStreak = Math.max(0, Math.floor(server.cpu_high_streak || 0));
+  let nextTcpHighStreak = Math.max(0, Math.floor(server.tcp_high_streak || 0));
   const curResourceMask = Math.max(0, Math.floor(server.resource_alert_mask || 0));
 
   interface PendingResourceAlert {
@@ -633,8 +637,11 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     latestRaw.cpuPct >= 50 ||
     latestRaw.diskPct >= 60 ||
     (latestSwapTotal >= MIN_SWAP_BYTES_FOR_ALERT && latestRaw.swapPct >= 50) ||
+    latestTcpInuse >= 200 ||
+    latestTcpTw >= 200 ||
     curResourceMask !== 0 ||
-    nextCpuHighStreak > 0;
+    nextCpuHighStreak > 0 ||
+    nextTcpHighStreak > 0;
 
   if (needsResourceCheck) {
     const notifyCfg = await loadRuntimeNotifySettings(env);
@@ -835,8 +842,151 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
             : [`物理内存: ${latestRaw.memPct}%`, `Swap 占用: ${latestRaw.swapPct}%`],
         });
       }
+
+      // 4. Sustained TCP connection storm / TIME_WAIT exhaustion alerts (bits 8 & 16)
+      const tcpInuseThresh = Math.max(0, Math.floor(notifyCfg.tcpInuseAlertThreshold || 0));
+      const tcpTwThresh = Math.max(0, Math.floor(notifyCfg.tcpTwAlertThreshold || 0));
+      const tcpInuseActive = (curResourceMask & RES_ALERT_TCP_INUSE_BIT) !== 0;
+      const tcpTwActive = (curResourceMask & RES_ALERT_TCP_TW_BIT) !== 0;
+
+      if (tcpInuseThresh > 0 || tcpTwThresh > 0) {
+        for (const pt of fresh) {
+          const ptInuse =
+            pt.tcp_inuse !== undefined && Number.isFinite(pt.tcp_inuse) && pt.tcp_inuse >= 0
+              ? Math.floor(pt.tcp_inuse)
+              : latestTcpInuse;
+          const ptTw =
+            pt.tcp_tw !== undefined && Number.isFinite(pt.tcp_tw) && pt.tcp_tw >= 0
+              ? Math.floor(pt.tcp_tw)
+              : latestTcpTw;
+          const hitInuse = tcpInuseThresh > 0 && ptInuse >= tcpInuseThresh;
+          const hitTw = tcpTwThresh > 0 && ptTw >= tcpTwThresh;
+          if (hitInuse || hitTw) {
+            nextTcpHighStreak = Math.min(1000, nextTcpHighStreak + 1);
+          } else {
+            const belowInuse = tcpInuseThresh === 0 || ptInuse <= Math.floor(tcpInuseThresh * 0.85);
+            const belowTw = tcpTwThresh === 0 || ptTw <= Math.floor(tcpTwThresh * 0.85);
+            if (belowInuse && belowTw) {
+              nextTcpHighStreak = 0;
+            }
+          }
+        }
+      } else {
+        nextTcpHighStreak = 0;
+      }
+
+      if (
+        tcpInuseThresh > 0 &&
+        !tcpInuseActive &&
+        latestTcpInuse >= tcpInuseThresh &&
+        nextTcpHighStreak >= TCP_ALERT_REQUIRED_TICKS &&
+        !isMuted &&
+        !inRetryCooldown
+      ) {
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_TCP_INUSE_BIT,
+          isRecovery: false,
+          severity: "warn",
+          subject: isEn
+            ? `[High TCP Active] ${server.name} active connections reached ${latestTcpInuse}`
+            : `[TCP 活跃连接过高] ${server.name} 活跃连接达 ${latestTcpInuse}`,
+          summary: isEn
+            ? `Active TCP connections exceeded ${tcpInuseThresh} for ${nextTcpHighStreak} consecutive samples`
+            : `活跃 TCP 连接数已连续 ${nextTcpHighStreak} 次采样超过阈值 ${tcpInuseThresh}（当前 ${latestTcpInuse}），请排查 CC 攻击或连接泄漏`,
+          title: `TCP 活跃连接数预警 (${latestTcpInuse})`,
+          detail: `活跃 TCP 连接持续达到 ${latestTcpInuse}（阈值 ${tcpInuseThresh}，TIME_WAIT ${latestTcpTw}，Orphan ${latestTcpOrphan}）。`,
+          details: isEn
+            ? [
+                `Active TCP (inuse): ${latestTcpInuse} (threshold ${tcpInuseThresh})`,
+                `TIME_WAIT / Orphan: ${latestTcpTw} / ${latestTcpOrphan}`,
+                `Sustained samples: ${nextTcpHighStreak} consecutive reports`,
+              ]
+            : [
+                `当前活跃 TCP 连接: ${latestTcpInuse} (阈值 ${tcpInuseThresh})`,
+                `TIME_WAIT / Orphan: ${latestTcpTw} / ${latestTcpOrphan}`,
+                `持续次数: 连续 ${nextTcpHighStreak} 次采样超阈值`,
+              ],
+        });
+      } else if (
+        tcpInuseActive &&
+        (tcpInuseThresh === 0 || latestTcpInuse <= Math.floor(tcpInuseThresh * 0.8))
+      ) {
+        if (!tcpTwActive) nextTcpHighStreak = 0;
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_TCP_INUSE_BIT,
+          isRecovery: true,
+          severity: "ok",
+          subject: isEn
+            ? `[TCP Active Recovered] ${server.name} dropped to ${latestTcpInuse}`
+            : `[TCP 活跃连接恢复] ${server.name} 活跃连接已回落至 ${latestTcpInuse}`,
+          summary: isEn
+            ? `Active TCP connections returned below safe threshold (${latestTcpInuse})`
+            : `活跃 TCP 连接已回落至安全水位（当前 ${latestTcpInuse}）`,
+          title: `TCP 活跃连接恢复正常 (${latestTcpInuse})`,
+          detail: `当前活跃 TCP 连接 ${latestTcpInuse}（TIME_WAIT ${latestTcpTw}），高连接预警解除。`,
+          details: isEn
+            ? [`Active TCP: ${latestTcpInuse}`, `TIME_WAIT: ${latestTcpTw}`]
+            : [`当前活跃 TCP: ${latestTcpInuse}`, `TIME_WAIT: ${latestTcpTw}`],
+        });
+      }
+
+      if (
+        tcpTwThresh > 0 &&
+        !tcpTwActive &&
+        latestTcpTw >= tcpTwThresh &&
+        nextTcpHighStreak >= TCP_ALERT_REQUIRED_TICKS &&
+        !isMuted &&
+        !inRetryCooldown
+      ) {
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_TCP_TW_BIT,
+          isRecovery: false,
+          severity: "warn",
+          subject: isEn
+            ? `[High TCP TIME_WAIT] ${server.name} TIME_WAIT reached ${latestTcpTw}`
+            : `[TCP TIME_WAIT 堆积] ${server.name} TIME_WAIT 达 ${latestTcpTw}`,
+          summary: isEn
+            ? `TCP TIME_WAIT sockets exceeded ${tcpTwThresh} for ${nextTcpHighStreak} consecutive samples`
+            : `TCP TIME_WAIT 连接数连续 ${nextTcpHighStreak} 次采样超过阈值 ${tcpTwThresh}（当前 ${latestTcpTw}），请排查短连接风暴或端口耗尽风险`,
+          title: `TCP TIME_WAIT 堆积预警 (${latestTcpTw})`,
+          detail: `TIME_WAIT 持续达到 ${latestTcpTw}（阈值 ${tcpTwThresh}，活跃连接 ${latestTcpInuse}，Orphan ${latestTcpOrphan}）。`,
+          details: isEn
+            ? [
+                `Current TIME_WAIT: ${latestTcpTw} (threshold ${tcpTwThresh})`,
+                `Active TCP / Orphan: ${latestTcpInuse} / ${latestTcpOrphan}`,
+                `Sustained samples: ${nextTcpHighStreak} consecutive reports`,
+              ]
+            : [
+                `当前 TIME_WAIT: ${latestTcpTw} (阈值 ${tcpTwThresh})`,
+                `活跃连接 / Orphan: ${latestTcpInuse} / ${latestTcpOrphan}`,
+                `持续次数: 连续 ${nextTcpHighStreak} 次采样超阈值`,
+              ],
+        });
+      } else if (
+        tcpTwActive &&
+        (tcpTwThresh === 0 || latestTcpTw <= Math.floor(tcpTwThresh * 0.8))
+      ) {
+        if (!tcpInuseActive) nextTcpHighStreak = 0;
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_TCP_TW_BIT,
+          isRecovery: true,
+          severity: "ok",
+          subject: isEn
+            ? `[TCP TIME_WAIT Recovered] ${server.name} dropped to ${latestTcpTw}`
+            : `[TCP TIME_WAIT 恢复] ${server.name} TIME_WAIT 已回落至 ${latestTcpTw}`,
+          summary: isEn
+            ? `TCP TIME_WAIT sockets returned below safe threshold (${latestTcpTw})`
+            : `TCP TIME_WAIT 连接已回落至安全水位（当前 ${latestTcpTw}）`,
+          title: `TCP TIME_WAIT 恢复正常 (${latestTcpTw})`,
+          detail: `当前 TIME_WAIT ${latestTcpTw}（活跃连接 ${latestTcpInuse}），堆积预警解除。`,
+          details: isEn
+            ? [`TIME_WAIT: ${latestTcpTw}`, `Active TCP: ${latestTcpInuse}`]
+            : [`当前 TIME_WAIT: ${latestTcpTw}`, `活跃连接: ${latestTcpInuse}`],
+        });
+      }
     } else {
       nextCpuHighStreak = 0;
+      nextTcpHighStreak = 0;
     }
   }
 
@@ -861,6 +1011,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         cpu_pct = ?,
         cpu_steal_pct = ?,
         cpu_high_streak = ?,
+        tcp_high_streak = ?,
         load_1 = ?,
         load_5 = ?,
         load_15 = ?,
@@ -911,6 +1062,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       latestRaw.cpuPct,
       latestCpuStealPct,
       nextCpuHighStreak,
+      nextTcpHighStreak,
       latestRaw.load1,
       Math.max(0, Math.round((latest.load_5 || 0) * 100) / 100),
       Math.max(0, Math.round((latest.load_15 || 0) * 100) / 100),

@@ -31,7 +31,7 @@ export interface Env {
   ADMIN_PASSWORD?: string;
   SESSION_SECRET?: string;
 
-  ALERT_EMAIL_PROVIDER?: string; // cf_email | resend | brevo | console | none
+  ALERT_EMAIL_PROVIDER?: string; // cf_email | smtp | resend | brevo | console | none
   ALERT_EMAIL_FROM?: string;
   ALERT_EMAIL_TO?: string;
   ALERT_COOLDOWN_MINUTES?: string;
@@ -39,6 +39,13 @@ export interface Env {
 
   RESEND_API_KEY?: string;
   BREVO_API_KEY?: string;
+
+  // Direct SMTP outbound via cloudflare:sockets (ports 465 / 587 / 2525)
+  SMTP_HOST?: string;
+  SMTP_PORT?: string;
+  SMTP_SECURITY?: string; // tls | starttls
+  SMTP_USER?: string;
+  SMTP_PASS?: string;
 
   // Phase 2 multi-channel IM notifiers (Worker Secrets)
   WECOM_WEBHOOK_URL?: string;
@@ -53,6 +60,8 @@ export interface Env {
   DISCORD_WEBHOOK_URL?: string;
   NTFY_TOPIC_URL?: string;
   NTFY_TOKEN?: string;
+  CUSTOM_WEBHOOK_URL?: string;
+  CUSTOM_WEBHOOK_HEADER_VALUE?: string;
 
   // Optional GitHub release base URL for binary download in install-agent.sh
   AGENT_RELEASE_BASE_URL?: string;

@@ -98,6 +98,8 @@ export function describeResourceAlertMask(mask?: number): string[] {
   if (m & 1) out.push(en ? "High CPU" : "CPU 持续高载");
   if (m & 2) out.push(en ? "Disk Full" : "磁盘空间预警");
   if (m & 4) out.push(en ? "Swap Pressure" : "Swap 内存压力");
+  if (m & 8) out.push(en ? "High TCP Active" : "TCP 活跃连接过高");
+  if (m & 16) out.push(en ? "High TIME_WAIT" : "TCP TIME_WAIT 堆积");
   return out;
 }
 

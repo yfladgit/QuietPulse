@@ -469,12 +469,117 @@
                     <span id="lbl-email-driver">主邮件发送驱动</span>
                     <select id="cfg-notify-provider" name="provider">
                       <option id="opt-prov-cf" value="cf_email">Cloudflare Email Sending (原生 send_email 绑定，零第三方依赖)</option>
+                      <option id="opt-prov-smtp" value="smtp">通用 SMTP 直连（QQ / 163 / 企业邮箱 / Gmail · 465 / 587 / 2525）</option>
                       <option id="opt-prov-resend" value="resend">Resend HTTP API (不改动主域名已有 MX 记录)</option>
                       <option id="opt-prov-brevo" value="brevo">Brevo HTTP API (不改动主域名已有 MX 记录)</option>
                       <option id="opt-prov-none" value="none">不启用邮件（仅用下方即时通讯 / App 推送通道）</option>
                       <option id="opt-prov-console" value="console">仅记录事件日志 (本地调试 / 暂不外发)</option>
                     </select>
                   </label>
+
+                  <div id="email-template-wrap" class="qp-field">
+                    <label for="cfg-email-template" data-en="Email format">邮件排版样式</label>
+                    <select id="cfg-email-template" name="emailTemplate">
+                      <option value="card_html" data-en="HTML card + plain text fallback (recommended)">卡片式 HTML + 纯文本兼容（推荐）</option>
+                      <option value="plain_standard" data-en="Standard plain text (default)">标准纯文本（默认）</option>
+                      <option value="plain_compact" data-en="Compact plain text">极简纯文本</option>
+                    </select>
+                    <span class="qp-field-hint" data-en="Applies to SMTP, Cloudflare Email, Resend and Brevo. Card HTML uses inline CSS with zero external assets.">适用于 SMTP、Cloudflare Email、Resend 与 Brevo；卡片 HTML 仅用内联样式、零外链资源。</span>
+                  </div>
+
+                  <div id="smtp-config-box" class="qp-smtp-box" hidden>
+                    <div class="qp-field">
+                      <label for="cfg-smtp-preset" data-en="Mail provider preset">常用邮箱一键填入</label>
+                      <select id="cfg-smtp-preset">
+                        <option value="" data-en="Choose a provider to auto-fill host &amp; port…">选择邮箱服务商自动填充服务器与端口…</option>
+                        <option value="qq" data-en="QQ Mail (smtp.qq.com · 465 SSL/TLS)">QQ 邮箱（smtp.qq.com · 465 SSL/TLS）</option>
+                        <option value="163" data-en="NetEase 163 Mail (smtp.163.com · 465 SSL/TLS)">网易 163 邮箱（smtp.163.com · 465 SSL/TLS）</option>
+                        <option value="exmail" data-en="Tencent Exmail (smtp.exmail.qq.com · 465 SSL/TLS)">腾讯企业邮箱（smtp.exmail.qq.com · 465 SSL/TLS）</option>
+                        <option value="aliyun" data-en="Alibaba Mail (smtp.qiye.aliyun.com · 465 SSL/TLS)">阿里企业邮箱（smtp.qiye.aliyun.com · 465 SSL/TLS）</option>
+                        <option value="gmail" data-en="Gmail (smtp.gmail.com · 465 SSL/TLS)">Gmail（smtp.gmail.com · 465 SSL/TLS）</option>
+                        <option value="outlook" data-en="Outlook / Office 365 (smtp.office365.com · 587 STARTTLS)">Outlook / Office 365（smtp.office365.com · 587 STARTTLS）</option>
+                        <option value="fastmail" data-en="Fastmail (smtp.fastmail.com · 465 SSL/TLS)">Fastmail（smtp.fastmail.com · 465 SSL/TLS）</option>
+                        <option value="custom" data-en="Custom SMTP server">自定义公网 SMTP 服务器</option>
+                      </select>
+                    </div>
+                    <div class="qp-field-row-3">
+                      <div class="qp-field">
+                        <label for="cfg-smtp-host" data-en="SMTP host">SMTP 服务器</label>
+                        <input
+                          type="text"
+                          id="cfg-smtp-host"
+                          name="smtpHost"
+                          placeholder="smtp.qq.com"
+                          autocomplete="off"
+                          autocorrect="off"
+                          autocapitalize="none"
+                          spellcheck="false"
+                          data-1p-ignore
+                          data-lpignore="true"
+                          data-bwignore
+                        />
+                      </div>
+                      <div class="qp-field">
+                        <label for="cfg-smtp-port" data-en="Port">端口</label>
+                        <select id="cfg-smtp-port" name="smtpPort">
+                          <option value="465">465 (SSL/TLS)</option>
+                          <option value="587">587 (STARTTLS)</option>
+                          <option value="2525">2525 (STARTTLS)</option>
+                        </select>
+                      </div>
+                      <div class="qp-field">
+                        <label for="cfg-smtp-security" data-en="Encryption">加密方式</label>
+                        <select id="cfg-smtp-security" name="smtpSecurity">
+                          <option value="tls">SSL / TLS</option>
+                          <option value="starttls">STARTTLS</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="qp-field-row">
+                      <div class="qp-field">
+                        <label for="cfg-smtp-user" data-en="SMTP username">SMTP 用户名</label>
+                        <input
+                          type="text"
+                          id="cfg-smtp-user"
+                          name="smtpUser"
+                          placeholder="you@qq.com"
+                          autocomplete="off"
+                          autocorrect="off"
+                          autocapitalize="none"
+                          spellcheck="false"
+                          data-1p-ignore
+                          data-lpignore="true"
+                          data-bwignore
+                        />
+                      </div>
+                      <div class="qp-field">
+                        <label for="cfg-smtp-pass" data-en="SMTP password / app token">SMTP 密码 / 授权码</label>
+                        <div class="qp-secret-input-wrap">
+                          <input
+                            type="password"
+                            id="cfg-smtp-pass"
+                            name="smtpPass"
+                            placeholder="留空保持已存授权码"
+                            data-en-ph="Leave empty to keep saved token"
+                            autocomplete="off"
+                            autocorrect="off"
+                            autocapitalize="none"
+                            spellcheck="false"
+                            aria-describedby="smtp-pass-hint"
+                            data-1p-ignore
+                            data-lpignore="true"
+                            data-bwignore
+                          />
+                          <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-smtp-pass" aria-pressed="false" aria-label="显示 SMTP 授权码" data-en-aria="Show SMTP password" data-en="Show">显示</button>
+                        </div>
+                      </div>
+                    </div>
+                    <span id="smtp-pass-hint" class="qp-field-hint" data-en="Use an app password/auth code for QQ, 163 or Gmail. Cloudflare Workers blocks port 25; only 465, 587 and 2525 are allowed. Stored AES-256-GCM encrypted.">QQ / 163 / Gmail 请填写应用授权码而非登录密码。Cloudflare Workers 禁止 25 端口，仅支持 465 / 587 / 2525；凭证经 AES-256-GCM 加密存库。</span>
+                    <div id="smtp-vault-bar" class="qp-im-vault-bar" hidden>
+                      <span id="smtp-vault-note" class="qp-muted-xs qp-mono"></span>
+                      <button type="button" id="btn-clear-smtp-pass" class="qp-mini-action qp-mini-danger" data-en="Clear saved">清除面板凭证</button>
+                    </div>
+                  </div>
 
                   <div id="email-addr-row" class="qp-field-row">
                     <label class="qp-field">
@@ -833,6 +938,117 @@
                       </div>
                     </details>
                   </div>
+
+                  <!-- Custom Template Webhook Card -->
+                  <div class="qp-im-card">
+                    <div class="qp-im-head">
+                      <span class="qp-channel-label">
+                        <input type="checkbox" id="cfg-notify-webhook" name="customWebhookEnabled" />
+                        <label id="lbl-ch-webhook" for="cfg-notify-webhook">自定义模板 Webhook（Server酱 / Gotify / PushPlus / Slack / 自建接口）</label>
+                      </span>
+                      <span id="tag-webhook-status" class="qp-tag">未配置</span>
+                    </div>
+                    <details id="webhook-cred-details" class="qp-im-details">
+                      <summary id="sum-ch-webhook" class="qp-im-summary">配置 Webhook 地址、JSON/表单模板与可选鉴权请求头</summary>
+                      <div class="qp-im-body">
+                        <div class="qp-field-row">
+                          <div class="qp-field">
+                            <label for="cfg-webhook-preset" data-en="Quick template preset">快捷模板预设</label>
+                            <select id="cfg-webhook-preset">
+                              <option value="" data-en="Select a preset to populate template…">选择平台预设自动填充正文模板…</option>
+                              <option value="serverchan" data-en="ServerChan Turbo (Form URL-Encoded)">Server酱 Turbo（表单 title / desp）</option>
+                              <option value="gotify" data-en="Gotify (JSON)">Gotify（JSON 推送）</option>
+                              <option value="wxpusher" data-en="WxPusher (JSON)">WxPusher（JSON 推送）</option>
+                              <option value="pushplus" data-en="PushPlus (JSON)">PushPlus（Markdown JSON）</option>
+                              <option value="slack" data-en="Slack Incoming Webhook (JSON)">Slack Incoming Webhook（JSON）</option>
+                              <option value="generic" data-en="Generic JSON payload">通用 JSON 回调模板</option>
+                            </select>
+                          </div>
+                          <div class="qp-field">
+                            <label for="cfg-webhook-content-type" data-en="Content-Type">请求体格式 (Content-Type)</label>
+                            <select id="cfg-webhook-content-type" name="customWebhookContentType">
+                              <option value="application/json">application/json</option>
+                              <option value="application/x-www-form-urlencoded">application/x-www-form-urlencoded</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div class="qp-field">
+                          <label for="cfg-webhook-url" data-en="Webhook URL (HTTPS)">Webhook 地址 (HTTPS)</label>
+                          <span id="webhook-url-hint" class="qp-field-hint" data-en="Public <code>https://</code> hostname only (no IP literals or private domains). Redirects are blocked.">仅允许公网 <code>https://</code> 域名（禁止 IP 与内网地址、拒绝 3xx 重定向）。留空保持原值。</span>
+                          <div class="qp-secret-input-wrap">
+                            <input
+                              type="password"
+                              id="cfg-webhook-url"
+                              placeholder="https://hooks.example.com/notify"
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                              aria-describedby="webhook-url-hint"
+                              data-1p-ignore
+                              data-lpignore="true"
+                              data-bwignore
+                            />
+                            <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-webhook-url" aria-pressed="false" aria-label="显示自定义 Webhook 地址" data-en-aria="Show custom webhook URL" data-en="Show">显示</button>
+                          </div>
+                        </div>
+                        <div class="qp-field">
+                          <label for="cfg-webhook-template" data-en="Body template (auto-escaped per Content-Type)">正文模板（按 Content-Type 自动上下文转义）</label>
+                          <textarea
+                            id="cfg-webhook-template"
+                            name="customWebhookBodyTemplate"
+                            class="qp-textarea qp-mono"
+                            rows="6"
+                            spellcheck="false"
+                            autocomplete="off"
+                            aria-describedby="webhook-tpl-hint"
+                          ></textarea>
+                          <span id="webhook-tpl-hint" class="qp-field-hint" data-en="Variables: <code>{{subject}}</code> <code>{{server}}</code> <code>{{server_id}}</code> <code>{{severity}}</code> <code>{{severity_emoji}}</code> <code>{{summary}}</code> <code>{{details}}</code> <code>{{details_md}}</code> <code>{{time}}</code> <code>{{timestamp}}</code>">可用变量：<code>{{subject}}</code> <code>{{server}}</code> <code>{{server_id}}</code> <code>{{severity}}</code> <code>{{severity_emoji}}</code> <code>{{summary}}</code> <code>{{details}}</code> <code>{{details_md}}</code> <code>{{time}}</code> <code>{{timestamp}}</code></span>
+                        </div>
+                        <div class="qp-field-row">
+                          <div class="qp-field">
+                            <label for="cfg-webhook-header-name" data-en="Custom header name (optional)">自定义请求头名称（可选）</label>
+                            <input
+                              type="text"
+                              id="cfg-webhook-header-name"
+                              name="customWebhookHeaderName"
+                              placeholder="Authorization / X-Webhook-Token"
+                              maxlength="64"
+                              autocomplete="off"
+                              autocorrect="off"
+                              autocapitalize="none"
+                              spellcheck="false"
+                              data-1p-ignore
+                              data-lpignore="true"
+                              data-bwignore
+                            />
+                          </div>
+                          <div class="qp-field">
+                            <label for="cfg-webhook-header-value" data-en="Custom header secret (optional)">请求头密钥值（可选）</label>
+                            <div class="qp-secret-input-wrap">
+                              <input
+                                type="password"
+                                id="cfg-webhook-header-value"
+                                placeholder="Bearer ..."
+                                autocomplete="off"
+                                autocorrect="off"
+                                autocapitalize="none"
+                                spellcheck="false"
+                                data-1p-ignore
+                                data-lpignore="true"
+                                data-bwignore
+                              />
+                              <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-webhook-header-value" aria-pressed="false" aria-label="显示自定义请求头密钥" data-en-aria="Show custom header secret" data-en="Show">显示</button>
+                            </div>
+                          </div>
+                        </div>
+                        <div id="webhook-vault-bar" class="qp-im-vault-bar" hidden>
+                          <span id="webhook-vault-note" class="qp-muted-xs qp-mono"></span>
+                          <button type="button" id="btn-clear-webhook" class="qp-mini-action qp-mini-danger" data-en="Clear saved">清除面板凭证</button>
+                        </div>
+                      </div>
+                    </details>
+                  </div>
                 </div>
               </fieldset>
 
@@ -879,7 +1095,17 @@
                       <input type="number" id="cfg-res-swap-pct" name="swapAlertPct" min="50" max="99" step="1" value="85" />
                     </label>
                   </div>
-                  <span id="hint-res-alerts" class="qp-field-hint">CPU 告警需连续多分钟超阈值才触发，屏蔽瞬时编译/备份尖峰；Swap 告警配合内存 ≥ 80% 过滤，屏蔽闲置冷 Swap 误报。</span>
+                  <div class="qp-field-row">
+                    <label class="qp-field">
+                      <span id="lbl-res-tcp-inuse">TCP 活跃连接阈值（0 关闭）</span>
+                      <input type="number" id="cfg-res-tcp-inuse" name="tcpInuseAlertThreshold" min="0" max="500000" step="100" value="0" />
+                    </label>
+                    <label class="qp-field">
+                      <span id="lbl-res-tcp-tw">TCP TIME_WAIT 阈值（0 关闭）</span>
+                      <input type="number" id="cfg-res-tcp-tw" name="tcpTwAlertThreshold" min="0" max="500000" step="100" value="0" />
+                    </label>
+                  </div>
+                  <span id="hint-res-alerts" class="qp-field-hint">CPU 告警需连续多分钟超阈值才触发，屏蔽瞬时编译/备份尖峰；Swap 告警配合内存 ≥ 80% 过滤，屏蔽闲置冷 Swap 误报；TCP 阈值填 0 表示关闭，需连续 3 次采样超阈值触发、降至 80% 以下恢复。</span>
                 </div>
               </fieldset>
 
