@@ -33,6 +33,9 @@ const PASSKEYS_META_KEY = "auth_passkeys";
 const CHALLENGE_PREFIX = "pkchal:";
 const CHALLENGE_TTL_SEC = 180; // 3 minutes
 const MAX_PASSKEYS = 5;
+export const MAX_ACTIVE_LOGIN_CHALLENGES = 100;
+export const MAX_ACTIVE_REGISTER_CHALLENGES = 16;
+const CHALLENGE_SCAN_LIMIT = 200;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -56,6 +59,11 @@ function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
     diff |= a[i] ^ b[i];
   }
   return diff === 0;
+}
+
+export async function derivePasskeyUserId(rpId: string): Promise<string> {
+  const userIdHash = await sha256Bytes(encoder.encode(`quietpulse-admin:${rpId}`));
+  return toBase64Url(userIdHash.slice(0, 16));
 }
 
 export function resolveRpIdAndOrigin(req: Request): { ok: true; rpId: string; origin: string } | { ok: false; error: string } {
@@ -123,17 +131,27 @@ async function saveStoredPasskeys(env: Env, list: StoredPasskeyCredential[], now
     .run();
 }
 
-async function pruneExpiredChallenges(env: Env, nowSec: number): Promise<void> {
-  const rows = await env.DB.prepare("SELECT key, value FROM kv_meta WHERE key LIKE 'pkchal:%' LIMIT 32").all<{
-    key: string;
-    value: string;
-  }>();
+async function pruneAndCountActiveChallenges(
+  env: Env,
+  nowSec: number
+): Promise<{ activeLogin: number; activeRegister: number }> {
+  const rows = await env.DB.prepare(
+    "SELECT key, value FROM kv_meta WHERE key >= 'pkchal:' AND key < 'pkchal;' LIMIT ?"
+  )
+    .bind(CHALLENGE_SCAN_LIMIT)
+    .all<{ key: string; value: string }>();
   const del: D1PreparedStatement[] = [];
+  let activeLogin = 0;
+  let activeRegister = 0;
   for (const r of rows.results) {
     try {
       const parsed = JSON.parse(r.value) as PendingChallengeRecord;
       if (!parsed.expires_at || parsed.expires_at <= nowSec) {
         del.push(env.DB.prepare("DELETE FROM kv_meta WHERE key = ?").bind(r.key));
+      } else if (parsed.purpose === "register") {
+        activeRegister += 1;
+      } else {
+        activeLogin += 1;
       }
     } catch {
       del.push(env.DB.prepare("DELETE FROM kv_meta WHERE key = ?").bind(r.key));
@@ -142,6 +160,7 @@ async function pruneExpiredChallenges(env: Env, nowSec: number): Promise<void> {
   if (del.length > 0) {
     await env.DB.batch(del);
   }
+  return { activeLogin, activeRegister };
 }
 
 async function issueChallenge(
@@ -150,9 +169,27 @@ async function issueChallenge(
   rpId: string,
   origin: string,
   label = ""
-): Promise<{ challengeId: string; challengeB64: string }> {
+): Promise<
+  | { ok: true; challengeId: string; challengeB64: string }
+  | { ok: false; status: 429; error: string }
+> {
   const nowSec = Math.floor(Date.now() / 1000);
-  await pruneExpiredChallenges(env, nowSec);
+  const { activeLogin, activeRegister } = await pruneAndCountActiveChallenges(env, nowSec);
+
+  if (purpose === "login" && activeLogin >= MAX_ACTIVE_LOGIN_CHALLENGES) {
+    return {
+      ok: false,
+      status: 429,
+      error: "当前 Passkey 登录请求过多，请稍后再试",
+    };
+  }
+  if (purpose === "register" && activeRegister >= MAX_ACTIVE_REGISTER_CHALLENGES) {
+    return {
+      ok: false,
+      status: 429,
+      error: "待完成的 Passkey 注册请求过多，请稍后再试",
+    };
+  }
 
   const rawChal = new Uint8Array(32);
   crypto.getRandomValues(rawChal);
@@ -171,7 +208,7 @@ async function issueChallenge(
     .bind(`${CHALLENGE_PREFIX}${challengeId}`, JSON.stringify(rec), nowSec)
     .run();
 
-  return { challengeId, challengeB64 };
+  return { ok: true, challengeId, challengeB64 };
 }
 
 async function consumeChallenge(
@@ -534,17 +571,14 @@ export async function createRegistrationOptions(
   }
 
   const cleanLabel = (label || "").trim().slice(0, 40) || `Passkey #${existing.length + 1}`;
-  const { challengeId, challengeB64 } = await issueChallenge(
-    env,
-    "register",
-    rp.rpId,
-    rp.origin,
-    cleanLabel
-  );
+  const issued = await issueChallenge(env, "register", rp.rpId, rp.origin, cleanLabel);
+  if (!issued.ok) {
+    return { ok: false, status: issued.status, error: issued.error };
+  }
+  const { challengeId, challengeB64 } = issued;
 
   // Deterministic non-secret admin user handle per RP ID
-  const userIdHash = await sha256Bytes(encoder.encode(`quietpulse-admin:${rp.rpId}`));
-  const userIdB64 = toBase64Url(userIdHash.slice(0, 16));
+  const userIdB64 = await derivePasskeyUserId(rp.rpId);
 
   return {
     ok: true,
@@ -689,7 +723,11 @@ export async function createLoginAssertionOptions(
     return { ok: false, status: 404, error: "当前尚未绑定任何 Passkey，请先使用口令登录后在「设置 → 系统」中添加" };
   }
 
-  const { challengeId, challengeB64 } = await issueChallenge(env, "login", rp.rpId, rp.origin);
+  const issued = await issueChallenge(env, "login", rp.rpId, rp.origin);
+  if (!issued.ok) {
+    return { ok: false, status: issued.status, error: issued.error };
+  }
+  const { challengeId, challengeB64 } = issued;
   return {
     ok: true,
     challenge_id: challengeId,

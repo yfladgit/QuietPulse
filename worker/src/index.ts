@@ -181,7 +181,7 @@ export default {
           return withSecurityHeaders(await handleRevokeEnrollToken(revokeEnrollMatch[1], env), true);
         }
         if (pathname === "/api/v1/auth/passkeys" && method === "GET") {
-          return withSecurityHeaders(await handlePasskeysList(env), true);
+          return withSecurityHeaders(await handlePasskeysList(req, env), true);
         }
         if (pathname === "/api/v1/auth/passkeys/register-options" && method === "POST") {
           return withSecurityHeaders(await handlePasskeyRegisterOptions(req, env), true);
@@ -191,7 +191,7 @@ export default {
         }
         const delPasskeyMatch = /^\/api\/v1\/auth\/passkeys\/([A-Za-z0-9_-]+)$/.exec(pathname);
         if (delPasskeyMatch && method === "DELETE") {
-          return withSecurityHeaders(await handlePasskeyDelete(delPasskeyMatch[1], env), true);
+          return withSecurityHeaders(await handlePasskeyDelete(delPasskeyMatch[1], req, env), true);
         }
 
         if (pathname === "/api/v1/settings" && method === "GET") {

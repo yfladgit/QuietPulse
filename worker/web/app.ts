@@ -1397,6 +1397,45 @@ function renderPasskeysList(): void {
     .join("");
 }
 
+function isValidUnpaddedBase64Url(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length % 4 !== 1 &&
+    /^[A-Za-z0-9_-]+$/.test(value)
+  );
+}
+
+async function syncAcceptedPasskeys(
+  rpId: string | undefined,
+  userId: string | undefined,
+  list: PasskeyPublicItem[]
+): Promise<void> {
+  const pkc = window.PublicKeyCredential as unknown as
+    | {
+        signalAllAcceptedCredentials?: (opts: {
+          rpId: string;
+          userId: string;
+          allAcceptedCredentialIds: string[];
+        }) => Promise<void>;
+      }
+    | undefined;
+  if (!pkc || typeof pkc.signalAllAcceptedCredentials !== "function") return;
+  const ids = list.map((c) => c.id);
+  if (!rpId || !isValidUnpaddedBase64Url(userId) || !ids.every(isValidUnpaddedBase64Url)) {
+    return;
+  }
+  try {
+    await pkc.signalAllAcceptedCredentials({
+      rpId,
+      userId,
+      allAcceptedCredentialIds: ids,
+    });
+  } catch (err) {
+    console.warn("[QuietPulse] Passkey Signal API sync warning:", err);
+  }
+}
+
 async function loadAndRenderPasskeys(): Promise<void> {
   try {
     const resp = await fetch("/api/v1/auth/passkeys");
@@ -1405,7 +1444,12 @@ async function loadAndRenderPasskeys(): Promise<void> {
       return;
     }
     if (!resp.ok) return;
-    const data = (await resp.json()) as { ok: boolean; passkeys: PasskeyPublicItem[] };
+    const data = (await resp.json()) as {
+      ok: boolean;
+      rp_id?: string;
+      user_id?: string;
+      passkeys: PasskeyPublicItem[];
+    };
     passkeysCache = data.passkeys || [];
     try {
       if (passkeysCache.length > 0) localStorage.setItem(PASSKEY_HINT_STORAGE_KEY, "1");
@@ -1414,6 +1458,7 @@ async function loadAndRenderPasskeys(): Promise<void> {
       // ignore
     }
     renderPasskeysList();
+    void syncAcceptedPasskeys(data.rp_id, data.user_id, passkeysCache);
   } catch {
     // ignore
   }
@@ -2917,12 +2962,27 @@ function wireDelegatedContainers(): void {
     }
   });
 
-  // Passkeys list delete button delegation
+  // Passkeys list delete button delegation (requires current admin password confirmation in production)
+  const pkPwdInput = $("passkey-password-input") as HTMLInputElement;
+  pkPwdInput.addEventListener("input", () => {
+    pkPwdInput.removeAttribute("aria-invalid");
+  });
+
   $("passkeys-list").addEventListener("click", async (e) => {
     const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-delete-passkey]");
     if (!btn || btn.disabled) return;
     const credId = btn.dataset.deletePasskey || "";
     if (!credId) return;
+    const currentPassword = pkPwdInput.value;
+    if (!isDemoMode() && !currentPassword) {
+      pkPwdInput.setAttribute("aria-invalid", "true");
+      setPasskeyMsg(
+        tr("请先在上方输入当前管理员口令，再点击移除 Passkey", "Enter your current admin password above before removing a Passkey"),
+        "warn"
+      );
+      pkPwdInput.focus();
+      return;
+    }
     if (!window.confirm(tr("确定要移除该 Passkey 硬件密钥吗？", "Remove this Passkey credential?"))) {
       return;
     }
@@ -2930,10 +2990,30 @@ function wireDelegatedContainers(): void {
     try {
       const resp = await fetch(`/api/v1/auth/passkeys/${encodeURIComponent(credId)}`, {
         method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ current_password: currentPassword }),
       });
-      if (resp.ok) {
+      const data = (await resp.json().catch(() => ({ ok: false }))) as {
+        ok?: boolean;
+        rp_id?: string;
+        user_id?: string;
+        passkeys?: PasskeyPublicItem[];
+        error?: string;
+      };
+      if (resp.ok && data.ok) {
+        pkPwdInput.value = "";
+        pkPwdInput.removeAttribute("aria-invalid");
         setPasskeyMsg(tr("✓ 已移除 Passkey", "✓ Passkey removed"), "ok");
+        passkeysCache = data.passkeys || [];
+        renderPasskeysList();
+        void syncAcceptedPasskeys(data.rp_id, data.user_id, passkeysCache);
         await loadAndRenderPasskeys();
+      } else {
+        if (resp.status === 401) {
+          pkPwdInput.setAttribute("aria-invalid", "true");
+          pkPwdInput.focus();
+        }
+        setPasskeyMsg(`⚠ ${data.error || tr("移除 Passkey 失败", "Failed to remove Passkey")}`, "error");
       }
     } finally {
       btn.disabled = false;
@@ -4174,6 +4254,17 @@ async function bootstrap(): Promise<void> {
   $("btn-register-passkey").addEventListener("click", async () => {
     const btn = $("btn-register-passkey") as HTMLButtonElement;
     if (btn.disabled || !isWebAuthnSupported()) return;
+    const pwdInput = $("passkey-password-input") as HTMLInputElement;
+    const currentPassword = pwdInput.value;
+    if (!isDemoMode() && !currentPassword) {
+      pwdInput.setAttribute("aria-invalid", "true");
+      setPasskeyMsg(
+        tr("请先输入当前管理员口令再绑定新 Passkey", "Enter your current admin password before adding a Passkey"),
+        "warn"
+      );
+      pwdInput.focus();
+      return;
+    }
     btn.disabled = true;
     setPasskeyMsg(tr("请在系统弹窗中验证指纹 / Face ID / 安全密钥...", "Follow your browser prompt to verify Touch ID / Face ID / Security Key..."), "info");
     try {
@@ -4181,7 +4272,7 @@ async function bootstrap(): Promise<void> {
       const optResp = await fetch("/api/v1/auth/passkeys/register-options", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ label }),
+        body: JSON.stringify({ label, current_password: currentPassword }),
       });
       const optData = (await optResp.json().catch(() => ({ ok: false }))) as {
         ok: boolean;
@@ -4199,6 +4290,10 @@ async function bootstrap(): Promise<void> {
         error?: string;
       };
       if (!optResp.ok || !optData.ok || !optData.options || !optData.challenge_id) {
+        if (optResp.status === 401) {
+          pwdInput.setAttribute("aria-invalid", "true");
+          pwdInput.focus();
+        }
         setPasskeyMsg(`⚠ ${optData.error || tr("获取注册挑战失败", "Failed to start registration")}`, "error");
         return;
       }
@@ -4240,6 +4335,8 @@ async function bootstrap(): Promise<void> {
       });
       const verifyData = (await verifyResp.json().catch(() => ({ ok: false }))) as {
         ok: boolean;
+        rp_id?: string;
+        user_id?: string;
         passkeys?: PasskeyPublicItem[];
         error?: string;
       };
@@ -4248,6 +4345,8 @@ async function bootstrap(): Promise<void> {
         return;
       }
       ($("passkey-label-input") as HTMLInputElement).value = "";
+      pwdInput.value = "";
+      pwdInput.removeAttribute("aria-invalid");
       passkeysCache = verifyData.passkeys || [];
       try {
         localStorage.setItem(PASSKEY_HINT_STORAGE_KEY, "1");
@@ -4255,6 +4354,7 @@ async function bootstrap(): Promise<void> {
         // ignore
       }
       renderPasskeysList();
+      void syncAcceptedPasskeys(verifyData.rp_id, verifyData.user_id, passkeysCache);
       setPasskeyMsg(
         tr("✓ Passkey 硬件密钥已成功绑定，下次可使用免密解锁！", "✓ Passkey bound! You can now unlock without typing a password."),
         "ok"
@@ -4408,6 +4508,18 @@ async function bootstrap(): Promise<void> {
       !autoRefreshPaused &&
       !isRefreshingOverview &&
       Date.now() - lastOverviewFetchedAtMs >= 15_000
+    ) {
+      void refreshOverview();
+    }
+  });
+
+  // Also refresh on iOS Safari / mobile PWA BFCache restoration where visibilitychange may not fire
+  window.addEventListener("pageshow", (e) => {
+    if (
+      e.persisted &&
+      !$("app-shell").hidden &&
+      !autoRefreshPaused &&
+      !isRefreshingOverview
     ) {
       void refreshOverview();
     }

@@ -231,6 +231,50 @@ export interface CheckUpstreamOptions {
  *   authoritative latest non-draft, non-prerelease tag with zero API rate-limit quota, and
  *   `releases.atom` supplies publish date & release notes without requiring any GitHub token.
  */
+export async function readBoundedPrefixText(
+  resp: Response,
+  maxBytes = 64 * 1024
+): Promise<string> {
+  if (resp.body && typeof resp.body.getReader === "function") {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    try {
+      while (totalBytes < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = maxBytes - totalBytes;
+        if (value.byteLength >= remaining) {
+          chunks.push(value.subarray(0, remaining));
+          totalBytes += remaining;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        chunks.push(value);
+        totalBytes += value.byteLength;
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore if already closed/cancelled
+      }
+    }
+    if (chunks.length === 0) return "";
+    if (chunks.length === 1) return new TextDecoder().decode(chunks[0]);
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(merged);
+  }
+  const text = await resp.text();
+  return text.slice(0, maxBytes);
+}
+
 export async function checkUpstreamRelease(
   env: Env,
   opts: CheckUpstreamOptions = {}
@@ -347,8 +391,8 @@ export async function checkUpstreamRelease(
         signal: controller.signal,
       });
       if (atomResp.ok) {
-        const xml = await atomResp.text();
-        const entry = parseAtomReleaseEntry(xml.slice(0, 64 * 1024), meta.repo, tagName);
+        const xml = await readBoundedPrefixText(atomResp, 64 * 1024);
+        const entry = parseAtomReleaseEntry(xml, meta.repo, tagName);
         if (entry) {
           publishedAt = entry.published_at;
           releaseName = entry.release_name;

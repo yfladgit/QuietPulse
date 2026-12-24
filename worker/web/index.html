@@ -995,13 +995,28 @@
                 使用 Cloudflare 原生 Web Crypto (ES256 P-256 / Ed25519) 校验指纹、Face ID、Windows Hello 或 YubiKey，免输口令秒开面板。
               </p>
               <div class="qp-passkey-controls">
-                <input
-                  type="text"
-                  id="passkey-label-input"
-                  class="qp-input"
-                  placeholder="设备备注（如 MacBook Touch ID / iPhone）"
-                  maxlength="40"
-                />
+                <div class="qp-field qp-passkey-field">
+                  <label for="passkey-label-input" id="passkey-label-lbl" class="qp-muted-xs">设备名称</label>
+                  <input
+                    type="text"
+                    id="passkey-label-input"
+                    name="passkey_label"
+                    class="qp-input"
+                    placeholder="设备备注（如 MacBook Touch ID / iPhone）"
+                    maxlength="40"
+                  />
+                </div>
+                <div class="qp-field qp-passkey-field">
+                  <label for="passkey-password-input" id="passkey-pwd-lbl" class="qp-muted-xs">当前管理员口令（绑定 / 移除时验证）</label>
+                  <input
+                    type="password"
+                    id="passkey-password-input"
+                    name="passkey_current_password"
+                    class="qp-input"
+                    placeholder="输入当前管理员口令以确认操作"
+                    autocomplete="current-password"
+                  />
+                </div>
                 <button type="button" id="btn-register-passkey" class="qp-btn qp-btn-primary qp-btn-sm">
                   + 绑定当前设备 Passkey
                 </button>

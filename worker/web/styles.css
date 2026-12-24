@@ -2314,14 +2314,20 @@ html.qp-dragging * {
 .qp-passkey-controls {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-end;
   gap: 0.65rem;
   margin-block-end: 0.65rem;
 }
 
+.qp-passkey-field {
+  flex: 1 1 13.5rem;
+  min-inline-size: 0;
+  max-inline-size: 20rem;
+  margin: 0;
+}
+
 .qp-passkey-controls .qp-input {
-  flex: 1 1 16rem;
-  max-inline-size: 22rem;
+  inline-size: 100%;
 }
 
 .qp-passkey-controls .qp-btn {
@@ -2332,8 +2338,12 @@ html.qp-dragging * {
   .qp-enroll-controls {
     grid-template-columns: 1fr;
   }
-  .qp-passkey-controls .qp-input {
+  .qp-passkey-field {
+    flex: 1 1 100%;
     max-inline-size: 100%;
+  }
+  .qp-passkey-controls .qp-btn {
+    inline-size: 100%;
   }
 }
 

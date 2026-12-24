@@ -207,6 +207,11 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
     zh: "使用指纹、Face ID、Windows Hello 或安全密钥登录。",
     en: "Sign in with Touch ID, Face ID, Windows Hello or a security key.",
   },
+  "passkey-label-lbl": { zh: "设备名称", en: "Device Name" },
+  "passkey-pwd-lbl": {
+    zh: "当前管理员口令（绑定 / 移除时验证）",
+    en: "Current Admin Password (required to add / remove)",
+  },
   "btn-register-passkey": { zh: "+ 绑定此设备", en: "+ Add This Device" },
   "backup-card-title": { zh: "备份与恢复", en: "Backup & Restore" },
   "backup-card-desc": {
@@ -252,6 +257,10 @@ const PLACEHOLDER_MAP: Record<string, DomTextEntry> = {
   "manage-node-search": { zh: "搜索节点、ID、版本", en: "Search nodes, IDs, versions" },
   "enroll-preset-name": { zh: "留空则使用主机名", en: "Defaults to hostname" },
   "passkey-label-input": { zh: "设备名称，如 MacBook", en: "Device name, e.g. MacBook" },
+  "passkey-password-input": {
+    zh: "输入当前管理员口令以确认操作",
+    en: "Enter current admin password to confirm",
+  },
 };
 
 /**

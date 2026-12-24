@@ -159,12 +159,14 @@ export function classifyCfLocation(
  * Admin API: Generate a new single-use (burn-after-use) enrollment token.
  */
 export async function handleCreateEnrollToken(req: Request, env: Env): Promise<Response> {
-  let body: { ttl_minutes?: number; preset_name?: string } = {};
-  try {
-    body = (await req.json()) as { ttl_minutes?: number; preset_name?: string };
-  } catch {
-    // Allow empty body with defaults
+  const parsed = await readBoundedJson(req, 16 * 1024, { allowEmpty: true });
+  if (!parsed.ok) {
+    return Response.json({ ok: false, error: parsed.error }, { status: parsed.status });
   }
+  const body: { ttl_minutes?: number; preset_name?: string } =
+    parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data)
+      ? (parsed.data as { ttl_minutes?: number; preset_name?: string })
+      : {};
 
   const nowSec = Math.floor(Date.now() / 1000);
   const ttlMinutes = Math.max(5, Math.min(120, Math.floor(Number(body.ttl_minutes) || 30)));
@@ -208,7 +210,7 @@ export async function handleCreateEnrollToken(req: Request, env: Env): Promise<R
 export async function handleListEnrollTokens(env: Env): Promise<Response> {
   const nowSec = Math.floor(Date.now() / 1000);
   const { results } = await env.DB.prepare(
-    "SELECT key, value FROM kv_meta WHERE key LIKE 'enroll:%' ORDER BY updated_at DESC"
+    "SELECT key, value FROM kv_meta WHERE key >= 'enroll:' AND key < 'enroll;' ORDER BY updated_at DESC"
   ).all<{ key: string; value: string }>();
 
   const active: EnrollTokenRecord[] = [];
@@ -241,7 +243,7 @@ export async function handleListEnrollTokens(env: Env): Promise<Response> {
  */
 export async function handleRevokeEnrollToken(tokenId: string, env: Env): Promise<Response> {
   const { results } = await env.DB.prepare(
-    "SELECT key, value FROM kv_meta WHERE key LIKE 'enroll:%'"
+    "SELECT key, value FROM kv_meta WHERE key >= 'enroll:' AND key < 'enroll;'"
   ).all<{ key: string; value: string }>();
 
   for (const row of results) {

@@ -114,7 +114,8 @@ export function normalizeRateLimitIp(rawIp: string): string {
 
 export async function readBoundedJson(
   req: Request,
-  maxBytes = 256 * 1024
+  maxBytes = 256 * 1024,
+  opts?: { allowEmpty?: boolean }
 ): Promise<{ ok: true; data: unknown } | { ok: false; status: 400 | 413; error: string }> {
   const clHdr = req.headers.get("Content-Length");
   if (clHdr) {
@@ -125,12 +126,53 @@ export async function readBoundedJson(
   }
   let text: string;
   try {
-    text = await req.text();
+    if (req.body && typeof req.body.getReader === "function") {
+      const reader = req.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            return { ok: false, status: 413, error: "请求体过大，超出安全限制" };
+          }
+          chunks.push(value);
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore if stream already closed/cancelled
+        }
+      }
+      if (chunks.length === 0) {
+        text = "";
+      } else if (chunks.length === 1) {
+        text = decoder.decode(chunks[0]);
+      } else {
+        const merged = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        text = decoder.decode(merged);
+      }
+    } else {
+      text = await req.text();
+      if (encoder.encode(text).byteLength > maxBytes) {
+        return { ok: false, status: 413, error: "请求体过大，超出安全限制" };
+      }
+    }
   } catch {
     return { ok: false, status: 400, error: "读取请求体失败" };
   }
-  if (encoder.encode(text).byteLength > maxBytes) {
-    return { ok: false, status: 413, error: "请求体过大，超出安全限制" };
+  if (opts?.allowEmpty && text.trim() === "") {
+    return { ok: true, data: {} };
   }
   try {
     return { ok: true, data: JSON.parse(text) as unknown };

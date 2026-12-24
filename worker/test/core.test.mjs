@@ -115,7 +115,11 @@ function createTestD1(queryLog = null) {
       db.exec("BEGIN");
       try {
         for (const s of stmts) {
-          out.push(await s.run());
+          if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(s._sql)) {
+            out.push(await s.all());
+          } else {
+            out.push(await s.run());
+          }
         }
         db.exec("COMMIT");
       } catch (err) {
@@ -3336,8 +3340,8 @@ test("Zero-dependency WebAuthn / Passkey end-to-end registration, cryptographic 
   const { cookie } = await auth.createSessionCookie(env, true);
   const sessionCookie = cookie.split(";")[0];
 
-  // 2. Request WebAuthn registration options
-  const regOptResp = await workerEntry.fetch(
+  // 2. Request WebAuthn registration options (MUST reject missing or wrong current_password with 401!)
+  const regNoPwd = await workerEntry.fetch(
     new Request("https://pulse.example.com/api/v1/auth/passkeys/register-options", {
       method: "POST",
       headers: {
@@ -3346,6 +3350,34 @@ test("Zero-dependency WebAuthn / Passkey end-to-end registration, cryptographic 
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ label: "YubiKey 5C Nano" }),
+    }),
+    env
+  );
+  assert.equal(regNoPwd.status, 401);
+
+  const regWrongPwd = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkeys/register-options", {
+      method: "POST",
+      headers: {
+        Cookie: sessionCookie,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ label: "YubiKey 5C Nano", current_password: "WrongPassword!" }),
+    }),
+    env
+  );
+  assert.equal(regWrongPwd.status, 401);
+
+  const regOptResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkeys/register-options", {
+      method: "POST",
+      headers: {
+        Cookie: sessionCookie,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ label: "YubiKey 5C Nano", current_password: env.ADMIN_PASSWORD }),
     }),
     env
   );
@@ -3582,17 +3614,33 @@ test("Zero-dependency WebAuthn / Passkey end-to-end registration, cryptographic 
   const clonedJson = await clonedResp.json();
   assert.ok(clonedJson.error.includes("计数器"));
 
-  // Delete Passkey cleanly
-  const delResp = await workerEntry.fetch(
+  // Delete Passkey requires current_password confirmation & returns rp_id/user_id for Signal API sync
+  const delNoPwdResp = await workerEntry.fetch(
     new Request(`https://pulse.example.com/api/v1/auth/passkeys/${credIdB64}`, {
       method: "DELETE",
       headers: { Cookie: sessionCookie, Origin: "https://pulse.example.com" },
     }),
     env
   );
+  assert.equal(delNoPwdResp.status, 401);
+
+  const delResp = await workerEntry.fetch(
+    new Request(`https://pulse.example.com/api/v1/auth/passkeys/${credIdB64}`, {
+      method: "DELETE",
+      headers: {
+        Cookie: sessionCookie,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ current_password: env.ADMIN_PASSWORD }),
+    }),
+    env
+  );
   assert.equal(delResp.status, 200);
   const delJson = await delResp.json();
   assert.equal(delJson.passkeys.length, 0);
+  assert.equal(delJson.rp_id, "pulse.example.com");
+  assert.ok(/^[A-Za-z0-9_-]+$/.test(delJson.user_id) && delJson.user_id.length % 4 !== 1);
 
   // 6. Security hardening: missing Origin rejected (403, 0 D1 reads), challenge flood rate-limited (429, 0 D1 reads),
   //    and 127.0.0.1 clearly guided to http://localhost
@@ -3880,5 +3928,425 @@ test("Privacy-first upstream update check: SSRF-safe repo validation, anonymous 
     updates.resetUpdateCheckCache();
   }
 });
+
+test("Hardening audit: PK-scoped weekly digest, streaming chunked body cap, reorder/enroll 413, and global Passkey challenge cap", async () => {
+  auth.resetLoginRateLimiterForTest();
+
+  // 1. Weekly digest uses PK-scoped server_id IN (...) queries (zero full-table SCAN) and chunks >50 servers cleanly
+  const queryLog = [];
+  const db = createTestD1(queryLog);
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: "audit-hardening-password-2026",
+    SESSION_SECRET: "audit-hardening-session-secret-0123456789abcdef",
+    ALERT_EMAIL_PROVIDER: "console",
+  };
+
+  const hourlyDigestPlan = db.raw
+    .prepare(
+      "EXPLAIN QUERY PLAN SELECT server_id, SUM(samples) AS cnt FROM metrics_hourly WHERE server_id IN ('s1','s2') AND hour_ts >= 100 AND hour_ts < 200 GROUP BY server_id"
+    )
+    .all();
+  assert.ok(
+    hourlyDigestPlan.some((r) => r.detail.includes("USING PRIMARY KEY (server_id=? AND hour_ts>? AND hour_ts<?)"))
+  );
+  const rawDigestPlan = db.raw
+    .prepare(
+      "EXPLAIN QUERY PLAN SELECT server_id, COUNT(*) AS cnt FROM metrics_raw WHERE server_id IN ('s1','s2') AND ts >= 100 GROUP BY server_id"
+    )
+    .all();
+  assert.ok(
+    rawDigestPlan.some((r) => r.detail.includes("USING PRIMARY KEY (server_id=? AND ts>?)"))
+  );
+
+  // Seed 52 servers (> ROLLUP_SERVER_CHUNK_SIZE=50) with live + hourly samples across both chunks
+  const nowSec = Math.floor(Date.UTC(2026, 11, 21, 10, 30, 0) / 1000); // 18:30 UTC+8
+  const currentHourFloor = Math.floor(nowSec / 3600) * 3600;
+  const createdAt = nowSec - 7200; // 2 hours old -> expected 120 samples per server
+  const seedStmts = [];
+  for (let i = 1; i <= 52; i++) {
+    const id = `srv-${String(i).padStart(2, "0")}`;
+    seedStmts.push(
+      db
+        .prepare(
+          `INSERT INTO servers (id, name, region_code, token_hash, status, report_interval_sec, last_seen_at, created_at, updated_at)
+           VALUES (?, ?, 'JP', ?, 'online', 60, ?, ?, ?)`
+        )
+        .bind(id, `Node-${i}`, `tokhash_${id}`, nowSec - 15, createdAt, nowSec),
+      db
+        .prepare(
+          `INSERT INTO metrics_hourly (server_id, hour_ts, samples, cpu_avg, cpu_max, mem_avg, mem_max, disk_max, rx_rate_max, tx_rate_max, rx_bytes, tx_bytes)
+           VALUES (?, ?, 60, 10, 20, 30, 40, 25, 100, 100, 1000, 1000)`
+        )
+        .bind(id, currentHourFloor - 3600),
+      db
+        .prepare(
+          `INSERT INTO metrics_raw (server_id, ts, cpu_pct, load_1, mem_pct, swap_pct, disk_pct, rx_rate_bps, tx_rate_bps, rx_delta_bytes, tx_delta_bytes)
+           VALUES (?, ?, 12, 0.2, 30, 0, 25, 100, 100, 500, 500)`
+        )
+        .bind(id, currentHourFloor + 60)
+    );
+  }
+  await db.batch(seedStmts);
+
+  queryLog.length = 0;
+  const digestRes = await cron.dispatchWeeklyHealthDigest(env, undefined, nowSec, true);
+  assert.equal(digestRes.sent, true);
+  // Every query against metrics_hourly / metrics_raw MUST be PK-scoped with server_id IN (...)
+  const timeSeriesQueries = queryLog.filter((q) => /FROM\s+metrics_(hourly|raw)\b/i.test(q));
+  assert.equal(timeSeriesQueries.length, 4); // 2 chunks * (hourly + raw)
+  for (const q of timeSeriesQueries) {
+    assert.ok(q.includes("WHERE server_id IN ("), `Expected PK-scoped query, got: ${q}`);
+  }
+  // 61 actual samples / 120 expected samples = 50.8% availability across all 52 nodes (both chunks merged!)
+  assert.ok(digestRes.summary.includes("50.8%"), `Unexpected digest summary: ${digestRes.summary}`);
+
+  // 2. Streaming chunked readBoundedJson aborts early on oversized stream WITHOUT buffering entire payload
+  let chunksPulled = 0;
+  const chunk8k = new Uint8Array(8192).fill(0x61); // 'a'
+  const oversizedStream = new ReadableStream({
+    pull(controller) {
+      chunksPulled += 1;
+      if (chunksPulled > 100) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(chunk8k);
+    },
+  });
+  const chunkedReq = new Request("https://pulse.example.com/api/v1/report", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: oversizedStream,
+    duplex: "half",
+  });
+  const boundedRes = await auth.readBoundedJson(chunkedReq, 32 * 1024);
+  assert.equal(boundedRes.ok, false);
+  assert.equal(boundedRes.status, 413);
+  assert.ok(chunksPulled <= 6, `Stream should have cancelled early, pulled ${chunksPulled} chunks`);
+
+  // Multi-byte UTF-8 JSON split mid-character across ReadableStream chunks decodes losslessly
+  const utf8Bytes = new TextEncoder().encode(JSON.stringify({ note: "静默脉搏-测试" }));
+  const splitIdx = utf8Bytes.indexOf(0xe9) + 1; // intentionally cut inside first 3-byte Chinese UTF-8 sequence
+  const splitStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(utf8Bytes.slice(0, splitIdx));
+      controller.enqueue(utf8Bytes.slice(splitIdx));
+      controller.close();
+    },
+  });
+  const splitReq = new Request("https://pulse.example.com/api/v1/test", {
+    method: "POST",
+    body: splitStream,
+    duplex: "half",
+  });
+  const splitParsed = await auth.readBoundedJson(splitReq, 4096);
+  assert.equal(splitParsed.ok, true);
+  assert.equal(splitParsed.data.note, "静默脉搏-测试");
+
+  // handleReorderServers (>64 KiB) & handleCreateEnrollToken (>16 KiB) enforce 413, while empty enroll body still works
+  const bigReorder = await api.handleReorderServers(
+    new Request("https://pulse.example.com/api/v1/servers/reorder", {
+      method: "POST",
+      body: JSON.stringify({ ids: [ "a".repeat(70 * 1024) ] }),
+    }),
+    env
+  );
+  assert.equal(bigReorder.status, 413);
+
+  const bigEnrollTok = await enroll.handleCreateEnrollToken(
+    new Request("https://pulse.example.com/api/v1/enroll-tokens", {
+      method: "POST",
+      body: JSON.stringify({ preset_name: "b".repeat(20 * 1024) }),
+    }),
+    env
+  );
+  assert.equal(bigEnrollTok.status, 413);
+
+  const emptyEnrollTok = await enroll.handleCreateEnrollToken(
+    new Request("https://pulse.example.com/api/v1/enroll-tokens", { method: "POST" }),
+    env
+  );
+  assert.equal(emptyEnrollTok.status, 200);
+  const emptyEnrollJson = await emptyEnrollTok.json();
+  assert.equal(emptyEnrollJson.ok, true);
+  assert.ok(emptyEnrollJson.enroll_key.startsWith("qpe_"));
+
+  // 3. Global Passkey challenge cap blocks distributed login-challenge flooding while preserving admin registration & pruning expired rows
+  const pkNow = Math.floor(Date.now() / 1000);
+  await db
+    .prepare("INSERT OR REPLACE INTO kv_meta (key, value, updated_at) VALUES ('auth_passkeys', ?, ?)")
+    .bind(
+      JSON.stringify([
+        {
+          id: "cred-global-cap-test",
+          public_key: "dummy",
+          alg: -7,
+          sign_count: 0,
+          label: "CapTest",
+          created_at: pkNow,
+          last_used_at: pkNow,
+        },
+      ]),
+      pkNow
+    )
+    .run();
+
+  const floodStmts = [];
+  for (let i = 0; i < passkey.MAX_ACTIVE_LOGIN_CHALLENGES; i++) {
+    floodStmts.push(
+      db
+        .prepare("INSERT INTO kv_meta (key, value, updated_at) VALUES (?, ?, ?)")
+        .bind(
+          `pkchal:flood${String(i).padStart(4, "0")}`,
+          JSON.stringify({
+            challenge: `chal-${i}`,
+            rp_id: "pulse.example.com",
+            origin: "https://pulse.example.com",
+            purpose: "login",
+            expires_at: pkNow + 180,
+          }),
+          pkNow
+        )
+    );
+  }
+  await db.batch(floodStmts);
+
+  // Fresh IP bypasses per-isolate IP quota, yet hits global D1 active login challenge cap (429 + Retry-After)
+  const capResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkey/login-options", {
+      method: "POST",
+      headers: {
+        "CF-Connecting-IP": "203.0.113.55",
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    }),
+    env
+  );
+  assert.equal(capResp.status, 429);
+  assert.equal(capResp.headers.get("Retry-After"), "60");
+
+  // Authenticated admin registering a new Passkey MUST NOT be starved by unauthenticated login challenge flood
+  const regOptRes = await passkey.createRegistrationOptions(
+    new Request("https://pulse.example.com/api/v1/auth/passkeys/register-options", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com" },
+    }),
+    env,
+    "Backup Key"
+  );
+  assert.equal(regOptRes.ok, true);
+
+  // Expiring one login challenge frees capacity on the next request
+  await db
+    .prepare("UPDATE kv_meta SET value = ? WHERE key = 'pkchal:flood0000'")
+    .bind(
+      JSON.stringify({
+        challenge: "chal-0",
+        rp_id: "pulse.example.com",
+        origin: "https://pulse.example.com",
+        purpose: "login",
+        expires_at: pkNow - 10,
+      })
+    )
+    .run();
+
+  const recoveredResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkey/login-options", {
+      method: "POST",
+      headers: {
+        "CF-Connecting-IP": "203.0.113.56",
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    }),
+    env
+  );
+  assert.equal(recoveredResp.status, 200);
+
+  // Daily maintenance prunes expired pkchal:* rows from kv_meta
+  const maintDb = createTestD1();
+  await maintDb
+    .prepare("INSERT OR REPLACE INTO kv_meta (key, value, updated_at) VALUES ('pkchal:stale9999', ?, ?)")
+    .bind(
+      JSON.stringify({
+        challenge: "stale",
+        rp_id: "pulse.example.com",
+        origin: "https://pulse.example.com",
+        purpose: "login",
+        expires_at: 1000,
+      }),
+      1000
+    )
+    .run();
+  await cron.runScheduledTasks(
+    { ...env, DB: maintDb, ALERT_EMAIL_PROVIDER: "none" },
+    Date.UTC(2026, 11, 22, 2, 0, 0)
+  ); // 10:00 UTC+8 triggers daily maint
+  const staleRow = await maintDb.prepare("SELECT key FROM kv_meta WHERE key = 'pkchal:stale9999'").first();
+  assert.equal(staleRow, null);
+});
+
+test("Tier 1 polish: 7d hourly+live history & Isolate cache, readJsonObject 413 preservation, streaming atom prefix, enroll PK range & Passkey Signal metadata", async () => {
+  auth.resetLoginRateLimiterForTest();
+  api.resetHistoryCacheForTest();
+  updates.resetUpdateCheckCache();
+
+  // 1. 7d history reads metrics_hourly + live metrics_raw AND caches in Worker Isolate (0 D1 reads on HIT)
+  const queryLog = [];
+  const db = createTestD1(queryLog);
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: "Tier1Password!2026",
+    SESSION_SECRET: "tier1-session-secret-0123456789abcdef0123456789",
+    ALERT_EMAIL_PROVIDER: "console",
+  };
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({ name: "Hist-7d-Node", region_code: "JP" }),
+      }),
+      env
+    )
+  ).json();
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const currentHourFloor = Math.floor(nowSec / 3600) * 3600;
+  await db
+    .prepare(
+      `INSERT INTO metrics_hourly (server_id, hour_ts, samples, cpu_avg, cpu_max, mem_avg, mem_max, disk_max, rx_rate_max, tx_rate_max, rx_bytes, tx_bytes)
+       VALUES (?, ?, 60, 18.5, 32.0, 44.0, 50.0, 35.0, 1024, 2048, 50000, 60000)`
+    )
+    .bind(cr.id, currentHourFloor - 2 * 3600)
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO metrics_raw (server_id, ts, cpu_pct, load_1, mem_pct, swap_pct, disk_pct, rx_rate_bps, tx_rate_bps, rx_delta_bytes, tx_delta_bytes)
+       VALUES (?, ?, 27.0, 0.4, 48.0, 0, 36.0, 3000, 4000, 10000, 12000)`
+    )
+    .bind(cr.id, currentHourFloor + 120)
+    .run();
+
+  queryLog.length = 0;
+  const h7MissResp = await api.handleServerHistory(
+    cr.id,
+    new URL(`https://pulse.example.com/api/v1/servers/${cr.id}/history?range=7d`),
+    env
+  );
+  assert.equal(h7MissResp.headers.get("X-History-Cache"), "MISS");
+  const h7Miss = await h7MissResp.json();
+  assert.equal(h7Miss.source, "metrics_hourly+live");
+  assert.equal(h7Miss.points.length, 2);
+  assert.equal(queryLog.length, 1);
+
+  // Second call hits Isolate cache -> 0 D1 reads!
+  const h7HitResp = await api.handleServerHistory(
+    cr.id,
+    new URL(`https://pulse.example.com/api/v1/servers/${cr.id}/history?range=7d`),
+    {
+      ...env,
+      DB: {
+        prepare() {
+          throw new Error("D1 must not be touched on Isolate history cache HIT");
+        },
+      },
+    }
+  );
+  assert.equal(h7HitResp.headers.get("X-History-Cache"), "HIT");
+  const h7Hit = await h7HitResp.json();
+  assert.equal(h7Hit.points.length, 2);
+
+  // Deleting server invalidates its history cache entries immediately
+  await api.handleDeleteServer(cr.id, env);
+  const afterDelResp = await api.handleServerHistory(
+    cr.id,
+    new URL(`https://pulse.example.com/api/v1/servers/${cr.id}/history?range=7d`),
+    env
+  );
+  assert.equal(afterDelResp.headers.get("X-History-Cache"), "MISS");
+  const afterDel = await afterDelResp.json();
+  assert.equal(afterDel.points.length, 0);
+
+  // 2. readJsonObject preserves HTTP 413 (not swallowed into 400) on oversized management & login payloads
+  const hugePayload = JSON.stringify({ password: "x".repeat(70 * 1024) });
+  const bigLogin = await api.handleAuthLogin(
+    new Request("https://pulse.example.com/api/v1/auth/login", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: hugePayload,
+    }),
+    env
+  );
+  assert.equal(bigLogin.status, 413);
+
+  const bigCreate = await api.handleCreateServer(
+    new Request("https://pulse.example.com/api/v1/servers", {
+      method: "POST",
+      body: JSON.stringify({ name: "x".repeat(70 * 1024) }),
+    }),
+    env
+  );
+  assert.equal(bigCreate.status, 413);
+
+  const bigSettings = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({ emailTo: "x".repeat(70 * 1024) }),
+    }),
+    env
+  );
+  assert.equal(bigSettings.status, 413);
+
+  // 3. Streaming readBoundedPrefixText cancels huge releases.atom stream right at 64 KiB
+  let atomChunksPulled = 0;
+  const headerXml = new TextEncoder().encode(
+    `<?xml version="1.0"?><feed><entry><updated>2026-12-30T00:00:00Z</updated><link href="https://github.com/yfladgit/QuietPulse/releases/tag/v9.9.9"/><title>v9.9.9</title><content>Top note</content></entry>`
+  );
+  const padChunk = new Uint8Array(16 * 1024).fill(0x20); // spaces
+  const hugeAtomStream = new ReadableStream({
+    pull(controller) {
+      atomChunksPulled += 1;
+      if (atomChunksPulled === 1) {
+        controller.enqueue(headerXml);
+      } else if (atomChunksPulled <= 64) {
+        controller.enqueue(padChunk);
+      } else {
+        controller.close();
+      }
+    },
+  });
+  const atomPrefix = await updates.readBoundedPrefixText(new Response(hugeAtomStream), 64 * 1024);
+  assert.ok(atomPrefix.includes("Top note"));
+  assert.ok(new TextEncoder().encode(atomPrefix).byteLength <= 64 * 1024);
+  assert.ok(atomChunksPulled <= 6, `Expected early stream cancel at 64 KiB, pulled ${atomChunksPulled} chunks`);
+
+  // 4. Enroll list/revoke PK range queries & Passkey list Signal API rp_id/user_id metadata
+  const createdTok = await (
+    await enroll.handleCreateEnrollToken(
+      new Request("https://pulse.example.com/api/v1/enroll-tokens", {
+        method: "POST",
+        body: JSON.stringify({ preset_name: "RangeTest" }),
+      }),
+      env
+    )
+  ).json();
+  const listTok = await (await enroll.handleListEnrollTokens(env)).json();
+  assert.equal(listTok.tokens.length, 1);
+  assert.equal(listTok.tokens[0].id, createdTok.id);
+  const revTok = await (await enroll.handleRevokeEnrollToken(createdTok.id, env)).json();
+  assert.equal(revTok.revoked, true);
+
+  const pkListJson = await (
+    await api.handlePasskeysList(new Request("https://pulse.example.com/api/v1/auth/passkeys"), env)
+  ).json();
+  assert.equal(pkListJson.ok, true);
+  assert.equal(pkListJson.rp_id, "pulse.example.com");
+  assert.ok(/^[A-Za-z0-9_-]+$/.test(pkListJson.user_id) && pkListJson.user_id.length % 4 !== 1);
+});
+
 
 

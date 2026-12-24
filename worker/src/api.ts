@@ -59,7 +59,9 @@ import {
   createLoginAssertionOptions,
   createRegistrationOptions,
   deleteStoredPasskey,
+  derivePasskeyUserId,
   loadStoredPasskeys,
+  resolveRpIdAndOrigin,
   toPublicPasskeyList,
   verifyAndStoreRegistration,
   verifyLoginAssertion,
@@ -68,16 +70,127 @@ import type { BillingMode, DiskMountItem, Env, ServerRow, SparkPoint } from "./t
 
 const VALID_BILLING_MODES = new Set<BillingMode>(["bidirectional", "tx_only", "max_dir"]);
 
-async function readJsonObject(
-  req: Request,
-  maxBytes = 64 * 1024
-): Promise<Record<string, unknown> | null> {
-  const res = await readBoundedJson(req, maxBytes);
-  if (!res.ok) return null;
-  if (!res.data || typeof res.data !== "object" || Array.isArray(res.data)) {
+type HistoryRange = "24h" | "7d" | "30d" | "90d";
+
+interface HistoryCacheEntry {
+  expiresAtMs: number;
+  payload: Record<string, unknown>;
+}
+
+const HISTORY_CACHE_MAX_ENTRIES = 128;
+const HISTORY_CACHE_TTL_MS: Record<HistoryRange, number> = {
+  "24h": 60_000,
+  "7d": 5 * 60_000,
+  "30d": 5 * 60_000,
+  "90d": 5 * 60_000,
+};
+const historyIsolateCache = new Map<string, HistoryCacheEntry>();
+
+export function resetHistoryCacheForTest(): void {
+  historyIsolateCache.clear();
+}
+
+export function invalidateServerHistoryCache(serverId: string): void {
+  const prefix = `${serverId}:`;
+  for (const key of historyIsolateCache.keys()) {
+    if (key.startsWith(prefix)) {
+      historyIsolateCache.delete(key);
+    }
+  }
+}
+
+function getCachedHistoryPayload(key: string, nowMs: number): Record<string, unknown> | null {
+  const hit = historyIsolateCache.get(key);
+  if (!hit) return null;
+  if (nowMs >= hit.expiresAtMs) {
+    historyIsolateCache.delete(key);
     return null;
   }
-  return res.data as Record<string, unknown>;
+  return hit.payload;
+}
+
+function setCachedHistoryPayload(
+  key: string,
+  payload: Record<string, unknown>,
+  ttlMs: number,
+  nowMs: number
+): void {
+  if (historyIsolateCache.size >= HISTORY_CACHE_MAX_ENTRIES) {
+    for (const [k, v] of historyIsolateCache) {
+      if (nowMs >= v.expiresAtMs) {
+        historyIsolateCache.delete(k);
+      }
+    }
+    while (historyIsolateCache.size >= HISTORY_CACHE_MAX_ENTRIES) {
+      const oldest = historyIsolateCache.keys().next().value;
+      if (oldest === undefined) break;
+      historyIsolateCache.delete(oldest);
+    }
+  }
+  historyIsolateCache.set(key, { expiresAtMs: nowMs + ttlMs, payload });
+}
+
+async function readJsonObject(
+  req: Request,
+  maxBytes = 64 * 1024,
+  opts?: { allowEmpty?: boolean }
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; status: 400 | 413; error: string }
+> {
+  const res = await readBoundedJson(req, maxBytes, opts);
+  if (!res.ok) return res;
+  if (!res.data || typeof res.data !== "object" || Array.isArray(res.data)) {
+    return { ok: false, status: 400, error: "请求体不是合法的 JSON 对象" };
+  }
+  return { ok: true, data: res.data as Record<string, unknown> };
+}
+
+async function verifySensitiveActionPassword(
+  req: Request,
+  env: Env,
+  rawPassword: unknown
+): Promise<Response | null> {
+  const clientIp = getClientIp(req);
+  const limitCheck = checkLoginRateLimit(clientIp);
+  if (!limitCheck.allowed) {
+    const waitMin = Math.max(1, Math.ceil(limitCheck.retryAfterSec / 60));
+    return Response.json(
+      { ok: false, error: `验证失败次数过多，请 ${waitMin} 分钟后再试` },
+      { status: 429, headers: { "Retry-After": String(limitCheck.retryAfterSec) } }
+    );
+  }
+  const isLocal = isLocalRequest(req);
+  if (!isLocal && !isAdminPasswordConfigured(env)) {
+    return Response.json(
+      { ok: false, error: "生产环境尚未配置 ADMIN_PASSWORD" },
+      { status: 503 }
+    );
+  }
+  const candidate = typeof rawPassword === "string" ? rawPassword : "";
+  if (!candidate) {
+    return Response.json(
+      { ok: false, error: "请输入当前管理员口令以确认该敏感操作" },
+      { status: 401 }
+    );
+  }
+  const valid = await verifyAdminPassword(env, candidate, isLocal);
+  if (!valid) {
+    const failState = recordLoginFailure(clientIp);
+    if (failState.locked) {
+      const waitMin = Math.max(1, Math.ceil(failState.retryAfterSec / 60));
+      return Response.json(
+        { ok: false, error: `口令连续错误过多，当前 IP 已临时锁定 ${waitMin} 分钟` },
+        { status: 429, headers: { "Retry-After": String(failState.retryAfterSec) } }
+      );
+    }
+    return Response.json(
+      { ok: false, error: `当前管理员口令不正确（还可尝试 ${failState.remainingAttempts} 次）` },
+      { status: 401 }
+    );
+  }
+  clearLoginFailures(clientIp);
+  return null;
 }
 
 function parseValidatedNumber(
@@ -238,10 +351,11 @@ export async function handleAuthLogin(req: Request, env: Env): Promise<Response>
     );
   }
 
-  const body = (await readJsonObject(req)) as { password?: unknown } | null;
-  if (!body) {
-    return Response.json({ ok: false, error: "请求格式错误" }, { status: 400 });
+  const bodyRes = await readJsonObject(req);
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
   }
+  const body = bodyRes.data as { password?: unknown };
 
   const isLocal = isLocalRequest(req);
   if (!isLocal && !isAdminPasswordConfigured(env)) {
@@ -322,7 +436,13 @@ export async function handlePasskeyLoginOptions(req: Request, env: Env): Promise
   }
   const res = await createLoginAssertionOptions(req, env);
   if (!res.ok) {
-    return Response.json({ ok: false, error: res.error }, { status: res.status });
+    return Response.json(
+      { ok: false, error: res.error },
+      {
+        status: res.status,
+        ...(res.status === 429 ? { headers: { "Retry-After": "60" } } : {}),
+      }
+    );
   }
   return Response.json({ ok: true, challenge_id: res.challenge_id, options: res.options });
 }
@@ -344,11 +464,11 @@ export async function handlePasskeyLoginVerify(req: Request, env: Env): Promise<
       { status: 503 }
     );
   }
-  const body = await readJsonObject(req);
-  if (!body) {
-    return Response.json({ ok: false, error: "请求格式错误" }, { status: 400 });
+  const bodyRes = await readJsonObject(req);
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
   }
-  const verified = await verifyLoginAssertion(req, env, body);
+  const verified = await verifyLoginAssertion(req, env, bodyRes.data);
   if (!verified.ok) {
     const failState = recordLoginFailure(clientIp);
     if (failState.locked) {
@@ -375,27 +495,56 @@ export async function handlePasskeyLoginVerify(req: Request, env: Env): Promise<
   );
 }
 
-export async function handlePasskeysList(env: Env): Promise<Response> {
-  const list = await loadStoredPasskeys(env);
-  return Response.json({ ok: true, passkeys: toPublicPasskeyList(list) });
+async function buildPasskeyRpMeta(req?: Request): Promise<{ rp_id: string; user_id: string }> {
+  if (!req) return { rp_id: "", user_id: "" };
+  const rp = resolveRpIdAndOrigin(req);
+  if (!rp.ok) return { rp_id: "", user_id: "" };
+  return { rp_id: rp.rpId, user_id: await derivePasskeyUserId(rp.rpId) };
+}
+
+export async function handlePasskeysList(req: Request, env: Env): Promise<Response> {
+  const [list, rpMeta] = await Promise.all([loadStoredPasskeys(env), buildPasskeyRpMeta(req)]);
+  return Response.json({
+    ok: true,
+    rp_id: rpMeta.rp_id,
+    user_id: rpMeta.user_id,
+    passkeys: toPublicPasskeyList(list),
+  });
 }
 
 export async function handlePasskeyRegisterOptions(req: Request, env: Env): Promise<Response> {
-  const body = (await readJsonObject(req)) || {};
+  const bodyRes = await readJsonObject(req, 16 * 1024, { allowEmpty: true });
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
+  }
+  const body = bodyRes.data;
+  const pwdErr = await verifySensitiveActionPassword(
+    req,
+    env,
+    body.current_password ?? body.password
+  );
+  if (pwdErr) return pwdErr;
+
   const label = typeof body.label === "string" ? body.label.trim() : "";
   const res = await createRegistrationOptions(req, env, label);
   if (!res.ok) {
-    return Response.json({ ok: false, error: res.error }, { status: res.status });
+    return Response.json(
+      { ok: false, error: res.error },
+      {
+        status: res.status,
+        ...(res.status === 429 ? { headers: { "Retry-After": "60" } } : {}),
+      }
+    );
   }
   return Response.json({ ok: true, challenge_id: res.challenge_id, options: res.options });
 }
 
 export async function handlePasskeyRegisterVerify(req: Request, env: Env): Promise<Response> {
-  const body = await readJsonObject(req);
-  if (!body) {
-    return Response.json({ ok: false, error: "请求格式错误" }, { status: 400 });
+  const bodyRes = await readJsonObject(req);
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
   }
-  const res = await verifyAndStoreRegistration(req, env, body);
+  const res = await verifyAndStoreRegistration(req, env, bodyRes.data);
   if (!res.ok) {
     return Response.json({ ok: false, error: res.error }, { status: res.status });
   }
@@ -410,12 +559,42 @@ export async function handlePasskeyRegisterVerify(req: Request, env: Env): Promi
       `已新增硬件通行密钥「${newest?.label || "Passkey"}」(${newest?.hint || ""})，支持指纹 / Face ID / Windows Hello 免口令解锁面板。`
     )
     .run();
-  return Response.json({ ok: true, passkeys: res.passkeys });
+  const rpMeta = await buildPasskeyRpMeta(req);
+  return Response.json({
+    ok: true,
+    rp_id: rpMeta.rp_id,
+    user_id: rpMeta.user_id,
+    passkeys: res.passkeys,
+  });
 }
 
-export async function handlePasskeyDelete(credentialId: string, env: Env): Promise<Response> {
-  const res = await deleteStoredPasskey(env, credentialId);
-  return Response.json({ ok: true, deleted: res.ok, passkeys: res.passkeys });
+export async function handlePasskeyDelete(
+  credentialId: string,
+  req: Request,
+  env: Env
+): Promise<Response> {
+  const bodyRes = await readJsonObject(req, 16 * 1024, { allowEmpty: true });
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
+  }
+  const pwdErr = await verifySensitiveActionPassword(
+    req,
+    env,
+    bodyRes.data.current_password ?? bodyRes.data.password
+  );
+  if (pwdErr) return pwdErr;
+
+  const [res, rpMeta] = await Promise.all([
+    deleteStoredPasskey(env, credentialId),
+    buildPasskeyRpMeta(req),
+  ]);
+  return Response.json({
+    ok: true,
+    deleted: res.ok,
+    rp_id: rpMeta.rp_id,
+    user_id: rpMeta.user_id,
+    passkeys: res.passkeys,
+  });
 }
 
 export async function handleOverview(env: Env, req?: Request): Promise<Response> {
@@ -485,47 +664,32 @@ export async function handleServerHistory(
   url: URL,
   env: Env
 ): Promise<Response> {
-  const range = url.searchParams.get("range") || "24h";
-  const nowSec = Math.floor(Date.now() / 1000);
+  const rawRange = (url.searchParams.get("range") || "24h").trim();
+  const range: HistoryRange =
+    rawRange === "24h" || rawRange === "7d" || rawRange === "30d" || rawRange === "90d"
+      ? rawRange
+      : "30d";
+  const skipCache =
+    url.searchParams.get("nocache") === "1" || url.searchParams.get("nocache") === "true";
+  const nowMs = Date.now();
+  const cacheKey = `${serverId}:${range}`;
 
-  if (range === "24h" || range === "7d") {
-    const windowSec = range === "24h" ? 24 * 3600 : 7 * 86400;
-    const since = nowSec - windowSec;
-
-    if (range === "24h") {
-      // 1-minute raw detail (~1440 points max; downsample to 5-min buckets if dense for smooth SVG)
-      const { results } = await env.DB.prepare(
-        `SELECT
-           (ts / 300) * 300 AS bucket_ts,
-           ROUND(AVG(cpu_pct), 1) AS cpu_avg,
-           ROUND(MAX(cpu_pct), 1) AS cpu_max,
-           ROUND(AVG(mem_pct), 1) AS mem_avg,
-           ROUND(MAX(disk_pct), 1) AS disk_pct,
-           CAST(AVG(rx_rate_bps) AS INTEGER) AS rx_rate_bps,
-           CAST(AVG(tx_rate_bps) AS INTEGER) AS tx_rate_bps,
-           SUM(rx_delta_bytes) AS rx_bytes,
-           SUM(tx_delta_bytes) AS tx_bytes
-         FROM metrics_raw
-         WHERE server_id = ? AND ts >= ?
-         GROUP BY (ts / 300) * 300
-         ORDER BY bucket_ts ASC`
-      )
-        .bind(serverId, since)
-        .all();
-
-      return Response.json({
-        ok: true,
-        source: "metrics_raw",
-        granularity: "5m (自 1m 原始表实时聚合)",
-        range,
-        points: results,
-      });
+  if (!skipCache) {
+    const cached = getCachedHistoryPayload(cacheKey, nowMs);
+    if (cached) {
+      return Response.json(cached, { headers: { "X-History-Cache": "HIT" } });
     }
+  }
 
-    // 7d: group 1m raw points into 30-minute buckets (~336 points)
+  const nowSec = Math.floor(nowMs / 1000);
+  let payload: Record<string, unknown>;
+
+  if (range === "24h") {
+    const since = nowSec - 24 * 3600;
+    // 1-minute raw detail (~1440 points max; downsample to 5-min buckets for smooth SVG)
     const { results } = await env.DB.prepare(
       `SELECT
-         (ts / 1800) * 1800 AS bucket_ts,
+         (ts / 300) * 300 AS bucket_ts,
          ROUND(AVG(cpu_pct), 1) AS cpu_avg,
          ROUND(MAX(cpu_pct), 1) AS cpu_max,
          ROUND(AVG(mem_pct), 1) AS mem_avg,
@@ -536,83 +700,87 @@ export async function handleServerHistory(
          SUM(tx_delta_bytes) AS tx_bytes
        FROM metrics_raw
        WHERE server_id = ? AND ts >= ?
-       GROUP BY (ts / 1800) * 1800
+       GROUP BY (ts / 300) * 300
        ORDER BY bucket_ts ASC`
     )
       .bind(serverId, since)
       .all();
 
-    return Response.json({
+    payload = {
       ok: true,
       source: "metrics_raw",
-      granularity: "30m (自 7 天 1m 明细聚合)",
+      granularity: "5m (自 1m 原始表实时聚合)",
       range,
       points: results,
-    });
+    };
+  } else {
+    // 7d / 30d / 90d -> query `metrics_hourly` PLUS live un-rolled-up current hour from `metrics_raw`
+    // Cuts 7d D1 rows_read by ~45x-60x (~168 hourly rows + <=60 live rows vs ~10,080 raw rows)
+    // while keeping zero 59-minute blind spot and exact sample-weighted averaging.
+    const days = range === "7d" ? 7 : range === "90d" ? 90 : 30;
+    const since = nowSec - days * 86400;
+    const bucketSec = days === 90 ? 6 * 3600 : 3600;
+    const currentHourFloor = Math.floor(nowSec / 3600) * 3600;
+    const liveRawSince = Math.max(since, currentHourFloor);
+
+    const { results } = await env.DB.prepare(
+      `SELECT
+         CAST(hour_ts / ? AS INTEGER) * ? AS bucket_ts,
+         ROUND(SUM(cpu_avg * samples) / MAX(1, SUM(samples)), 1) AS cpu_avg,
+         ROUND(MAX(cpu_max), 1) AS cpu_max,
+         ROUND(SUM(mem_avg * samples) / MAX(1, SUM(samples)), 1) AS mem_avg,
+         ROUND(MAX(disk_max), 1) AS disk_pct,
+         MAX(rx_rate_max) AS rx_rate_bps,
+         MAX(tx_rate_max) AS tx_rate_bps,
+         SUM(rx_bytes) AS rx_bytes,
+         SUM(tx_bytes) AS tx_bytes
+       FROM (
+         SELECT hour_ts, samples, cpu_avg, cpu_max, mem_avg, disk_max, rx_rate_max, tx_rate_max, rx_bytes, tx_bytes
+         FROM metrics_hourly
+         WHERE server_id = ? AND hour_ts >= ? AND hour_ts < ?
+         UNION ALL
+         SELECT
+           (ts / 3600) * 3600 AS hour_ts,
+           COUNT(*) AS samples,
+           AVG(cpu_pct) AS cpu_avg,
+           MAX(cpu_pct) AS cpu_max,
+           AVG(mem_pct) AS mem_avg,
+           MAX(disk_pct) AS disk_max,
+           MAX(rx_rate_bps) AS rx_rate_max,
+           MAX(tx_rate_bps) AS tx_rate_max,
+           SUM(rx_delta_bytes) AS rx_bytes,
+           SUM(tx_delta_bytes) AS tx_bytes
+         FROM metrics_raw
+         WHERE server_id = ? AND ts >= ?
+         GROUP BY (ts / 3600) * 3600
+       )
+       GROUP BY CAST(hour_ts / ? AS INTEGER) * ?
+       ORDER BY bucket_ts ASC`
+    )
+      .bind(
+        bucketSec,
+        bucketSec,
+        serverId,
+        since,
+        currentHourFloor,
+        serverId,
+        liveRawSince,
+        bucketSec,
+        bucketSec
+      )
+      .all();
+
+    payload = {
+      ok: true,
+      source: "metrics_hourly+live",
+      granularity: days === 90 ? "6h (小时归档 + 实时分钟尾段加权)" : "1h (小时归档 + 实时分钟尾段)",
+      range,
+      points: results,
+    };
   }
 
-  // 30d or 90d -> query `metrics_hourly` PLUS live un-rolled-up current hour from `metrics_raw`
-  // (eliminates up-to-59-minute lag on 30d/90d charts and applies sample-weighted averaging)
-  const days = range === "90d" ? 90 : 30;
-  const since = nowSec - days * 86400;
-  const bucketSec = days === 90 ? 6 * 3600 : 3600;
-  const currentHourFloor = Math.floor(nowSec / 3600) * 3600;
-  const liveRawSince = Math.max(since, currentHourFloor);
-
-  const { results } = await env.DB.prepare(
-    `SELECT
-       CAST(hour_ts / ? AS INTEGER) * ? AS bucket_ts,
-       ROUND(SUM(cpu_avg * samples) / MAX(1, SUM(samples)), 1) AS cpu_avg,
-       ROUND(MAX(cpu_max), 1) AS cpu_max,
-       ROUND(SUM(mem_avg * samples) / MAX(1, SUM(samples)), 1) AS mem_avg,
-       ROUND(MAX(disk_max), 1) AS disk_pct,
-       MAX(rx_rate_max) AS rx_rate_bps,
-       MAX(tx_rate_max) AS tx_rate_bps,
-       SUM(rx_bytes) AS rx_bytes,
-       SUM(tx_bytes) AS tx_bytes
-     FROM (
-       SELECT hour_ts, samples, cpu_avg, cpu_max, mem_avg, disk_max, rx_rate_max, tx_rate_max, rx_bytes, tx_bytes
-       FROM metrics_hourly
-       WHERE server_id = ? AND hour_ts >= ? AND hour_ts < ?
-       UNION ALL
-       SELECT
-         (ts / 3600) * 3600 AS hour_ts,
-         COUNT(*) AS samples,
-         AVG(cpu_pct) AS cpu_avg,
-         MAX(cpu_pct) AS cpu_max,
-         AVG(mem_pct) AS mem_avg,
-         MAX(disk_pct) AS disk_max,
-         MAX(rx_rate_bps) AS rx_rate_max,
-         MAX(tx_rate_bps) AS tx_rate_max,
-         SUM(rx_delta_bytes) AS rx_bytes,
-         SUM(tx_delta_bytes) AS tx_bytes
-       FROM metrics_raw
-       WHERE server_id = ? AND ts >= ?
-       GROUP BY (ts / 3600) * 3600
-     )
-     GROUP BY CAST(hour_ts / ? AS INTEGER) * ?
-     ORDER BY bucket_ts ASC`
-  )
-    .bind(
-      bucketSec,
-      bucketSec,
-      serverId,
-      since,
-      currentHourFloor,
-      serverId,
-      liveRawSince,
-      bucketSec,
-      bucketSec
-    )
-    .all();
-
-  return Response.json({
-    ok: true,
-    source: "metrics_hourly+live",
-    granularity: days === 90 ? "6h (小时归档 + 实时分钟尾段加权)" : "1h (小时归档 + 实时分钟尾段)",
-    range,
-    points: results,
-  });
+  setCachedHistoryPayload(cacheKey, payload, HISTORY_CACHE_TTL_MS[range], nowMs);
+  return Response.json(payload, { headers: { "X-History-Cache": "MISS" } });
 }
 
 export async function handleEventsList(url: URL, env: Env): Promise<Response> {
@@ -678,11 +846,11 @@ interface UpsertServerBody {
 }
 
 export async function handleCreateServer(req: Request, env: Env): Promise<Response> {
-  const rawBody = await readJsonObject(req);
-  if (!rawBody) {
-    return Response.json({ ok: false, error: "请求体不是合法的 JSON 对象" }, { status: 400 });
+  const bodyRes = await readJsonObject(req);
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
   }
-  const body = rawBody as UpsertServerBody;
+  const body = bodyRes.data as UpsertServerBody;
   const name = typeof body.name === "string" ? body.name.trim().slice(0, 64) : "";
   if (!name) {
     return Response.json({ ok: false, error: "节点名称不能为空" }, { status: 400 });
@@ -828,11 +996,11 @@ export async function handleUpdateServer(
   req: Request,
   env: Env
 ): Promise<Response> {
-  const rawBody = await readJsonObject(req);
-  if (!rawBody) {
-    return Response.json({ ok: false, error: "请求体不是合法的 JSON 对象" }, { status: 400 });
+  const bodyRes = await readJsonObject(req);
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
   }
-  const body = rawBody as UpsertServerBody;
+  const body = bodyRes.data as UpsertServerBody;
 
   const existing = await env.DB.prepare("SELECT * FROM servers WHERE id = ?")
     .bind(serverId)
@@ -1112,12 +1280,14 @@ export async function handleRotateToken(serverId: string, env: Env): Promise<Res
 }
 
 export async function handleReorderServers(req: Request, env: Env): Promise<Response> {
-  let body: { ids?: unknown };
-  try {
-    body = (await req.json()) as { ids?: unknown };
-  } catch {
+  const parsed = await readBoundedJson(req, 64 * 1024);
+  if (!parsed.ok) {
+    return Response.json({ ok: false, error: parsed.error }, { status: parsed.status });
+  }
+  if (!parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) {
     return Response.json({ ok: false, error: "请求格式错误" }, { status: 400 });
   }
+  const body = parsed.data as { ids?: unknown };
 
   if (!Array.isArray(body.ids) || body.ids.length === 0) {
     return Response.json({ ok: false, error: "排序列表不能为空" }, { status: 400 });
@@ -1157,6 +1327,7 @@ export async function handleDeleteServer(serverId: string, env: Env): Promise<Re
     env.DB.prepare("DELETE FROM metrics_raw WHERE server_id = ?").bind(serverId),
     env.DB.prepare("DELETE FROM metrics_hourly WHERE server_id = ?").bind(serverId),
   ]);
+  invalidateServerHistoryCache(serverId);
   return Response.json({ ok: true });
 }
 
@@ -1224,10 +1395,11 @@ export async function handleMuteServer(
   req: Request,
   env: Env
 ): Promise<Response> {
-  const rawBody = await readJsonObject(req);
-  if (!rawBody) {
-    return Response.json({ ok: false, error: "请求体不是合法的 JSON 对象" }, { status: 400 });
+  const bodyRes = await readJsonObject(req);
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
   }
+  const rawBody = bodyRes.data;
   const minRes = parseValidatedNumber(rawBody.minutes, 0, 0, 10080, "静音分钟数", true);
   if (!minRes.ok) {
     return Response.json({ ok: false, error: minRes.error }, { status: 400 });
@@ -1309,10 +1481,11 @@ export async function handleGetSettings(env: Env, req?: Request): Promise<Respon
 }
 
 export async function handlePutSettings(req: Request, env: Env): Promise<Response> {
-  const rawBody = await readJsonObject(req);
-  if (!rawBody) {
-    return Response.json({ ok: false, error: "请求体不是合法的 JSON 对象" }, { status: 400 });
+  const bodyRes = await readJsonObject(req);
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
   }
+  const rawBody = bodyRes.data;
   const body = rawBody as {
     provider?: unknown;
     emailFrom?: unknown;

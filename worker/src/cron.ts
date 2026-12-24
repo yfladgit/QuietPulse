@@ -47,32 +47,37 @@ export async function dispatchWeeklyHealthDigest(
   const currentHourFloor = Math.floor(nowSec / 3600) * 3600;
   const hourlySince = Math.floor(weekAgoSec / 3600) * 3600;
 
-  // Aggregate 7-day sample counts from completed hours + current live hour
-  const [hourlyRes, liveHourRes] = await Promise.all([
-    env.DB.prepare(
-      `SELECT server_id, SUM(samples) AS cnt
-       FROM metrics_hourly
-       WHERE hour_ts >= ? AND hour_ts < ?
-       GROUP BY server_id`
-    )
-      .bind(hourlySince, currentHourFloor)
-      .all<{ server_id: string; cnt: number }>(),
-    env.DB.prepare(
-      `SELECT server_id, COUNT(*) AS cnt
-       FROM metrics_raw
-       WHERE ts >= ?
-       GROUP BY server_id`
-    )
-      .bind(currentHourFloor)
-      .all<{ server_id: string; cnt: number }>(),
-  ]);
-
+  // Aggregate 7-day sample counts from completed hours + current live hour using
+  // PRIMARY KEY (server_id, hour_ts/ts) range seeks (avoids full-table SCAN after 0004).
   const sampleCountMap = new Map<string, number>();
-  for (const r of hourlyRes.results) {
-    sampleCountMap.set(r.server_id, Number(r.cnt || 0));
+  const digestQueries: D1PreparedStatement[] = [];
+  for (let i = 0; i < servers.length; i += ROLLUP_SERVER_CHUNK_SIZE) {
+    const chunkIds = servers.slice(i, i + ROLLUP_SERVER_CHUNK_SIZE).map((s) => s.id);
+    const placeholders = chunkIds.map(() => "?").join(", ");
+    digestQueries.push(
+      env.DB.prepare(
+        `SELECT server_id, SUM(samples) AS cnt
+         FROM metrics_hourly
+         WHERE server_id IN (${placeholders}) AND hour_ts >= ? AND hour_ts < ?
+         GROUP BY server_id`
+      ).bind(...chunkIds, hourlySince, currentHourFloor),
+      env.DB.prepare(
+        `SELECT server_id, COUNT(*) AS cnt
+         FROM metrics_raw
+         WHERE server_id IN (${placeholders}) AND ts >= ?
+         GROUP BY server_id`
+      ).bind(...chunkIds, currentHourFloor)
+    );
   }
-  for (const r of liveHourRes.results) {
-    sampleCountMap.set(r.server_id, (sampleCountMap.get(r.server_id) || 0) + Number(r.cnt || 0));
+
+  const digestResults =
+    digestQueries.length > 0
+      ? await env.DB.batch<{ server_id: string; cnt: number }>(digestQueries)
+      : [];
+  for (const res of digestResults) {
+    for (const r of res.results || []) {
+      sampleCountMap.set(r.server_id, (sampleCountMap.get(r.server_id) || 0) + Number(r.cnt || 0));
+    }
   }
 
   let onlineCount = 0;
@@ -708,19 +713,28 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
       }
     }
 
-    // Prune expired single-use enrollment tokens left in kv_meta
-    const enrollRows = await env.DB.prepare(
-      "SELECT key, value FROM kv_meta WHERE key LIKE 'enroll:%'"
-    ).all<{ key: string; value: string }>();
-    const expiredEnrollStmts: D1PreparedStatement[] = [];
-    for (const row of enrollRows.results) {
+    // Prune expired single-use enrollment tokens & abandoned Passkey challenges left in kv_meta
+    const [enrollRows, pkChalRows] = await Promise.all([
+      env.DB.prepare("SELECT key, value FROM kv_meta WHERE key >= 'enroll:' AND key < 'enroll;'").all<{
+        key: string;
+        value: string;
+      }>(),
+      env.DB.prepare(
+        "SELECT key, value FROM kv_meta WHERE key >= 'pkchal:' AND key < 'pkchal;' LIMIT 200"
+      ).all<{
+        key: string;
+        value: string;
+      }>(),
+    ]);
+    const expiredMetaStmts: D1PreparedStatement[] = [];
+    for (const row of [...enrollRows.results, ...pkChalRows.results]) {
       try {
         const rec = JSON.parse(row.value) as { expires_at?: number };
         if (!rec.expires_at || rec.expires_at <= nowSec) {
-          expiredEnrollStmts.push(env.DB.prepare("DELETE FROM kv_meta WHERE key = ?").bind(row.key));
+          expiredMetaStmts.push(env.DB.prepare("DELETE FROM kv_meta WHERE key = ?").bind(row.key));
         }
       } catch {
-        expiredEnrollStmts.push(env.DB.prepare("DELETE FROM kv_meta WHERE key = ?").bind(row.key));
+        expiredMetaStmts.push(env.DB.prepare("DELETE FROM kv_meta WHERE key = ?").bind(row.key));
       }
     }
 
@@ -746,7 +760,7 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
     await env.DB.batch([
       ...purgeStmts,
       env.DB.prepare("DELETE FROM events WHERE ts < ?").bind(nowSec - EVENTS_RETENTION_SEC),
-      ...expiredEnrollStmts,
+      ...expiredMetaStmts,
       env.DB.prepare(
         "INSERT OR REPLACE INTO kv_meta (key, value, updated_at) VALUES ('last_daily_maint', ?, ?)"
       ).bind(todayKey, nowSec),
