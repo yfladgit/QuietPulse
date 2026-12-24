@@ -219,6 +219,51 @@ export interface PasskeyPublicItem {
   last_used_at: number;
 }
 
+export interface ReadOnlyTokenItem {
+  id: string;
+  label: string;
+  hint: string;
+  include_notes: boolean;
+  created_at: number;
+}
+
+export interface CfUsagePublicConfig {
+  enabled: boolean;
+  accountId: string;
+  databaseId: string;
+  scriptName: string;
+  has_token: boolean;
+  token_hint: string;
+  token_decrypt_error: boolean;
+}
+
+export interface CfUsageMetrics {
+  date_utc: string;
+  fetched_at: number;
+  cached: boolean;
+  d1_rows_read: number;
+  d1_rows_read_limit: number;
+  d1_reads_pct: number;
+  d1_rows_written: number;
+  d1_rows_written_limit: number;
+  d1_writes_pct: number;
+  d1_read_queries: number;
+  d1_write_queries: number;
+  worker_requests: number;
+  worker_requests_limit: number;
+  worker_requests_pct: number;
+  worker_errors: number;
+}
+
+export interface CfUsageResponse {
+  ok: boolean;
+  enabled: boolean;
+  configured: boolean;
+  config: CfUsagePublicConfig;
+  usage: CfUsageMetrics | null;
+  error?: string;
+}
+
 export interface ProjectMeta {
   update_check_enabled: boolean;
   repo: string;

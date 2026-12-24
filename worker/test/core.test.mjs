@@ -18,6 +18,8 @@ await build({
     resolve(root, "src/billing.ts"),
     resolve(root, "src/auth.ts"),
     resolve(root, "src/passkey.ts"),
+    resolve(root, "src/ro-tokens.ts"),
+    resolve(root, "src/cf-usage.ts"),
     resolve(root, "src/notify.ts"),
     resolve(root, "src/smtp.ts"),
     resolve(root, "src/enroll.ts"),
@@ -42,6 +44,8 @@ const workerEntry = (await import(pathToFileURL(join(tmp, "src/index.js")).href)
 const billing = await import(pathToFileURL(join(tmp, "src/billing.js")).href);
 const auth = await import(pathToFileURL(join(tmp, "src/auth.js")).href);
 const passkey = await import(pathToFileURL(join(tmp, "src/passkey.js")).href);
+const roTokens = await import(pathToFileURL(join(tmp, "src/ro-tokens.js")).href);
+const cfUsage = await import(pathToFileURL(join(tmp, "src/cf-usage.js")).href);
 const notify = await import(pathToFileURL(join(tmp, "src/notify.js")).href);
 const smtp = await import(pathToFileURL(join(tmp, "src/smtp.js")).href);
 const enroll = await import(pathToFileURL(join(tmp, "src/enroll.js")).href);
@@ -5786,6 +5790,369 @@ test("v1.5.0 M3: TCP sustained alerts, Custom Template Webhook escaping/SSRF, Di
   const compactText = notify.formatAlertCompactText(evilMsg, "en");
   assert.ok(compactText.includes("Node: "));
   assert.ok(compactText.includes("\r\n"));
+});
+
+test("v1.5.0 M4: revocable read-only qpro_ tokens (0 D1 reads on invalid prefix, 3-route whitelist, PII redaction, rate limit) and CF GraphQL usage", async () => {
+  roTokens.resetRoTokenRateLimiterForTest();
+  auth.resetLoginRateLimiterForTest();
+  cfUsage.resetCfUsageCacheForTest();
+
+  const queryLog = [];
+  const db = createTestD1(queryLog);
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: "m4-strong-admin-password",
+    SESSION_SECRET: "m4-vault-master-secret-0123456789abcdef",
+    ALERT_EMAIL_PROVIDER: "console",
+    ALERT_EMAIL_TO: "private-ops@example.com",
+  };
+
+  // Seed one node with private notes & custom report origin
+  const createdSrv = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Tokyo-Private-01",
+          region_code: "JP",
+          notes: "Root SSH port 22222 / private vendor info",
+        }),
+      }),
+      env
+    )
+  ).json();
+
+  await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        emailTo: "private-ops@example.com",
+        customReportOrigin: "https://ingest.example.com",
+      }),
+    }),
+    env
+  );
+
+  // 1. Invalid prefix / malformed Bearer tokens MUST return 401 with ZERO D1 reads
+  queryLog.length = 0;
+  for (const badHeader of ["Bearer not_qpro_token", "Bearer qpro_tooshort", "Bearer qp_agent_1234567890"]) {
+    const r = await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/overview", {
+        headers: { Authorization: badHeader },
+      }),
+      env
+    );
+    assert.equal(r.status, 401);
+  }
+  assert.equal(queryLog.length, 0, "Invalid prefix Bearer tokens must touch D1 0 times");
+
+  // 2. Admin login + secondary password verification when issuing read-only token
+  const { cookie } = await auth.createSessionCookie(env, true);
+  const cookiePair = cookie.split(";")[0];
+
+  const badPwdCreate = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/ro-tokens", {
+      method: "POST",
+      headers: {
+        Cookie: cookiePair,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ label: "Widget", current_password: "wrong-password" }),
+    }),
+    env
+  );
+  assert.equal(badPwdCreate.status, 401);
+
+  const okCreateResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/ro-tokens", {
+      method: "POST",
+      headers: {
+        Cookie: cookiePair,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        label: "iPhone Scriptable",
+        include_notes: false,
+        current_password: env.ADMIN_PASSWORD,
+      }),
+    }),
+    env
+  );
+  assert.equal(okCreateResp.status, 200);
+  const okCreate = await okCreateResp.json();
+  assert.match(okCreate.token, /^qpro_[a-f0-9]{48}$/);
+  assert.equal(okCreate.tokens.length, 1);
+  assert.equal(okCreate.tokens[0].token_hash, undefined);
+
+  // Also issue a second token with include_notes: true
+  const withNotesResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/ro-tokens", {
+      method: "POST",
+      headers: {
+        Cookie: cookiePair,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        label: "Internal Display",
+        include_notes: true,
+        current_password: env.ADMIN_PASSWORD,
+      }),
+    }),
+    env
+  );
+  assert.equal(withNotesResp.status, 200);
+  const withNotes = await withNotesResp.json();
+
+  // 3. Valid qpro_ token: allowed on 3 read-only routes ONLY, 0 D1 writes, PII redacted
+  queryLog.length = 0;
+  const roOverviewResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/overview", {
+      headers: { Authorization: `Bearer ${okCreate.token}` },
+    }),
+    env
+  );
+  assert.equal(roOverviewResp.status, 200);
+  const roOverview = await roOverviewResp.json();
+  assert.equal(roOverview.notify_summary.email_to, "");
+  assert.equal(roOverview.custom_report_origin, "");
+  assert.equal(roOverview.default_dev_password, false);
+  assert.equal(roOverview.servers[0].token_hint, "");
+  assert.equal(roOverview.servers[0].notes, "");
+  assert.equal(
+    queryLog.some((q) => /^\s*(INSERT|UPDATE|DELETE)\b/i.test(q)),
+    false,
+    "Read-only token requests must perform 0 D1 writes"
+  );
+
+  // Second token with include_notes=true sees notes, still redacts email & token_hint
+  const roNotesOv = await (
+    await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/overview", {
+        headers: { Authorization: `Bearer ${withNotes.token}` },
+      }),
+      env
+    )
+  ).json();
+  assert.equal(roNotesOv.servers[0].notes, "Root SSH port 22222 / private vendor info");
+  assert.equal(roNotesOv.servers[0].token_hint, "");
+  assert.equal(roNotesOv.notify_summary.email_to, "");
+
+  // History and events allowed
+  const roHistResp = await workerEntry.fetch(
+    new Request(`https://pulse.example.com/api/v1/servers/${createdSrv.id}/history?range=24h`, {
+      headers: { Authorization: `Bearer ${okCreate.token}` },
+    }),
+    env
+  );
+  assert.equal(roHistResp.status, 200);
+
+  const roEvResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/events", {
+      headers: { Authorization: `Bearer ${okCreate.token}` },
+    }),
+    env
+  );
+  assert.equal(roEvResp.status, 200);
+
+  // Strict 403 rejection on ALL admin & write endpoints
+  for (const [method, path] of [
+    ["GET", "/api/v1/settings"],
+    ["PUT", "/api/v1/settings"],
+    ["GET", "/api/v1/backup/export"],
+    ["GET", "/api/v1/auth/ro-tokens"],
+    ["GET", "/api/v1/auth/passkeys"],
+    ["GET", "/api/v1/system/cf-usage"],
+    ["POST", "/api/v1/servers"],
+    ["DELETE", `/api/v1/servers/${createdSrv.id}`],
+  ]) {
+    const denied = await workerEntry.fetch(
+      new Request(`https://pulse.example.com${path}`, {
+        method,
+        headers: { Authorization: `Bearer ${okCreate.token}` },
+      }),
+      env
+    );
+    assert.equal(denied.status, 403, `Expected 403 for ${method} ${path}`);
+  }
+
+  // 4. Revocation immediately invalidates the token
+  const revResp = await workerEntry.fetch(
+    new Request(`https://pulse.example.com/api/v1/auth/ro-tokens/${okCreate.item.id}/delete`, {
+      method: "POST",
+      headers: {
+        Cookie: cookiePair,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ current_password: env.ADMIN_PASSWORD }),
+    }),
+    env
+  );
+  assert.equal(revResp.status, 200);
+  const afterRev = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/overview", {
+      headers: { Authorization: `Bearer ${okCreate.token}` },
+    }),
+    env
+  );
+  assert.equal(afterRev.status, 401);
+
+  // 5. Isolated rate limiter: 20 bad qpro_ guesses lock at 429 (0 D1 reads) without locking admin login
+  const badValidShape = `qpro_${"a".repeat(48)}`;
+  for (let i = 0; i < 20; i++) {
+    const r = await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/overview", {
+        headers: {
+          Authorization: `Bearer ${badValidShape}`,
+          "CF-Connecting-IP": "203.0.113.77",
+        },
+      }),
+      env
+    );
+    assert.equal(r.status, 401);
+  }
+  queryLog.length = 0;
+  const lockedRo = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/overview", {
+      headers: {
+        Authorization: `Bearer ${badValidShape}`,
+        "CF-Connecting-IP": "203.0.113.77",
+      },
+    }),
+    env
+  );
+  assert.equal(lockedRo.status, 429);
+  assert.equal(queryLog.length, 0, "Rate-limited qpro_ request must perform 0 D1 reads");
+  assert.equal(auth.checkLoginRateLimit("203.0.113.77").allowed, true);
+
+  // 6. Optional Cloudflare GraphQL Real Usage panel: validation, AES-GCM storage, 5m cache & error redaction
+  const badAccResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/system/cf-usage", {
+      method: "PUT",
+      headers: {
+        Cookie: cookiePair,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ enabled: true, accountId: "not-32-hex" }),
+    }),
+    env
+  );
+  assert.equal(badAccResp.status, 400);
+
+  const cfSecretToken = "cf_analytics_ro_secret_token_9876543210";
+  const saveCfResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/system/cf-usage", {
+      method: "PUT",
+      headers: {
+        Cookie: cookiePair,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        enabled: true,
+        accountId: "0123456789abcdef0123456789abcdef",
+        databaseId: "11111111-2222-3333-4444-555555555555",
+        scriptName: "quietpulse",
+        apiToken: cfSecretToken,
+      }),
+    }),
+    env
+  );
+  assert.equal(saveCfResp.status, 200);
+  const saveCfData = await saveCfResp.json();
+  assert.equal(saveCfData.config.has_token, true);
+  assert.equal(JSON.stringify(saveCfData).includes(cfSecretToken), false);
+
+  let graphqlCalls = 0;
+  cfUsage.setCfUsageFetchForTest(async (url, init) => {
+    graphqlCalls += 1;
+    assert.equal(String(url), "https://api.cloudflare.com/client/v4/graphql");
+    assert.equal(init.headers.Authorization, `Bearer ${cfSecretToken}`);
+    return new Response(
+      JSON.stringify({
+        data: {
+          viewer: {
+            accounts: [
+              {
+                d1AnalyticsAdaptiveGroups: [
+                  { sum: { readQueries: 5000, writeQueries: 1200, rowsRead: 250000, rowsWritten: 25000 } },
+                ],
+                workersInvocationsAdaptive: [{ sum: { requests: 15000, errors: 1 } }],
+              },
+            ],
+          },
+        },
+      }),
+      { status: 200 }
+    );
+  });
+
+  try {
+    const u1 = await (
+      await workerEntry.fetch(
+        new Request("https://pulse.example.com/api/v1/system/cf-usage", {
+          headers: { Cookie: cookiePair },
+        }),
+        env
+      )
+    ).json();
+    assert.equal(u1.ok, true);
+    assert.equal(u1.usage.cached, false);
+    assert.equal(u1.usage.d1_rows_read, 250000);
+    assert.equal(u1.usage.d1_reads_pct, 5);
+    assert.equal(u1.usage.d1_rows_written, 25000);
+    assert.equal(u1.usage.d1_writes_pct, 25);
+    assert.equal(u1.usage.worker_requests, 15000);
+    assert.equal(u1.usage.worker_requests_pct, 15);
+    assert.equal(graphqlCalls, 1);
+
+    // 2nd call hits 5-minute Isolate cache
+    const u2 = await (
+      await workerEntry.fetch(
+        new Request("https://pulse.example.com/api/v1/system/cf-usage", {
+          headers: { Cookie: cookiePair },
+        }),
+        env
+      )
+    ).json();
+    assert.equal(u2.usage.cached, true);
+    assert.equal(graphqlCalls, 1);
+
+    // ?force=1 bypasses cache
+    const u3 = await (
+      await workerEntry.fetch(
+        new Request("https://pulse.example.com/api/v1/system/cf-usage?force=1", {
+          headers: { Cookie: cookiePair },
+        }),
+        env
+      )
+    ).json();
+    assert.equal(u3.usage.cached, false);
+    assert.equal(graphqlCalls, 2);
+
+    // Error fallback redacts secret token
+    cfUsage.setCfUsageFetchForTest(async () => {
+      return new Response(`forbidden for ${cfSecretToken}`, { status: 403 });
+    });
+    const uErr = await (
+      await workerEntry.fetch(
+        new Request("https://pulse.example.com/api/v1/system/cf-usage?force=1", {
+          headers: { Cookie: cookiePair },
+        }),
+        env
+      )
+    ).json();
+    assert.equal(uErr.ok, true);
+    assert.equal(uErr.usage, null);
+    assert.equal(uErr.error.includes(cfSecretToken), false);
+    assert.match(uErr.error, /HTTP 403/);
+  } finally {
+    cfUsage.setCfUsageFetchForTest(null);
+  }
 });
 
 

@@ -87,6 +87,13 @@ import {
   verifyLoginAssertion,
 } from "./passkey";
 import {
+  createReadOnlyToken,
+  deleteReadOnlyToken,
+  loadStoredReadOnlyTokens,
+  toPublicReadOnlyTokens,
+} from "./ro-tokens";
+import { queryCloudflareRealUsage, updateCfUsageConfig } from "./cf-usage";
+import {
   HISTORY_CACHE_EMPTY_TTL_MS,
   HISTORY_CACHE_TTL_MS,
   getCachedHistoryPayload,
@@ -601,16 +608,33 @@ export async function handlePasskeyDelete(
   });
 }
 
-export async function handleOverview(env: Env, req?: Request): Promise<Response> {
+export type OverviewAuthScope =
+  | { role: "admin" }
+  | { role: "readonly"; includeNotes: boolean };
+
+export async function handleOverview(
+  env: Env,
+  req?: Request,
+  scope: OverviewAuthScope = { role: "admin" }
+): Promise<Response> {
   const nowSec = Math.floor(Date.now() / 1000);
   const allowDevKey = req ? isLocalRequest(req) : true;
+  const isReadOnly = scope.role === "readonly";
   // Read ONLY `servers` + `kv_meta(notify_settings)` — avoids scanning `events` on every 30s dashboard poll
   const [srvRes, notifyState] = await Promise.all([
     env.DB.prepare("SELECT * FROM servers ORDER BY sort_order ASC, created_at ASC").all<ServerRow>(),
     loadResolvedNotifyState(env, allowDevKey),
   ]);
 
-  const servers = srvRes.results.map((s) => serializeServerForClient(s, nowSec));
+  const servers = srvRes.results.map((s) => {
+    const serialized = serializeServerForClient(s, nowSec);
+    if (!isReadOnly) return serialized;
+    return {
+      ...serialized,
+      token_hint: "",
+      notes: scope.includeNotes ? serialized.notes : "",
+    };
+  });
   const notifySettings = notifyState.publicSettings;
   const notifyStatus = evaluateNotifyConfigStatus(notifySettings, env, notifyState.credentials);
 
@@ -630,15 +654,15 @@ export async function handleOverview(env: Env, req?: Request): Promise<Response>
   return Response.json({
     ok: true,
     worker_version: WORKER_VERSION,
-    custom_report_origin: notifySettings.customReportOrigin || "",
+    custom_report_origin: isReadOnly ? "" : notifySettings.customReportOrigin || "",
     server_time: nowSec,
-    default_dev_password: isUsingDefaultDevPassword(env, req),
+    default_dev_password: isReadOnly ? false : isUsingDefaultDevPassword(env, req),
     servers,
     recent_events: [],
     notify_summary: {
       provider: notifySettings.provider,
       enabled: notifySettings.enabled,
-      email_to: notifySettings.emailTo,
+      email_to: isReadOnly ? "" : notifySettings.emailTo,
       wecom_enabled: notifySettings.wecomEnabled,
       telegram_enabled: notifySettings.telegramEnabled,
       bark_enabled: notifySettings.barkEnabled,
@@ -2728,4 +2752,101 @@ export async function handleSystemUpdateCheck(url: URL, env: Env): Promise<Respo
   const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
   const result = await checkUpstreamRelease(env, { force });
   return Response.json(result, { status: 200 });
+}
+
+export async function handleReadOnlyTokensList(env: Env): Promise<Response> {
+  const stored = await loadStoredReadOnlyTokens(env);
+  return Response.json({ ok: true, tokens: toPublicReadOnlyTokens(stored) });
+}
+
+export async function handleCreateReadOnlyToken(req: Request, env: Env): Promise<Response> {
+  const bodyRes = await readJsonObject(req, 16 * 1024);
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
+  }
+  const body = bodyRes.data;
+  const pwdErr = await verifySensitiveActionPassword(
+    req,
+    env,
+    body.current_password ?? body.password
+  );
+  if (pwdErr) return pwdErr;
+
+  const label = typeof body.label === "string" ? body.label.trim() : "";
+  const includeNotes = Boolean(body.include_notes);
+  const res = await createReadOnlyToken(env, { label, includeNotes });
+  if (!res.ok) {
+    return Response.json({ ok: false, error: res.error }, { status: res.status });
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  await env.DB.prepare(
+    `INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel)
+     VALUES (?, 'system', 'QuietPulse 安全', 'system', 'info', '已签发只读 API 令牌', ?, 0, '')`
+  )
+    .bind(
+      nowSec,
+      `已通过管理员口令确认签发只读令牌「${res.item.label}」(${res.item.hint})，仅允许只读访问 overview / history / events${res.item.include_notes ? "（含节点备注）" : "（已自动脱敏备注与邮箱）"}。`
+    )
+    .run();
+
+  return Response.json({
+    ok: true,
+    token: res.token,
+    item: res.item,
+    tokens: res.tokens,
+  });
+}
+
+export async function handleDeleteReadOnlyToken(
+  tokenId: string,
+  req: Request,
+  env: Env
+): Promise<Response> {
+  const bodyRes = await readJsonObject(req, 16 * 1024, { allowEmpty: true });
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
+  }
+  const pwdErr = await verifySensitiveActionPassword(
+    req,
+    env,
+    bodyRes.data.current_password ?? bodyRes.data.password
+  );
+  if (pwdErr) return pwdErr;
+
+  const res = await deleteReadOnlyToken(env, tokenId);
+  if (res.ok) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      `INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel)
+       VALUES (?, 'system', 'QuietPulse 安全', 'system', 'info', '已吊销只读 API 令牌', ?, 0, '')`
+    )
+      .bind(
+        nowSec,
+        `已通过管理员口令确认吊销只读令牌「${res.removed?.label || "Token"}」(${res.removed?.hint || tokenId.slice(0, 8)})。`
+      )
+      .run();
+  }
+  return Response.json({ ok: true, deleted: res.ok, tokens: res.tokens });
+}
+
+export async function handleGetCfUsage(url: URL, req: Request, env: Env): Promise<Response> {
+  const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
+  const payload = await queryCloudflareRealUsage(env, {
+    force,
+    allowDevFallback: isLocalRequest(req),
+  });
+  return Response.json(payload, { status: 200 });
+}
+
+export async function handlePutCfUsage(req: Request, env: Env): Promise<Response> {
+  const bodyRes = await readJsonObject(req, 16 * 1024);
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
+  }
+  const res = await updateCfUsageConfig(env, bodyRes.data, isLocalRequest(req));
+  if (!res.ok) {
+    return Response.json({ ok: false, error: res.error }, { status: res.status });
+  }
+  return Response.json({ ok: true, config: res.config });
 }

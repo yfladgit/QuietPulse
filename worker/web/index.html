@@ -1260,6 +1260,173 @@
             </div>
 
             <div class="qp-surface-card qp-guardrail-card qp-system-span">
+              <div class="qp-cron-head">
+                <h3 id="ro-token-card-title" data-en="Read-Only API Tokens &amp; iOS Scriptable Widget">只读 API 令牌与 iOS 桌面小组件</h3>
+                <button type="button" id="btn-copy-scriptable-tpl" class="qp-btn qp-btn-ghost qp-btn-sm" data-en="Copy Scriptable template">复制 Scriptable 模板</button>
+              </div>
+              <p class="qp-muted-xs" style="margin: 0 0 0.75rem;" data-en="Issue revocable <code>qpro_</code> tokens restricted strictly to overview, history and events. Emails, node token hints and (by default) notes are redacted; zero D1 writes on read requests.">
+                签发可随时吊销的 <code>qpro_</code> 只读令牌（仅允许读取总览、历史趋势与事件），自动脱敏邮箱、节点 Token 指纹与默认备注，读取请求零 D1 写入。
+              </p>
+              <form id="ro-token-form" class="qp-passkey-controls" method="POST" aria-labelledby="ro-token-card-title" novalidate>
+                <div id="ro-token-pwd-wrap" class="qp-field qp-passkey-field">
+                  <label for="ro-token-password-input" class="qp-muted-xs" data-en="Current Admin Password (required to issue / revoke)">当前管理员口令（签发 / 吊销时验证）</label>
+                  <input
+                    type="password"
+                    id="ro-token-password-input"
+                    name="ro_token_current_password"
+                    class="qp-input"
+                    placeholder="输入当前管理员口令以确认操作"
+                    data-en-ph="Enter current admin password"
+                    autocomplete="current-password"
+                    aria-invalid="false"
+                  />
+                </div>
+                <div class="qp-field qp-passkey-field">
+                  <label for="ro-token-label-input" class="qp-muted-xs" data-en="Token label">令牌用途备注</label>
+                  <input
+                    type="text"
+                    id="ro-token-label-input"
+                    name="ro_token_label"
+                    class="qp-input"
+                    placeholder="如：iPhone Scriptable / Home Assistant"
+                    data-en-ph="e.g. iPhone Scriptable / Home Assistant"
+                    maxlength="40"
+                    autocomplete="off"
+                    autocorrect="off"
+                    spellcheck="false"
+                    enterkeyhint="done"
+                    data-1p-ignore
+                    data-lpignore="true"
+                    data-bwignore
+                  />
+                </div>
+                <button type="submit" id="btn-create-ro-token" class="qp-btn qp-btn-primary qp-btn-sm" data-en="+ Issue Read-Only Token">
+                  + 生成只读令牌
+                </button>
+              </form>
+              <label class="qp-field-inline" style="margin: 0.45rem 0 0.65rem;">
+                <input type="checkbox" id="ro-token-include-notes" />
+                <span class="qp-muted-xs" data-en="Allow this token to read node notes (disabled by default to protect private remarks)">允许此令牌读取节点备注（默认关闭，保护备注中的敏感信息）</span>
+              </label>
+
+              <div id="ro-token-fresh-box" class="qp-ro-fresh-box" hidden>
+                <div class="qp-cmd-mini-head">
+                  <strong data-en="New read-only token (shown once)">新只读令牌（仅显示这一次，请立即保存）</strong>
+                  <div class="qp-btn-row">
+                    <button type="button" id="btn-copy-ro-token" class="qp-mini-action" data-en="Copy token">复制令牌</button>
+                    <button type="button" id="btn-copy-scriptable" class="qp-mini-action qp-mini-trend" data-en="Copy pre-filled Scriptable code">一键复制 Scriptable 脚本</button>
+                  </div>
+                </div>
+                <pre id="ro-token-fresh-pre" class="qp-code-block qp-code-compact"></pre>
+              </div>
+
+              <div id="ro-tokens-list" class="qp-manage-nodes"></div>
+              <div id="ro-token-msg" class="qp-status-note" role="status" aria-live="polite" style="margin-block-start: 0.6rem;" hidden></div>
+            </div>
+
+            <div class="qp-surface-card qp-guardrail-card qp-system-span">
+              <div class="qp-cron-head">
+                <h3 id="cf-usage-card-title" data-en="Cloudflare Real Usage (Optional · GraphQL Analytics)">Cloudflare 真实免费额度监控（可选 · GraphQL）</h3>
+                <div class="qp-btn-row">
+                  <span id="cf-usage-badge" class="qp-status-pill qp-status-pending" data-en="Off">未启用</span>
+                  <button type="button" id="btn-refresh-cf-usage" class="qp-btn qp-btn-ghost qp-btn-sm" data-en="Refresh">刷新</button>
+                </div>
+              </div>
+              <p class="qp-muted-xs" style="margin: 0 0 0.7rem;" data-en="Optional: enter a read-only Cloudflare Analytics API Token to display actual UTC-day D1 rows read/written and Workers requests (5-minute edge cache).">
+                可选功能：填入具备 <code>Account Analytics: Read</code> 权限的只读 API Token，即可查看当日 (UTC) 真实 D1 读写行数与 Workers 请求数（5 分钟边缘缓存）。
+              </p>
+              <div id="cf-usage-bars" class="qp-cf-usage-bars" hidden></div>
+              <div id="cf-usage-msg" class="qp-status-note" role="status" aria-live="polite" style="margin-block: 0.45rem;" hidden></div>
+              <details id="cf-usage-details" class="qp-im-details">
+                <summary class="qp-im-summary" data-en="Configure Cloudflare Account ID &amp; Read-Only Analytics API Token">配置 Cloudflare Account ID 与只读 Analytics API Token</summary>
+                <form id="cf-usage-form" class="qp-im-body" method="POST" novalidate>
+                  <label class="qp-field-inline">
+                    <input type="checkbox" id="cfg-cf-usage-enabled" />
+                    <span data-en="Enable live Cloudflare GraphQL usage queries">启用 Cloudflare 真实额度查询</span>
+                  </label>
+                  <div class="qp-field-row">
+                    <div class="qp-field">
+                      <label for="cfg-cf-account-id" data-en="Cloudflare Account ID (32 hex)">Cloudflare Account ID（32 位十六进制）</label>
+                      <input
+                        type="text"
+                        id="cfg-cf-account-id"
+                        placeholder="0123456789abcdef0123456789abcdef"
+                        maxlength="32"
+                        autocomplete="off"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        data-1p-ignore
+                        data-lpignore="true"
+                        data-bwignore
+                      />
+                    </div>
+                    <div class="qp-field">
+                      <label for="cfg-cf-usage-token" data-en="Read-Only Analytics API Token">只读 Analytics API Token</label>
+                      <div class="qp-secret-input-wrap">
+                        <input
+                          type="password"
+                          id="cfg-cf-usage-token"
+                          placeholder="留空保持已存 Token"
+                          data-en-ph="Leave empty to keep saved token"
+                          autocomplete="off"
+                          autocorrect="off"
+                          autocapitalize="none"
+                          spellcheck="false"
+                          data-1p-ignore
+                          data-lpignore="true"
+                          data-bwignore
+                        />
+                        <button type="button" class="qp-secret-eye" data-toggle-secret="cfg-cf-usage-token" aria-pressed="false" aria-label="显示 Cloudflare API Token" data-en-aria="Show Cloudflare API Token" data-en="Show">显示</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="qp-field-row">
+                    <div class="qp-field">
+                      <label for="cfg-cf-database-id" data-en="D1 Database ID (optional, empty = account total)">D1 Database ID（可选，留空汇总全账号）</label>
+                      <input
+                        type="text"
+                        id="cfg-cf-database-id"
+                        placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                        maxlength="40"
+                        autocomplete="off"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        data-1p-ignore
+                        data-lpignore="true"
+                        data-bwignore
+                      />
+                    </div>
+                    <div class="qp-field">
+                      <label for="cfg-cf-script-name" data-en="Worker script name (optional, empty = account total)">Worker 脚本名（可选，留空汇总全账号）</label>
+                      <input
+                        type="text"
+                        id="cfg-cf-script-name"
+                        placeholder="quietpulse"
+                        maxlength="64"
+                        autocomplete="off"
+                        autocorrect="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        data-1p-ignore
+                        data-lpignore="true"
+                        data-bwignore
+                      />
+                    </div>
+                  </div>
+                  <div id="cf-usage-vault-bar" class="qp-im-vault-bar" hidden>
+                    <span id="cf-usage-vault-note" class="qp-muted-xs qp-mono"></span>
+                    <button type="button" id="btn-clear-cf-usage-token" class="qp-mini-action qp-mini-danger" data-en="Clear saved token">清除面板 Token</button>
+                  </div>
+                  <div class="qp-btn-row">
+                    <button type="submit" id="btn-save-cf-usage" class="qp-btn qp-btn-primary qp-btn-sm" data-en="Save &amp; Query">保存并查询</button>
+                  </div>
+                </form>
+              </details>
+            </div>
+
+            <div class="qp-surface-card qp-guardrail-card qp-system-span">
               <h3 id="backup-card-title">配置备份与恢复（安全脱敏 JSON）</h3>
               <p id="backup-card-desc" class="qp-muted-xs" style="margin: 0 0 0.75rem;">
                 用于跨账号迁移或批量配置归档。导出的 JSON 严格剔除节点 Token 哈希及所有 IM / Webhook（企微、Telegram、Bark、飞书、钉钉、Discord、Ntfy）加密密文，可安全存盘；导入时按节点 ID 原地更新非涉密参数并自动保留现有 Token、历史流量与通知密文。

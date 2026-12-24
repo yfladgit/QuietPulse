@@ -2797,6 +2797,55 @@ input.qp-input {
   display: none;
 }
 
+.qp-ro-fresh-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.75rem;
+  margin-block-end: 0.75rem;
+  border-radius: 0.75rem;
+  background: rgba(6, 182, 212, 0.08);
+  border: 1px solid rgba(6, 182, 212, 0.3);
+}
+
+.qp-ro-fresh-box[hidden] {
+  display: none;
+}
+
+.qp-cf-usage-bars {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 0.7rem;
+  margin-block-end: 0.75rem;
+}
+
+.qp-cf-usage-bars[hidden] {
+  display: none;
+}
+
+.qp-cf-bar-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.38rem;
+  padding: 0.72rem 0.85rem;
+  border-radius: 0.75rem;
+  background: var(--surface-inset);
+  border: 1px solid var(--border);
+}
+
+.qp-cf-bar-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.76rem;
+}
+
+.qp-cf-bar-meta {
+  font-size: 0.72rem;
+  color: var(--fg-muted);
+}
+
 .qp-field select,
 .qp-select-compact {
   -webkit-appearance: none;

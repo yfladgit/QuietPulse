@@ -720,6 +720,24 @@
           last_used_at: t - 3600,
         },
       ],
+      roTokens: [
+        {
+          id: "demo0001a2b3c4d5",
+          label: "iPhone Scriptable (Demo)",
+          hint: "qpro_demo1...8a9b",
+          include_notes: false,
+          created_at: t - 5 * 86400,
+        },
+      ],
+      cfUsage: {
+        enabled: true,
+        accountId: "demo0000000000000000000000000001",
+        databaseId: "",
+        scriptName: "quietpulse",
+        has_token: true,
+        token_hint: "...demo",
+        token_decrypt_error: false,
+      },
       notify: {
         provider: "cf_email",
         emailFrom: "pulse@example.com",
@@ -1702,6 +1720,83 @@
       return jsonResponse({ ok: true, updated, created, notify_restored: Boolean(body.notify) });
     }
 
+    if (path === "/api/v1/auth/ro-tokens" && method === "GET") {
+      return jsonResponse({ ok: true, tokens: [...state.roTokens] });
+    }
+
+    if (path === "/api/v1/auth/ro-tokens" && method === "POST") {
+      const body = parseBody(init);
+      if (state.roTokens.length >= 8) {
+        return jsonResponse({ ok: false, error: "最多仅支持同时保留 8 个只读令牌" }, 400);
+      }
+      const rawToken = `qpro_${randomHex(48)}`;
+      const item = {
+        id: randomHex(16),
+        label: String(body.label || "iOS Scriptable").trim().slice(0, 40) || "iOS Scriptable",
+        hint: `${rawToken.slice(0, 10)}...${rawToken.slice(-4)}`,
+        include_notes: Boolean(body.include_notes),
+        created_at: t,
+      };
+      state.roTokens.push(item);
+      return jsonResponse({ ok: true, token: rawToken, item, tokens: [...state.roTokens] });
+    }
+
+    const delRoPost = /^\/api\/v1\/auth\/ro-tokens\/([^/]+)\/delete$/.exec(path);
+    const delRoDel = /^\/api\/v1\/auth\/ro-tokens\/([^/]+)$/.exec(path);
+    if ((delRoPost && method === "POST") || (delRoDel && method === "DELETE")) {
+      const id = decodeURIComponent((delRoPost || delRoDel)[1]);
+      const prevLen = state.roTokens.length;
+      state.roTokens = state.roTokens.filter((tk) => tk.id !== id);
+      return jsonResponse({ ok: true, deleted: state.roTokens.length < prevLen, tokens: [...state.roTokens] });
+    }
+
+    if (path === "/api/v1/system/cf-usage" && method === "GET") {
+      const cfg = state.cfUsage;
+      const dateUtc = new Date(t * 1000).toISOString().slice(0, 10);
+      if (!cfg.enabled) {
+        return jsonResponse({ ok: true, enabled: false, configured: Boolean(cfg.accountId && cfg.has_token), config: { ...cfg }, usage: null });
+      }
+      return jsonResponse({
+        ok: true,
+        enabled: true,
+        configured: true,
+        config: { ...cfg },
+        usage: {
+          date_utc: dateUtc,
+          fetched_at: t,
+          cached: false,
+          d1_rows_read: 64280,
+          d1_rows_read_limit: 5000000,
+          d1_reads_pct: 1.29,
+          d1_rows_written: 18420,
+          d1_rows_written_limit: 100000,
+          d1_writes_pct: 18.42,
+          d1_read_queries: 14120,
+          d1_write_queries: 9180,
+          worker_requests: 11240,
+          worker_requests_limit: 100000,
+          worker_requests_pct: 11.24,
+          worker_errors: 0,
+        },
+      });
+    }
+
+    if (path === "/api/v1/system/cf-usage" && method === "PUT") {
+      const body = parseBody(init);
+      if (typeof body.enabled === "boolean") state.cfUsage.enabled = body.enabled;
+      if (typeof body.accountId === "string") state.cfUsage.accountId = body.accountId.trim();
+      if (typeof body.databaseId === "string") state.cfUsage.databaseId = body.databaseId.trim();
+      if (typeof body.scriptName === "string") state.cfUsage.scriptName = body.scriptName.trim();
+      if (body.clearToken === true) {
+        state.cfUsage.has_token = false;
+        state.cfUsage.token_hint = "";
+      } else if (typeof body.apiToken === "string" && body.apiToken.trim()) {
+        state.cfUsage.has_token = true;
+        state.cfUsage.token_hint = `...${body.apiToken.trim().slice(-4)}`;
+      }
+      return jsonResponse({ ok: true, config: { ...state.cfUsage } });
+    }
+
     if (path === "/api/v1/cron/run" && method === "POST") {
       state.cronHealth.last_hourly_rollup = Math.floor(t / 3600) * 3600;
       state.cronHealth.last_hourly_updated_at = t;
@@ -1844,6 +1939,8 @@
       const pkPwdWrap = pkPwdInput.closest(".qp-passkey-field");
       if (pkPwdWrap) pkPwdWrap.setAttribute("hidden", "");
     }
+    const roPwdWrap = document.getElementById("ro-token-pwd-wrap");
+    if (roPwdWrap) roPwdWrap.setAttribute("hidden", "");
     if (authPasskeyBtn) authPasskeyBtn.setAttribute("hidden", "");
     if (authCard && !authCard.querySelector(".qp-demo-auth-note")) {
       const note = document.createElement("div");

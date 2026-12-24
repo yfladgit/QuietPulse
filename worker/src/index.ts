@@ -3,9 +3,12 @@ import {
   handleAuthLogout,
   handleBackupExport,
   handleBackupImport,
+  handleCreateReadOnlyToken,
   handleCreateServer,
+  handleDeleteReadOnlyToken,
   handleDeleteServer,
   handleEventsList,
+  handleGetCfUsage,
   handleGetSettings,
   handleMuteServer,
   handleOverview,
@@ -15,7 +18,9 @@ import {
   handlePasskeyRegisterOptions,
   handlePasskeyRegisterVerify,
   handlePasskeysList,
+  handlePutCfUsage,
   handlePutSettings,
+  handleReadOnlyTokensList,
   handleReorderServers,
   handleRotateToken,
   handleSendDigestNow,
@@ -39,6 +44,7 @@ import {
 } from "./enroll";
 import { handleAgentReport } from "./ingest";
 import { buildAgentInstallScript } from "./installer";
+import { verifyReadOnlyToken } from "./ro-tokens";
 import type { Env } from "./types";
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -141,10 +147,48 @@ export default {
 
       // 4. Protected Dashboard & Admin APIs — Reject BEFORE touching D1 to protect free quota!
       if (pathname.startsWith("/api/")) {
-        const authed = await isAdminAuthenticated(req, env);
-        if (!authed) {
+        const isAdmin = await isAdminAuthenticated(req, env);
+        if (!isAdmin) {
+          const roAuth = await verifyReadOnlyToken(req, env);
+          if (!roAuth.ok) {
+            if (roAuth.kind === "rate_limited") {
+              return withSecurityHeaders(
+                Response.json(
+                  { ok: false, error: "Too many invalid token attempts" },
+                  { status: 429, headers: { "Retry-After": String(roAuth.retryAfterSec) } }
+                ),
+                true
+              );
+            }
+            return withSecurityHeaders(
+              Response.json({ ok: false, error: "Unauthorized" }, { status: 401 }),
+              true
+            );
+          }
+
+          // Strict 3-route read-only whitelist for `qpro_` tokens (zero write access, PII redacted)
+          if (pathname === "/api/v1/overview" && method === "GET") {
+            return withSecurityHeaders(
+              await handleOverview(env, req, {
+                role: "readonly",
+                includeNotes: roAuth.scope.includeNotes,
+              }),
+              true
+            );
+          }
+          if (pathname === "/api/v1/events" && method === "GET") {
+            return withSecurityHeaders(await handleEventsList(url, env), true);
+          }
+          const roHistMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)\/history$/.exec(pathname);
+          if (roHistMatch && method === "GET") {
+            return withSecurityHeaders(await handleServerHistory(roHistMatch[1], url, env), true);
+          }
+
           return withSecurityHeaders(
-            Response.json({ ok: false, error: "Unauthorized" }, { status: 401 }),
+            Response.json(
+              { ok: false, error: "Forbidden: read-only token cannot access this endpoint" },
+              { status: 403 }
+            ),
             true
           );
         }
@@ -159,7 +203,7 @@ export default {
         }
 
         if (pathname === "/api/v1/overview" && method === "GET") {
-          return withSecurityHeaders(await handleOverview(env, req), true);
+          return withSecurityHeaders(await handleOverview(env, req, { role: "admin" }), true);
         }
         if (pathname === "/api/v1/events" && method === "GET") {
           return withSecurityHeaders(await handleEventsList(url, env), true);
@@ -202,6 +246,23 @@ export default {
         if (delPasskeyMatch && method === "DELETE") {
           return withSecurityHeaders(await handlePasskeyDelete(delPasskeyMatch[1], req, env), true);
         }
+        if (pathname === "/api/v1/auth/ro-tokens" && method === "GET") {
+          return withSecurityHeaders(await handleReadOnlyTokensList(env), true);
+        }
+        if (pathname === "/api/v1/auth/ro-tokens" && method === "POST") {
+          return withSecurityHeaders(await handleCreateReadOnlyToken(req, env), true);
+        }
+        const delRoPostMatch = /^\/api\/v1\/auth\/ro-tokens\/([a-f0-9]+)\/delete$/.exec(pathname);
+        if (delRoPostMatch && method === "POST") {
+          return withSecurityHeaders(
+            await handleDeleteReadOnlyToken(delRoPostMatch[1], req, env),
+            true
+          );
+        }
+        const delRoMatch = /^\/api\/v1\/auth\/ro-tokens\/([a-f0-9]+)$/.exec(pathname);
+        if (delRoMatch && method === "DELETE") {
+          return withSecurityHeaders(await handleDeleteReadOnlyToken(delRoMatch[1], req, env), true);
+        }
 
         if (pathname === "/api/v1/settings" && method === "GET") {
           return withSecurityHeaders(await handleGetSettings(env, req), true);
@@ -228,6 +289,12 @@ export default {
         }
         if (pathname === "/api/v1/system/update-check" && method === "GET") {
           return withSecurityHeaders(await handleSystemUpdateCheck(url, env), true);
+        }
+        if (pathname === "/api/v1/system/cf-usage" && method === "GET") {
+          return withSecurityHeaders(await handleGetCfUsage(url, req, env), true);
+        }
+        if (pathname === "/api/v1/system/cf-usage" && method === "PUT") {
+          return withSecurityHeaders(await handlePutCfUsage(req, env), true);
         }
 
         const histMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)\/history$/.exec(pathname);
