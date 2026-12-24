@@ -123,3 +123,82 @@ func TestShouldCollectShutdownSample(t *testing.T) {
 	}
 }
 
+func TestClockCalibratorAndRingReanchor(t *testing.T) {
+	var cal clockCalibrator
+	baseUTC := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+
+	// 1. Non-2xx response must NEVER calibrate clock (anti-poisoning)
+	fastLocal := baseUTC.Add(180 * time.Second)
+	if updated, _ := cal.ObserveResponse(403, baseUTC.Format(time.RFC1123), fastLocal, fastLocal.Add(50*time.Millisecond)); updated {
+		t.Errorf("403 response must not calibrate clock")
+	}
+	if cal.Offset() != 0 {
+		t.Errorf("offset after 403 = %s, want 0", cal.Offset())
+	}
+
+	// 2. Slow RTT (>5s) must be discarded
+	if updated, _ := cal.ObserveResponse(200, baseUTC.Format(time.RFC1123), fastLocal, fastLocal.Add(6*time.Second)); updated {
+		t.Errorf("RTT > 5s response must not calibrate clock")
+	}
+
+	// 3. Healthy NTP node within ±3s deadband keeps offset=0
+	nearLocal := baseUTC.Add(2 * time.Second)
+	if updated, _ := cal.ObserveResponse(200, baseUTC.Format(time.RFC1123), nearLocal, nearLocal.Add(100*time.Millisecond)); updated || cal.Offset() != 0 {
+		t.Errorf("within deadband got updated=%v offset=%s, want false/0", updated, cal.Offset())
+	}
+
+	// 4. Fast VPS (+120s ahead of UTC) calibrates immediately on 2xx
+	var fastCal clockCalibrator
+	t0 := baseUTC.Add(120 * time.Second)
+	t1 := t0.Add(200 * time.Millisecond)
+	updated, delta := fastCal.ObserveResponse(200, baseUTC.Format(time.RFC1123), t0, t1)
+	if !updated || absDuration(delta+120*time.Second) > time.Second {
+		t.Errorf("fast clock calibration got updated=%v delta=%s, want true/~-120s", updated, delta)
+	}
+	gotTs := fastCal.NowUnix(t1)
+	if gotTs < baseUTC.Unix()-1 || gotTs > baseUTC.Unix()+1 {
+		t.Errorf("NowUnix after fast calibration = %d, want ~%d", gotTs, baseUTC.Unix())
+	}
+
+	// 5. Slow VPS (-90s behind UTC) calibrates, then smooths via EMA for small drift <=30s
+	var slowCal clockCalibrator
+	s0 := baseUTC.Add(-90 * time.Second)
+	s1 := s0.Add(100 * time.Millisecond)
+	if updated, _ := slowCal.ObserveResponse(200, baseUTC.Format(time.RFC1123), s0, s1); !updated {
+		t.Fatalf("expected initial slow clock calibration to update")
+	}
+	firstOff := slowCal.Offset()
+	// Second tick sees +100s raw offset (+10s change <= 30s) -> EMA moves halfway (~+95s)
+	s2 := baseUTC.Add(-100 * time.Second)
+	s3 := s2.Add(100 * time.Millisecond)
+	if updated, _ := slowCal.ObserveResponse(200, baseUTC.Format(time.RFC1123), s2, s3); !updated {
+		t.Fatalf("expected EMA smoothing update")
+	}
+	if slowCal.Offset() <= firstOff || slowCal.Offset() >= 99*time.Second {
+		t.Errorf("expected EMA offset between %s and 99s, got %s", firstOff, slowCal.Offset())
+	}
+
+	// 6. Host fixes NTP -> rawOffset drops inside ±3s deadband -> resets offset cleanly back to 0
+	n0 := baseUTC.Add(500 * time.Millisecond)
+	n1 := n0.Add(100 * time.Millisecond)
+	if updated, _ := slowCal.ObserveResponse(200, baseUTC.Format(time.RFC1123), n0, n1); !updated || slowCal.Offset() != 0 {
+		t.Errorf("expected NTP recovery to reset offset to 0, got updated=%v offset=%s", updated, slowCal.Offset())
+	}
+
+	// 7. Offline ring timestamp re-anchoring preserves monotonic intervals & strict ascending order
+	c0 := baseUTC.Add(120 * time.Second)
+	c1 := c0.Add(60 * time.Second)
+	c2 := c1.Add(60 * time.Second)
+	ring := []collector.SamplePoint{
+		{Ts: c0.Unix()},
+		{Ts: c1.Unix()},
+		{Ts: c2.Unix()},
+	}
+	reanchorRingTimestamps(ring, []time.Time{c0, c1, c2}, c2, -120*time.Second)
+	if ring[0].Ts != baseUTC.Unix() || ring[1].Ts != baseUTC.Unix()+60 || ring[2].Ts != baseUTC.Unix()+120 {
+		t.Errorf("reanchorRingTimestamps got [%d, %d, %d], want [%d, %d, %d]",
+			ring[0].Ts, ring[1].Ts, ring[2].Ts, baseUTC.Unix(), baseUTC.Unix()+60, baseUTC.Unix()+120)
+	}
+}
+
+

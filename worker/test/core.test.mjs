@@ -4869,5 +4869,121 @@ test("Red-team review fixes: atomic pkchal cap >200 expired rows, POST passkey d
   assert.equal(newestStillHit.headers.get("X-History-Cache"), "HIT");
 });
 
+test("v1.5.0 M1: fast-clock HTTP Date calibration step-back accepted while abnormal huge backdate is rejected", async () => {
+  const db = createTestD1();
+  const env = { DB: db, ALERT_EMAIL_PROVIDER: "console" };
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({ name: "FastClock-Node", region_code: "JP" }),
+      }),
+      env
+    )
+  ).json();
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  // 1. First heartbeat before Date calibration: VPS clock is +95s fast (<= 120s so storedFutureCursor=false)
+  const firstRes = await (
+    await ingest.handleAgentReport(
+      new Request("https://pulse.example.com/api/v1/report", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cr.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          samples: [
+            {
+              ts: nowSec + 95,
+              boot_id: "boot-cal-1",
+              uptime_sec: 120,
+              cpu_pct: 12,
+              load_1: 0.2,
+              mem_used_bytes: 200,
+              mem_total_bytes: 1000,
+              disk_used_bytes: 200,
+              disk_total_bytes: 1000,
+              rx_total_bytes: 100_000,
+              tx_total_bytes: 50_000,
+              nic: "eth0",
+            },
+          ],
+        }),
+      }),
+      env
+    )
+  ).json();
+  assert.equal(firstRes.accepted, 1);
+
+  // 2. Second heartbeat after HTTP Date calibration: ts steps back to true UTC (`nowSec`), same boot, uptime +60s
+  //    dedupCursor - ts = 95 <= 600 and |nowSec - ts| <= 300 -> MUST be accepted without losing heartbeat!
+  const calRes = await (
+    await ingest.handleAgentReport(
+      new Request("https://pulse.example.com/api/v1/report", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cr.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          samples: [
+            {
+              ts: nowSec,
+              boot_id: "boot-cal-1",
+              uptime_sec: 180,
+              cpu_pct: 18,
+              load_1: 0.3,
+              mem_used_bytes: 210,
+              mem_total_bytes: 1000,
+              disk_used_bytes: 200,
+              disk_total_bytes: 1000,
+              rx_total_bytes: 125_000,
+              tx_total_bytes: 65_000,
+              nic: "eth0",
+            },
+          ],
+        }),
+      }),
+      env
+    )
+  ).json();
+  assert.equal(calRes.accepted, 1);
+  const afterCal = await db.prepare("SELECT last_sample_ts, cycle_rx_bytes, cycle_tx_bytes, uptime_sec FROM servers WHERE id = ?").bind(cr.id).first();
+  assert.equal(afterCal.last_sample_ts, nowSec);
+  assert.equal(afterCal.cycle_rx_bytes, 25_000);
+  assert.equal(afterCal.cycle_tx_bytes, 15_000);
+  assert.equal(afterCal.uptime_sec, 180);
+
+  // 3. Abnormal large backward jump (ts = nowSec - 1800, outside ±300s and >600s back) even with higher uptime_sec MUST be rejected!
+  const bogusRes = await (
+    await ingest.handleAgentReport(
+      new Request("https://pulse.example.com/api/v1/report", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${cr.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          samples: [
+            {
+              ts: nowSec - 1800,
+              boot_id: "boot-cal-1",
+              uptime_sec: 240,
+              cpu_pct: 99,
+              load_1: 9.9,
+              mem_used_bytes: 900,
+              mem_total_bytes: 1000,
+              disk_used_bytes: 200,
+              disk_total_bytes: 1000,
+              rx_total_bytes: 999_000,
+              tx_total_bytes: 999_000,
+              nic: "eth0",
+            },
+          ],
+        }),
+      }),
+      env
+    )
+  ).json();
+  assert.equal(bogusRes.accepted, 0);
+  const afterBogus = await db.prepare("SELECT last_sample_ts, cycle_rx_bytes, uptime_sec FROM servers WHERE id = ?").bind(cr.id).first();
+  assert.equal(afterBogus.last_sample_ts, nowSec);
+  assert.equal(afterBogus.cycle_rx_bytes, 25_000);
+  assert.equal(afterBogus.uptime_sec, 180);
+});
+
+
 
 

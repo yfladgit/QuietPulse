@@ -143,35 +143,54 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     ? Math.max(0, Math.floor(latestIncoming.uptime_sec))
     : 0;
   const serverUptime = Math.max(0, Math.floor(server.uptime_sec || 0));
-  const monotonicUptimeAdvanced =
-    sameBootAsServer && serverUptime > 0 && latestIncomingUptime > serverUptime;
   const monotonicUptimeOk =
     !serverUptime || !latestIncomingUptime || latestIncomingUptime >= serverUptime;
-  const storedFutureCursor = dedupCursor > nowSec + 120 && latestIncoming.ts <= nowSec + 120;
+  // Recover when a host previously sent future timestamps (>+120s) and later steps back near real UTC
+  const storedFutureCursor =
+    dedupCursor > nowSec + 120 &&
+    latestIncoming.ts <= nowSec + 120 &&
+    Math.abs(nowSec - latestIncoming.ts) <= 300;
+  // Allow one-time HTTP Date / NTP calibration step-back for fast-clock hosts on the same boot
+  // ONLY when uptime strictly advances, rollback magnitude <= 600s, and new ts is within ±300s of Worker UTC.
+  const isCalibrationPoint = (s: AgentSamplePoint): boolean => {
+    const sBoot = (s.boot_id || "").trim();
+    const sUp = Number.isFinite(s.uptime_sec) ? Math.max(0, Math.floor(s.uptime_sec)) : 0;
+    return Boolean(
+      serverBootId &&
+        sBoot === serverBootId &&
+        sUp > serverUptime &&
+        dedupCursor - s.ts <= 600 &&
+        Math.abs(nowSec - s.ts) <= 300
+    );
+  };
+  const calibratedRollback = isCalibrationPoint(latestIncoming);
+  const legacyNtpRollback =
+    !sameBootAsServer &&
+    latestIncoming.ts < dedupCursor - 90 &&
+    monotonicUptimeOk &&
+    Math.abs(nowSec - latestIncoming.ts) <= 300;
 
-  // Detect VPS NTP/RTC clock rollback or reboot-induced clock jump so the node never gets stuck in zombie-offline state
+  // Detect VPS NTP/RTC clock rollback, HTTP Date calibration, or reboot-induced clock jump without accepting huge bogus backdates
   const isClockRollback =
     dedupCursor > 0 &&
     latestIncoming.ts <= dedupCursor &&
-    (bootChangedRollback ||
-      storedFutureCursor ||
-      monotonicUptimeAdvanced ||
-      (latestIncoming.ts < dedupCursor - 90 && monotonicUptimeOk));
+    (bootChangedRollback || storedFutureCursor || calibratedRollback || legacyNtpRollback);
 
   const fresh = isClockRollback
     ? sorted.filter((s) => {
         const sBoot = (s.boot_id || "").trim();
         const sUp = Number.isFinite(s.uptime_sec) ? Math.max(0, Math.floor(s.uptime_sec)) : 0;
-        if (serverBootId && sBoot === serverBootId && serverUptime > 0 && sUp > 0) {
-          return sUp > serverUptime;
+        if (serverBootId && sBoot === serverBootId && sUp > 0) {
+          if (storedFutureCursor) {
+            return sUp > serverUptime;
+          }
+          return isCalibrationPoint(s);
         }
         return true;
       })
     : sorted.filter((s) => {
         if (s.ts > dedupCursor) return true;
-        const sBoot = (s.boot_id || "").trim();
-        const sUp = Number.isFinite(s.uptime_sec) ? Math.max(0, Math.floor(s.uptime_sec)) : 0;
-        return Boolean(serverBootId && sBoot === serverBootId && serverUptime > 0 && sUp > serverUptime);
+        return isCalibrationPoint(s);
       });
   if (fresh.length === 0) {
     // Authentic duplicate retransmission still proves agent liveness; keep last_seen_at fresh

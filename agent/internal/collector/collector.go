@@ -67,6 +67,7 @@ type Collector struct {
 	diskPath       string
 	allowedNics    map[string]bool
 	cgroupCPU      bool
+	cgroupScope    string
 	prevCPU        cpuRaw
 	hasPrevCPU     bool
 	prevCgroupNS   uint64
@@ -97,6 +98,17 @@ var ignoredSysfsDevTypes = map[string]bool{
 	"vlan":      true,
 }
 
+const (
+	defaultCgroupV2Stat   = "/sys/fs/cgroup/cpu.stat"
+	defaultCgroupV2Max    = "/sys/fs/cgroup/cpu.max"
+	defaultCgroupV1Usage  = "/sys/fs/cgroup/cpu/cpuacct.usage"
+	defaultCgroupV1Quota  = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"
+	defaultCgroupV1Period = "/sys/fs/cgroup/cpu/cpu.cfs_period_us"
+	defaultCgroupV2MemMax = "/sys/fs/cgroup/memory.max"
+	defaultCgroupV1MemLim = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+	defaultCgroupV2MemEv  = "/sys/fs/cgroup/memory.events"
+)
+
 // Filesystem paths overridden in unit tests for deterministic isolation.
 var (
 	sysNetClassDir      = "/sys/class/net"
@@ -109,28 +121,45 @@ var (
 	procBeancounters    = "/proc/user_beancounters"
 	procBcDir           = "/proc/bc"
 	sysHypervisorType   = "/sys/hypervisor/type"
-	cgroupV2StatPath    = "/sys/fs/cgroup/cpu.stat"
-	cgroupV2MaxPath     = "/sys/fs/cgroup/cpu.max"
-	cgroupV1UsagePath   = "/sys/fs/cgroup/cpu/cpuacct.usage"
-	cgroupV1QuotaPath   = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us"
-	cgroupV1PeriodPath  = "/sys/fs/cgroup/cpu/cpu.cfs_period_us"
-	cgroupV2MemMaxPath  = "/sys/fs/cgroup/memory.max"
+	cgroupV2StatPath    = defaultCgroupV2Stat
+	cgroupV2MaxPath     = defaultCgroupV2Max
+	cgroupV1UsagePath   = defaultCgroupV1Usage
+	cgroupV1QuotaPath   = defaultCgroupV1Quota
+	cgroupV1PeriodPath  = defaultCgroupV1Period
+	cgroupV2MemMaxPath  = defaultCgroupV2MemMax
 	cgroupV2MemCurPath  = "/sys/fs/cgroup/memory.current"
 	cgroupV2MemStatPath = "/sys/fs/cgroup/memory.stat"
-	cgroupV2MemEvPath   = "/sys/fs/cgroup/memory.events"
-	cgroupV1MemLimPath  = "/sys/fs/cgroup/memory/memory.limit_in_bytes"
+	cgroupV2MemEvPath   = defaultCgroupV2MemEv
+	cgroupV1MemLimPath  = defaultCgroupV1MemLim
 	cgroupV1MemUsePath  = "/sys/fs/cgroup/memory/memory.usage_in_bytes"
 	cgroupV1MemStatPath = "/sys/fs/cgroup/memory/memory.stat"
+	proc1CgroupPath     = "/proc/1/cgroup"
+	procSelfCgroupPath  = "/proc/self/cgroup"
+	cgroupRootDir       = "/sys/fs/cgroup"
+	procMountsPath      = "/proc/mounts"
 	procVmstatPath      = "/proc/vmstat"
 	procSockstatPath    = "/proc/net/sockstat"
 	procSockstat6Path   = "/proc/net/sockstat6"
 )
 
+func normalizeCgroupScope(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "self", "user":
+		return "self"
+	default:
+		return "container"
+	}
+}
+
 func New(diskPath string, explicitIfacesCSV string) *Collector {
-	return NewWithOptions(diskPath, explicitIfacesCSV, false)
+	return NewWithConfig(diskPath, explicitIfacesCSV, false, "container")
 }
 
 func NewWithOptions(diskPath string, explicitIfacesCSV string, cgroupCPU bool) *Collector {
+	return NewWithConfig(diskPath, explicitIfacesCSV, cgroupCPU, "container")
+}
+
+func NewWithConfig(diskPath string, explicitIfacesCSV string, cgroupCPU bool, cgroupScope string) *Collector {
 	if diskPath == "" {
 		diskPath = "/"
 	}
@@ -145,7 +174,29 @@ func NewWithOptions(diskPath string, explicitIfacesCSV string, cgroupCPU bool) *
 		diskPath:    diskPath,
 		allowedNics: allowed,
 		cgroupCPU:   cgroupCPU,
+		cgroupScope: normalizeCgroupScope(cgroupScope),
 	}
+}
+
+// EffectiveCPUCores returns the integer CPU core count to report to QuietPulse.
+// When --cgroup-cpu is enabled and a container CPU quota restricts cores below hostCores,
+// it reports max(1, round(effectiveCores)) while Collect() still uses exact float64 cores for cpu_pct.
+func (c *Collector) EffectiveCPUCores(hostCores int) int {
+	if hostCores < 1 {
+		hostCores = 1
+	}
+	if !c.cgroupCPU {
+		return hostCores
+	}
+	eff := readCgroupEffectiveCoresWithScope(hostCores, c.cgroupScope)
+	if eff > 0 && eff < float64(hostCores) {
+		rounded := int(math.Round(eff))
+		if rounded < 1 {
+			rounded = 1
+		}
+		return rounded
+	}
+	return hostCores
 }
 
 func ReadHostMeta() HostMeta {
@@ -427,7 +478,7 @@ func (c *Collector) Collect() SamplePoint {
 		}
 	}
 	if c.cgroupCPU && !c.hasPrevCgroup {
-		if ns, ok := readCgroupCPUUsageNS(); ok {
+		if ns, ok := readCgroupCPUUsageNSWithScope(c.cgroupScope); ok {
 			c.prevCgroupNS = ns
 			c.prevCgroupTime = time.Now()
 			c.hasPrevCgroup = true
@@ -460,9 +511,9 @@ func (c *Collector) Collect() SamplePoint {
 	}
 
 	if c.cgroupCPU {
-		if ns, ok := readCgroupCPUUsageNS(); ok {
+		if ns, ok := readCgroupCPUUsageNSWithScope(c.cgroupScope); ok {
 			if c.hasPrevCgroup {
-				effCores := readCgroupEffectiveCores(runtime.NumCPU())
+				effCores := readCgroupEffectiveCoresWithScope(runtime.NumCPU(), c.cgroupScope)
 				if cgPct, valid := computeCgroupCPUPct(c.prevCgroupNS, ns, now.Sub(c.prevCgroupTime), effCores); valid {
 					cpuPct = cgPct
 				}
@@ -476,7 +527,7 @@ func (c *Collector) Collect() SamplePoint {
 	load1, load5, load15 := readLoadAvg()
 	memUsed, memTotal, swapUsed, swapTotal := readMemInfo()
 	if c.cgroupCPU {
-		if cgUsed, cgLimit, ok := readCgroupMemory(memTotal); ok {
+		if cgUsed, cgLimit, ok := readCgroupMemoryWithScope(memTotal, c.cgroupScope); ok {
 			memUsed = cgUsed
 			memTotal = cgLimit
 		}
@@ -488,7 +539,7 @@ func (c *Collector) Collect() SamplePoint {
 		bootID, uptimeSec = readOSBootAndUptimeFallback()
 	}
 	rxTotal, txTotal, nicNames := c.readNetTotals()
-	oomKills := readOOMKills(c.cgroupCPU)
+	oomKills := readOOMKillsWithScope(c.cgroupCPU, c.cgroupScope)
 	tcpInuse, tcpTw, tcpOrphan := readTCPSockstat()
 
 	var rxRate, txRate uint64
@@ -609,6 +660,168 @@ func parseProcStatCPU(r io.Reader) (cpuRaw, bool) {
 	return cpuRaw{}, false
 }
 
+type procCgroupPaths struct {
+	unified string
+	cpu     string
+	cpuacct string
+	memory  string
+	hasAny  bool
+}
+
+func isQPAgentServiceSeg(seg string) bool {
+	return seg == "qp-agent.service" || (strings.HasPrefix(seg, "qp-agent") && strings.HasSuffix(seg, ".service"))
+}
+
+func isSystemdIntraContainerTail(seg string) bool {
+	if seg == "init.scope" || seg == "system.slice" || seg == "user.slice" || seg == "app.slice" {
+		return true
+	}
+	if strings.HasPrefix(seg, "user-") && strings.HasSuffix(seg, ".slice") {
+		return true
+	}
+	if strings.HasPrefix(seg, "user@") && strings.HasSuffix(seg, ".service") {
+		return true
+	}
+	if strings.HasPrefix(seg, "session-") && strings.HasSuffix(seg, ".scope") {
+		return true
+	}
+	return false
+}
+
+func sanitizeCgroupRelPath(raw string, scope string, fromPID1 bool) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "/" {
+		return ""
+	}
+	parts := strings.Split(s, "/")
+	segs := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" || p == "." || p == ".." {
+			continue
+		}
+		segs = append(segs, p)
+	}
+	// Never include qp-agent.service's own systemd sandbox (MemoryMax=32M / CPUQuota=5%)
+	for len(segs) > 0 && isQPAgentServiceSeg(segs[len(segs)-1]) {
+		segs = segs[:len(segs)-1]
+	}
+	if normalizeCgroupScope(scope) == "container" {
+		if fromPID1 {
+			for len(segs) > 0 && segs[len(segs)-1] == "init.scope" {
+				segs = segs[:len(segs)-1]
+			}
+		} else {
+			for len(segs) > 0 && isSystemdIntraContainerTail(segs[len(segs)-1]) {
+				segs = segs[:len(segs)-1]
+			}
+		}
+	}
+	return strings.Join(segs, "/")
+}
+
+func parseProcCgroup(r io.Reader) procCgroupPaths {
+	var out procCgroupPaths
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		// Format: <hierarchy-ID>:<controller-list>:<cgroup-path>
+		c1 := strings.IndexByte(line, ':')
+		if c1 <= 0 {
+			continue
+		}
+		rest := line[c1+1:]
+		c2 := strings.IndexByte(rest, ':')
+		if c2 < 0 {
+			continue
+		}
+		hier := line[:c1]
+		ctrls := rest[:c2]
+		path := rest[c2+1:]
+		out.hasAny = true
+		if hier == "0" && ctrls == "" {
+			out.unified = path
+			continue
+		}
+		for _, ctrl := range strings.Split(ctrls, ",") {
+			switch strings.TrimSpace(ctrl) {
+			case "cpu":
+				out.cpu = path
+			case "cpuacct":
+				out.cpuacct = path
+			case "memory":
+				out.memory = path
+			}
+		}
+	}
+	return out
+}
+
+func resolveProcCgroupPaths(scope string) procCgroupPaths {
+	norm := normalizeCgroupScope(scope)
+	readFile := func(path string, fromPID1 bool) (procCgroupPaths, bool) {
+		f, err := os.Open(path)
+		if err != nil {
+			return procCgroupPaths{}, false
+		}
+		defer f.Close()
+		parsed := parseProcCgroup(f)
+		if !parsed.hasAny {
+			return procCgroupPaths{}, false
+		}
+		parsed.unified = sanitizeCgroupRelPath(parsed.unified, norm, fromPID1)
+		parsed.cpu = sanitizeCgroupRelPath(parsed.cpu, norm, fromPID1)
+		parsed.cpuacct = sanitizeCgroupRelPath(parsed.cpuacct, norm, fromPID1)
+		parsed.memory = sanitizeCgroupRelPath(parsed.memory, norm, fromPID1)
+		return parsed, true
+	}
+	if norm == "container" {
+		if p, ok := readFile(proc1CgroupPath, true); ok {
+			return p
+		}
+	}
+	if p, ok := readFile(procSelfCgroupPath, false); ok {
+		return p
+	}
+	return procCgroupPaths{}
+}
+
+// walkCgroupAncestors returns cgroup directories ordered from leaf target up to rootDir.
+func walkCgroupAncestors(rootDir, relPath string) []string {
+	cleanRoot := filepath.Clean(rootDir)
+	if relPath == "" {
+		return []string{cleanRoot}
+	}
+	parts := strings.Split(relPath, "/")
+	segs := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			continue
+		}
+		segs = append(segs, p)
+	}
+	dirs := make([]string, 0, len(segs)+1)
+	for i := len(segs); i >= 1; i-- {
+		elems := append([]string{cleanRoot}, segs[:i]...)
+		dirs = append(dirs, filepath.Join(elems...))
+	}
+	dirs = append(dirs, cleanRoot)
+	return dirs
+}
+
+func resolveCgroupV1ControllerRoot(candidates ...string) string {
+	for _, name := range candidates {
+		dir := filepath.Join(cgroupRootDir, name)
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return dir
+		}
+	}
+	return ""
+}
+
 func parseCgroupV2CPUStat(r io.Reader) (uint64, bool) {
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {
@@ -625,15 +838,47 @@ func parseCgroupV2CPUStat(r io.Reader) (uint64, bool) {
 }
 
 func readCgroupCPUUsageNS() (uint64, bool) {
-	if f, err := os.Open(cgroupV2StatPath); err == nil {
-		defer f.Close()
-		if ns, ok := parseCgroupV2CPUStat(f); ok {
-			return ns, true
+	return readCgroupCPUUsageNSWithScope("container")
+}
+
+func readCgroupCPUUsageNSWithScope(scope string) (uint64, bool) {
+	paths := resolveProcCgroupPaths(scope)
+	for _, dir := range walkCgroupAncestors(cgroupRootDir, paths.unified) {
+		if f, err := os.Open(filepath.Join(dir, "cpu.stat")); err == nil {
+			ns, ok := parseCgroupV2CPUStat(f)
+			_ = f.Close()
+			if ok {
+				return ns, true
+			}
 		}
 	}
-	if raw := readFirstLine(cgroupV1UsagePath); raw != "" {
-		if ns, err := strconv.ParseUint(raw, 10, 64); err == nil {
-			return ns, true
+	if cgroupV2StatPath != defaultCgroupV2Stat {
+		if f, err := os.Open(cgroupV2StatPath); err == nil {
+			ns, ok := parseCgroupV2CPUStat(f)
+			_ = f.Close()
+			if ok {
+				return ns, true
+			}
+		}
+	}
+	v1Rel := paths.cpuacct
+	if v1Rel == "" {
+		v1Rel = paths.cpu
+	}
+	if v1Root := resolveCgroupV1ControllerRoot("cpuacct", "cpu,cpuacct", "cpu"); v1Root != "" {
+		for _, dir := range walkCgroupAncestors(v1Root, v1Rel) {
+			if raw := readFirstLine(filepath.Join(dir, "cpuacct.usage")); raw != "" {
+				if ns, err := strconv.ParseUint(raw, 10, 64); err == nil {
+					return ns, true
+				}
+			}
+		}
+	}
+	if cgroupV1UsagePath != defaultCgroupV1Usage {
+		if raw := readFirstLine(cgroupV1UsagePath); raw != "" {
+			if ns, err := strconv.ParseUint(raw, 10, 64); err == nil {
+				return ns, true
+			}
 		}
 	}
 	return 0, false
@@ -664,28 +909,76 @@ func parseCgroupV2CPUMax(raw string, hostCores int) (float64, bool) {
 }
 
 func readCgroupEffectiveCores(hostCores int) float64 {
+	return readCgroupEffectiveCoresWithScope(hostCores, "container")
+}
+
+func readCgroupEffectiveCoresWithScope(hostCores int, scope string) float64 {
 	cores := float64(hostCores)
 	if cores < 1 {
 		cores = 1
 	}
-	if raw := readFirstLine(cgroupV2MaxPath); raw != "" {
-		if eff, ok := parseCgroupV2CPUMax(raw, hostCores); ok {
-			return eff
-		}
-	}
-	qRaw := readFirstLine(cgroupV1QuotaPath)
-	pRaw := readFirstLine(cgroupV1PeriodPath)
-	if qRaw != "" && pRaw != "" {
-		quota, err1 := strconv.ParseFloat(qRaw, 64)
-		period, err2 := strconv.ParseFloat(pRaw, 64)
-		if err1 == nil && err2 == nil && quota > 0 && period > 0 {
-			limit := quota / period
-			if limit > 0 && limit < cores {
-				return limit
+	paths := resolveProcCgroupPaths(scope)
+	minCores := cores
+	foundV2 := false
+	for _, dir := range walkCgroupAncestors(cgroupRootDir, paths.unified) {
+		if raw := readFirstLine(filepath.Join(dir, "cpu.max")); raw != "" {
+			if eff, ok := parseCgroupV2CPUMax(raw, hostCores); ok {
+				foundV2 = true
+				if eff > 0 && eff < minCores {
+					minCores = eff
+				}
 			}
 		}
 	}
-	return cores
+	if !foundV2 && cgroupV2MaxPath != defaultCgroupV2Max {
+		if raw := readFirstLine(cgroupV2MaxPath); raw != "" {
+			if eff, ok := parseCgroupV2CPUMax(raw, hostCores); ok {
+				foundV2 = true
+				if eff > 0 && eff < minCores {
+					minCores = eff
+				}
+			}
+		}
+	}
+	if foundV2 {
+		return minCores
+	}
+
+	v1Found := false
+	if v1Root := resolveCgroupV1ControllerRoot("cpu", "cpu,cpuacct"); v1Root != "" {
+		for _, dir := range walkCgroupAncestors(v1Root, paths.cpu) {
+			qRaw := readFirstLine(filepath.Join(dir, "cpu.cfs_quota_us"))
+			pRaw := readFirstLine(filepath.Join(dir, "cpu.cfs_period_us"))
+			if qRaw != "" && pRaw != "" {
+				quota, err1 := strconv.ParseFloat(qRaw, 64)
+				period, err2 := strconv.ParseFloat(pRaw, 64)
+				if err1 == nil && err2 == nil && period > 0 {
+					v1Found = true
+					if quota > 0 {
+						limit := quota / period
+						if limit > 0 && limit < minCores {
+							minCores = limit
+						}
+					}
+				}
+			}
+		}
+	}
+	if !v1Found && (cgroupV1QuotaPath != defaultCgroupV1Quota || cgroupV1PeriodPath != defaultCgroupV1Period) {
+		qRaw := readFirstLine(cgroupV1QuotaPath)
+		pRaw := readFirstLine(cgroupV1PeriodPath)
+		if qRaw != "" && pRaw != "" {
+			quota, err1 := strconv.ParseFloat(qRaw, 64)
+			period, err2 := strconv.ParseFloat(pRaw, 64)
+			if err1 == nil && err2 == nil && quota > 0 && period > 0 {
+				limit := quota / period
+				if limit > 0 && limit < minCores {
+					minCores = limit
+				}
+			}
+		}
+	}
+	return minCores
 }
 
 func computeCgroupCPUPct(prevNS, currNS uint64, elapsed time.Duration, effectiveCores float64) (float64, bool) {
@@ -832,35 +1125,113 @@ func parseCgroupMemoryUsage(maxRaw, currentRaw string, statReader io.Reader, hos
 	return used, limit, true
 }
 
+func parseFiniteCgroupMemLimit(raw string, hostMemTotal uint64) (uint64, bool) {
+	limStr := strings.TrimSpace(raw)
+	if limStr == "" || limStr == "max" {
+		return 0, false
+	}
+	limit, err := strconv.ParseUint(limStr, 10, 64)
+	if err != nil || limit < minValidCgroupMemLimitBytes || limit >= (1<<60) {
+		return 0, false
+	}
+	if hostMemTotal > 0 && limit >= hostMemTotal {
+		return 0, false
+	}
+	return limit, true
+}
+
 func readCgroupMemory(hostMemTotal uint64) (usedBytes uint64, limitBytes uint64, ok bool) {
-	if maxRaw := readFirstLine(cgroupV2MemMaxPath); maxRaw != "" && maxRaw != "max" {
-		curRaw := readFirstLine(cgroupV2MemCurPath)
-		var statFile *os.File
-		if f, err := os.Open(cgroupV2MemStatPath); err == nil {
-			statFile = f
-			defer f.Close()
+	return readCgroupMemoryWithScope(hostMemTotal, "container")
+}
+
+func readCgroupMemoryWithScope(hostMemTotal uint64, scope string) (usedBytes uint64, limitBytes uint64, ok bool) {
+	paths := resolveProcCgroupPaths(scope)
+
+	// cgroup v2: take minimum finite memory.max across ancestors; memory.current/memory.stat from target layer (falling back to nearest ancestor).
+	var minV2Limit uint64
+	var v2CurDir, v2CurRaw string
+	for _, dir := range walkCgroupAncestors(cgroupRootDir, paths.unified) {
+		if maxRaw := readFirstLine(filepath.Join(dir, "memory.max")); maxRaw != "" {
+			if lim, valid := parseFiniteCgroupMemLimit(maxRaw, hostMemTotal); valid {
+				if minV2Limit == 0 || lim < minV2Limit {
+					minV2Limit = lim
+				}
+			}
 		}
+		if v2CurRaw == "" {
+			if cur := readFirstLine(filepath.Join(dir, "memory.current")); cur != "" {
+				v2CurRaw = cur
+				v2CurDir = dir
+			}
+		}
+	}
+	if minV2Limit > 0 && v2CurRaw != "" {
 		var r io.Reader
-		if statFile != nil {
-			r = statFile
+		if f, err := os.Open(filepath.Join(v2CurDir, "memory.stat")); err == nil {
+			defer f.Close()
+			r = f
 		}
-		if used, lim, valid := parseCgroupMemoryUsage(maxRaw, curRaw, r, hostMemTotal); valid {
+		if used, lim, valid := parseCgroupMemoryUsage(strconv.FormatUint(minV2Limit, 10), v2CurRaw, r, hostMemTotal); valid {
 			return used, lim, true
 		}
 	}
-	if limRaw := readFirstLine(cgroupV1MemLimPath); limRaw != "" {
-		useRaw := readFirstLine(cgroupV1MemUsePath)
-		var statFile *os.File
-		if f, err := os.Open(cgroupV1MemStatPath); err == nil {
-			statFile = f
-			defer f.Close()
+
+	if cgroupV2MemMaxPath != defaultCgroupV2MemMax {
+		if maxRaw := readFirstLine(cgroupV2MemMaxPath); maxRaw != "" && maxRaw != "max" {
+			curRaw := readFirstLine(cgroupV2MemCurPath)
+			var r io.Reader
+			if f, err := os.Open(cgroupV2MemStatPath); err == nil {
+				defer f.Close()
+				r = f
+			}
+			if used, lim, valid := parseCgroupMemoryUsage(maxRaw, curRaw, r, hostMemTotal); valid {
+				return used, lim, true
+			}
 		}
-		var r io.Reader
-		if statFile != nil {
-			r = statFile
+	}
+
+	// cgroup v1: walk memory controller ancestors
+	if v1Root := resolveCgroupV1ControllerRoot("memory"); v1Root != "" {
+		var minV1Limit uint64
+		var v1CurDir, v1CurRaw string
+		for _, dir := range walkCgroupAncestors(v1Root, paths.memory) {
+			if limRaw := readFirstLine(filepath.Join(dir, "memory.limit_in_bytes")); limRaw != "" {
+				if lim, valid := parseFiniteCgroupMemLimit(limRaw, hostMemTotal); valid {
+					if minV1Limit == 0 || lim < minV1Limit {
+						minV1Limit = lim
+					}
+				}
+			}
+			if v1CurRaw == "" {
+				if cur := readFirstLine(filepath.Join(dir, "memory.usage_in_bytes")); cur != "" {
+					v1CurRaw = cur
+					v1CurDir = dir
+				}
+			}
 		}
-		if used, lim, valid := parseCgroupMemoryUsage(limRaw, useRaw, r, hostMemTotal); valid {
-			return used, lim, true
+		if minV1Limit > 0 && v1CurRaw != "" {
+			var r io.Reader
+			if f, err := os.Open(filepath.Join(v1CurDir, "memory.stat")); err == nil {
+				defer f.Close()
+				r = f
+			}
+			if used, lim, valid := parseCgroupMemoryUsage(strconv.FormatUint(minV1Limit, 10), v1CurRaw, r, hostMemTotal); valid {
+				return used, lim, true
+			}
+		}
+	}
+
+	if cgroupV1MemLimPath != defaultCgroupV1MemLim {
+		if limRaw := readFirstLine(cgroupV1MemLimPath); limRaw != "" {
+			useRaw := readFirstLine(cgroupV1MemUsePath)
+			var r io.Reader
+			if f, err := os.Open(cgroupV1MemStatPath); err == nil {
+				defer f.Close()
+				r = f
+			}
+			if used, lim, valid := parseCgroupMemoryUsage(limRaw, useRaw, r, hostMemTotal); valid {
+				return used, lim, true
+			}
 		}
 	}
 	return 0, 0, false
@@ -872,6 +1243,108 @@ type rawMountEntry struct {
 	total  uint64
 	devID  uint64
 	hasDev bool
+	fsType string
+	source string
+}
+
+type procMountInfo struct {
+	source     string
+	mountPoint string
+	fsType     string
+}
+
+func unescapeProcMountPath(raw string) string {
+	if !strings.ContainsRune(raw, '\\') {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' && i+3 < len(raw) &&
+			raw[i+1] >= '0' && raw[i+1] <= '3' &&
+			raw[i+2] >= '0' && raw[i+2] <= '7' &&
+			raw[i+3] >= '0' && raw[i+3] <= '7' {
+			v := (raw[i+1]-'0')*64 + (raw[i+2]-'0')*8 + (raw[i+3]-'0')
+			b.WriteByte(v)
+			i += 3
+			continue
+		}
+		b.WriteByte(raw[i])
+	}
+	return b.String()
+}
+
+func parseProcMounts(r io.Reader) []procMountInfo {
+	var out []procMountInfo
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 3 {
+			continue
+		}
+		out = append(out, procMountInfo{
+			source:     unescapeProcMountPath(fields[0]),
+			mountPoint: cleanMountPath(unescapeProcMountPath(fields[1])),
+			fsType:     strings.ToLower(strings.TrimSpace(fields[2])),
+		})
+	}
+	return out
+}
+
+func readProcMounts() []procMountInfo {
+	f, err := os.Open(procMountsPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	return parseProcMounts(f)
+}
+
+func matchProcMount(targetPath string, mounts []procMountInfo) (procMountInfo, bool) {
+	cleanTarget := cleanMountPath(targetPath)
+	if cleanTarget == "" || len(mounts) == 0 {
+		return procMountInfo{}, false
+	}
+	bestLen := -1
+	var best procMountInfo
+	found := false
+	for _, m := range mounts {
+		mp := m.mountPoint
+		if mp == "" {
+			continue
+		}
+		matched := cleanTarget == mp || mp == "/" || strings.HasPrefix(cleanTarget, mp+"/")
+		if !matched {
+			continue
+		}
+		// Use >= so stacked mounts on the same mountpoint prefer the topmost (later) entry.
+		if len(mp) >= bestLen {
+			bestLen = len(mp)
+			best = m
+			found = true
+		}
+	}
+	return best, found
+}
+
+func isVirtualAggregateFS(fsType string) bool {
+	switch strings.ToLower(strings.TrimSpace(fsType)) {
+	case "trimafs", "mergerfs", "fuse.mergerfs":
+		return true
+	default:
+		return false
+	}
+}
+
+func zfsPoolName(source string) string {
+	s := strings.TrimSpace(source)
+	if s == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(s, '/'); idx > 0 {
+		return s[:idx]
+	}
+	return s
 }
 
 func cleanMountPath(raw string) string {
@@ -907,10 +1380,29 @@ func parseMountPathList(rawCSV string) []string {
 }
 
 func aggregateDiskMounts(entries []rawMountEntry) (totalUsed uint64, totalCap uint64, mounts []DiskMountStat) {
+	// Skip virtual aggregation layers (e.g. trimafs / mergerfs) only when real underlying mounts are also present.
+	hasNonVirtual := false
+	for _, e := range entries {
+		if e.total > 0 && !isVirtualAggregateFS(e.fsType) {
+			hasNonVirtual = true
+			break
+		}
+	}
+
+	type zfsPoolAgg struct {
+		used  uint64
+		avail uint64
+	}
+	zfsPools := make(map[string]*zfsPoolAgg)
+	seenZFSSource := make(map[string]bool)
 	seenDev := make(map[uint64]bool)
 	var unique []DiskMountStat
+
 	for _, e := range entries {
 		if e.total == 0 {
+			continue
+		}
+		if len(entries) > 1 && hasNonVirtual && isVirtualAggregateFS(e.fsType) {
 			continue
 		}
 		if e.hasDev {
@@ -919,6 +1411,36 @@ func aggregateDiskMounts(entries []rawMountEntry) (totalUsed uint64, totalCap ui
 			}
 			seenDev[e.devID] = true
 		}
+
+		if strings.EqualFold(e.fsType, "zfs") {
+			srcKey := strings.TrimSpace(e.source)
+			if pool := zfsPoolName(srcKey); pool != "" {
+				if seenZFSSource[srcKey] {
+					continue
+				}
+				seenZFSSource[srcKey] = true
+				unique = append(unique, DiskMountStat{
+					Path:       e.path,
+					UsedBytes:  e.used,
+					TotalBytes: e.total,
+				})
+				var avail uint64
+				if e.total > e.used {
+					avail = e.total - e.used
+				}
+				agg, ok := zfsPools[pool]
+				if !ok {
+					zfsPools[pool] = &zfsPoolAgg{used: e.used, avail: avail}
+				} else {
+					agg.used += e.used
+					if avail > agg.avail {
+						agg.avail = avail
+					}
+				}
+				continue
+			}
+		}
+
 		totalUsed += e.used
 		totalCap += e.total
 		unique = append(unique, DiskMountStat{
@@ -927,6 +1449,12 @@ func aggregateDiskMounts(entries []rawMountEntry) (totalUsed uint64, totalCap ui
 			TotalBytes: e.total,
 		})
 	}
+
+	for _, agg := range zfsPools {
+		totalUsed += agg.used
+		totalCap += agg.used + agg.avail
+	}
+
 	if len(unique) > 1 {
 		return totalUsed, totalCap, unique
 	}
@@ -935,19 +1463,30 @@ func aggregateDiskMounts(entries []rawMountEntry) (totalUsed uint64, totalCap ui
 
 func readDiskUsageMulti(rawCSV string) (usedBytes uint64, totalBytes uint64, mounts []DiskMountStat) {
 	paths := parseMountPathList(rawCSV)
+	var procMounts []procMountInfo
+	if len(paths) > 1 {
+		procMounts = readProcMounts()
+	}
 	entries := make([]rawMountEntry, 0, len(paths))
 	for _, p := range paths {
 		u, t, dev, hasDev, ok := readSingleMountStat(p)
 		if !ok {
 			continue
 		}
-		entries = append(entries, rawMountEntry{
+		entry := rawMountEntry{
 			path:   p,
 			used:   u,
 			total:  t,
 			devID:  dev,
 			hasDev: hasDev,
-		})
+		}
+		if len(procMounts) > 0 {
+			if m, matched := matchProcMount(p, procMounts); matched {
+				entry.fsType = m.fsType
+				entry.source = m.source
+			}
+		}
+		entries = append(entries, entry)
 	}
 	return aggregateDiskMounts(entries)
 }
@@ -966,12 +1505,30 @@ func parseKeyedUintCounter(r io.Reader, targetKey string) (uint64, bool) {
 }
 
 func readOOMKills(preferCgroup bool) *uint64 {
+	return readOOMKillsWithScope(preferCgroup, "container")
+}
+
+func readOOMKillsWithScope(preferCgroup bool, scope string) *uint64 {
 	if preferCgroup {
-		if f, err := os.Open(cgroupV2MemEvPath); err == nil {
-			defer f.Close()
-			if v, ok := parseKeyedUintCounter(f, "oom_kill"); ok {
-				val := v
-				return &val
+		paths := resolveProcCgroupPaths(scope)
+		for _, dir := range walkCgroupAncestors(cgroupRootDir, paths.unified) {
+			if f, err := os.Open(filepath.Join(dir, "memory.events")); err == nil {
+				v, ok := parseKeyedUintCounter(f, "oom_kill")
+				_ = f.Close()
+				if ok {
+					val := v
+					return &val
+				}
+			}
+		}
+		if cgroupV2MemEvPath != defaultCgroupV2MemEv {
+			if f, err := os.Open(cgroupV2MemEvPath); err == nil {
+				v, ok := parseKeyedUintCounter(f, "oom_kill")
+				_ = f.Close()
+				if ok {
+					val := v
+					return &val
+				}
 			}
 		}
 	}

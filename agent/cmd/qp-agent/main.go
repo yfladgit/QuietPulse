@@ -123,12 +123,105 @@ func parseResolveIPs(raw string) []string {
 	return out
 }
 
+const (
+	clockMaxRTT        = 5 * time.Second
+	clockDeadband      = 3 * time.Second
+	clockReanchorDelta = 30 * time.Second
+)
+
+type clockCalibrator struct {
+	offset     time.Duration
+	calibrated bool
+}
+
+func absDuration(d time.Duration) time.Duration {
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+func (c *clockCalibrator) Offset() time.Duration {
+	return c.offset
+}
+
+func (c *clockCalibrator) NowUnix(localNow time.Time) int64 {
+	return localNow.Add(c.offset).Unix()
+}
+
+// ObserveResponse calibrates local reporting timestamps using the authenticated Worker's HTTP Date header.
+// Only trusts 2xx responses with RTT <= 5s; applies a ±3s deadband so healthy NTP nodes never jitter.
+func (c *clockCalibrator) ObserveResponse(statusCode int, dateHeader string, t0, t1 time.Time) (updated bool, delta time.Duration) {
+	if statusCode < 200 || statusCode >= 300 {
+		return false, 0
+	}
+	rtt := t1.Sub(t0)
+	if rtt < 0 || rtt > clockMaxRTT {
+		return false, 0
+	}
+	dateHeader = strings.TrimSpace(dateHeader)
+	if dateHeader == "" {
+		return false, 0
+	}
+	serverDate, err := http.ParseTime(dateHeader)
+	if err != nil {
+		return false, 0
+	}
+	rawOffset := serverDate.Add(rtt / 2).Sub(t1)
+	prev := c.offset
+
+	if absDuration(rawOffset) < clockDeadband {
+		c.calibrated = true
+		if prev == 0 {
+			return false, 0
+		}
+		c.offset = 0
+		return true, -prev
+	}
+
+	if !c.calibrated || absDuration(rawOffset-prev) > clockReanchorDelta {
+		c.offset = rawOffset
+	} else {
+		c.offset = prev + (rawOffset-prev)/2
+	}
+	c.calibrated = true
+	return c.offset != prev, c.offset - prev
+}
+
 func appendToRingBuffer(ring []collector.SamplePoint, pt collector.SamplePoint, maxBuf int) []collector.SamplePoint {
 	ring = append(ring, pt)
 	if maxBuf > 0 && len(ring) > maxBuf {
 		ring = ring[len(ring)-maxBuf:]
 	}
 	return ring
+}
+
+func appendTimeToRing(ring []time.Time, ts time.Time, maxBuf int) []time.Time {
+	ring = append(ring, ts)
+	if maxBuf > 0 && len(ring) > maxBuf {
+		ring = ring[len(ring)-maxBuf:]
+	}
+	return ring
+}
+
+// reanchorRingTimestamps recalculates buffered offline sample timestamps from monotonic capture times
+// after clock calibration while strictly preserving ascending timestamp order.
+func reanchorRingTimestamps(ring []collector.SamplePoint, captureTimes []time.Time, now time.Time, offset time.Duration) {
+	if len(ring) == 0 || len(ring) != len(captureTimes) {
+		return
+	}
+	anchoredNow := now.Add(offset)
+	for i := range ring {
+		age := now.Sub(captureTimes[i])
+		if age < 0 {
+			age = 0
+		}
+		ts := anchoredNow.Add(-age).Unix()
+		if i > 0 && ts <= ring[i-1].Ts {
+			ts = ring[i-1].Ts + 1
+		}
+		ring[i].Ts = ts
+	}
 }
 
 const maxPreferredDialProbes = 4
@@ -237,7 +330,8 @@ func main() {
 		cfAccessID     = flag.String("cf-access-id", envOrDefault("QP_CF_ACCESS_CLIENT_ID", ""), "Optional Cloudflare Access Service Token Client ID")
 		cfAccessSecret = flag.String("cf-access-secret", envOrDefault("QP_CF_ACCESS_CLIENT_SECRET", ""), "Optional Cloudflare Access Service Token Client Secret")
 		ipFamily       = flag.String("ip-family", envOrDefault("QP_IP_FAMILY", "auto"), "Outbound IP stack preference: auto, v4, or v6")
-		cgroupCPU      = flag.Bool("cgroup-cpu", envBoolOrDefault("QP_CGROUP_CPU", false), "Account CPU usage from container cgroup v2/v1 instead of host /proc/stat")
+		cgroupCPU      = flag.Bool("cgroup-cpu", envBoolOrDefault("QP_CGROUP_CPU", false), "Account CPU/memory usage from container cgroup v2/v1 instead of host /proc")
+		cgroupScope    = flag.String("cgroup-scope", envOrDefault("QP_CGROUP_SCOPE", "container"), "Cgroup scope when --cgroup-cpu is enabled: container or self")
 		noPing         = flag.Bool("no-ping", true, "Strictly disable active ICMP/TCP latency probing (always enforced)")
 	)
 	flag.Parse()
@@ -264,21 +358,33 @@ func main() {
 	hasCFAccess := accessID != "" && accessSecret != ""
 
 	meta := collector.ReadHostMeta()
-	col := collector.NewWithOptions(*diskPath, *iface, *cgroupCPU)
+	col := collector.NewWithConfig(*diskPath, *iface, *cgroupCPU, *cgroupScope)
 	client := buildShortConnClient(strings.TrimSpace(*resolveIP), family)
+	var clockCal clockCalibrator
 
 	log.Printf(
-		"[qp-agent] started (ver=%s os=%q arch=%s cpu=%q virt=%q interval=%s max_buffer=%d ip_family=%s cgroup_cpu=%t cf_access=%t stateless_short_conn=true zero_inbound=true)",
-		agentVersion, meta.OSInfo, meta.Arch, meta.CPUModel, meta.VirtType, interval, maxBuf, family, *cgroupCPU, hasCFAccess,
+		"[qp-agent] started (ver=%s os=%q arch=%s cpu=%q cores=%d virt=%q interval=%s max_buffer=%d ip_family=%s cgroup_cpu=%t cgroup_scope=%s cf_access=%t stateless_short_conn=true zero_inbound=true)",
+		agentVersion, meta.OSInfo, meta.Arch, meta.CPUModel, col.EffectiveCPUCores(meta.CPUCores), meta.VirtType, interval, maxBuf, family, *cgroupCPU, strings.TrimSpace(*cgroupScope), hasCFAccess,
 	)
 
 	var ring []collector.SamplePoint
+	var ringCapture []time.Time
 	var lastCollectTime time.Time
 
 	collectSample := func() {
 		pt := col.Collect()
-		lastCollectTime = time.Now()
+		now := time.Now()
+		pt.Ts = clockCal.NowUnix(now)
+		if len(ring) > 0 && pt.Ts <= ring[len(ring)-1].Ts {
+			elapsedSec := int64(now.Sub(lastCollectTime) / time.Second)
+			if elapsedSec < 1 {
+				elapsedSec = 1
+			}
+			pt.Ts = ring[len(ring)-1].Ts + elapsedSec
+		}
+		lastCollectTime = now
 		ring = appendToRingBuffer(ring, pt, maxBuf)
+		ringCapture = appendTimeToRing(ringCapture, now, maxBuf)
 	}
 
 	sendRing := func(ctx context.Context) bool {
@@ -289,7 +395,7 @@ func main() {
 			OSInfo:       meta.OSInfo,
 			KernelInfo:   meta.KernelInfo,
 			Arch:         meta.Arch,
-			CPUCores:     meta.CPUCores,
+			CPUCores:     col.EffectiveCPUCores(meta.CPUCores),
 			CPUModel:     meta.CPUModel,
 			VirtType:     meta.VirtType,
 			AgentVersion: agentVersion,
@@ -314,7 +420,9 @@ func main() {
 			req.Header.Set("CF-Access-Client-Secret", accessSecret)
 		}
 
+		t0 := time.Now()
 		resp, err := client.Do(req)
+		t1 := time.Now()
 		if err != nil {
 			log.Printf("[qp-agent] report deferred (%d buffered): %v", len(ring), err)
 			return false
@@ -323,7 +431,11 @@ func main() {
 		_ = resp.Body.Close()
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if updated, delta := clockCal.ObserveResponse(resp.StatusCode, resp.Header.Get("Date"), t0, t1); updated && absDuration(delta) >= clockDeadband {
+				log.Printf("[qp-agent] clock calibrated via HTTP Date header (offset=%s)", clockCal.Offset().Round(time.Second))
+			}
 			ring = ring[:0]
+			ringCapture = ringCapture[:0]
 			return true
 		}
 		log.Printf("[qp-agent] server returned HTTP %d (%d samples retained in ring buffer)", resp.StatusCode, len(ring))

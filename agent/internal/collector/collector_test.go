@@ -418,3 +418,182 @@ func TestParseFreeBSDIfList(t *testing.T) {
 		t.Errorf("parseFreeBSDIfList explicit got rx=%d tx=%d matched=%q, want 500000/400000/wg0", rx2, tx2, matched2)
 	}
 }
+
+func TestNestedCgroupAncestorsAndSandboxIsolation(t *testing.T) {
+	origP1 := proc1CgroupPath
+	origPSelf := procSelfCgroupPath
+	origRoot := cgroupRootDir
+	defer func() {
+		proc1CgroupPath = origP1
+		procSelfCgroupPath = origPSelf
+		cgroupRootDir = origRoot
+	}()
+
+	const mib = 1024 * 1024
+	const gib = 1024 * 1024 * 1024
+	tmp := t.TempDir()
+	cgRoot := filepath.Join(tmp, "cgroup")
+	cgroupRootDir = cgRoot
+
+	// Build nested cgroup v2 tree:
+	// / (max) -> /lxc.payload (2.0 cores, 2 GiB) -> /lxc.payload/ct101 (max cpu, 1 GiB mem, cur 400 MiB)
+	//   -> /lxc.payload/ct101/system.slice/qp-agent.service (CPUQuota=5% = 0.05 cores, MemoryMax=32M)
+	parentDir := filepath.Join(cgRoot, "lxc.payload")
+	ctDir := filepath.Join(parentDir, "ct101")
+	svcDir := filepath.Join(ctDir, "system.slice", "qp-agent.service")
+	if err := os.MkdirAll(svcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(p, content string) {
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(parentDir, "cpu.max"), "200000 100000\n")
+	write(filepath.Join(parentDir, "memory.max"), "2147483648\n") // 2 GiB
+	write(filepath.Join(ctDir, "cpu.max"), "max 100000\n")
+	write(filepath.Join(ctDir, "cpu.stat"), "usage_usec 9000000\n")
+	write(filepath.Join(ctDir, "memory.max"), "1073741824\n") // 1 GiB (tighter than parent 2 GiB)
+	write(filepath.Join(ctDir, "memory.current"), "419430400\n") // 400 MiB
+	write(filepath.Join(ctDir, "memory.stat"), "inactive_file 104857600\n") // 100 MiB -> working set 300 MiB
+	write(filepath.Join(ctDir, "memory.events"), "low 0\noom_kill 2\n")
+	// qp-agent.service sandbox MUST NEVER leak into container limits!
+	write(filepath.Join(svcDir, "cpu.max"), "5000 100000\n")
+	write(filepath.Join(svcDir, "memory.max"), "33554432\n") // 32 MiB
+	write(filepath.Join(svcDir, "memory.current"), "8388608\n")
+
+	// Case 1: /proc/1/cgroup unreadable (hidepid=2), fallback to /proc/self/cgroup inside qp-agent.service
+	proc1CgroupPath = filepath.Join(tmp, "missing-proc1-cgroup")
+	selfFile := filepath.Join(tmp, "proc-self-cgroup")
+	write(selfFile, "0::/lxc.payload/ct101/system.slice/qp-agent.service\n")
+	procSelfCgroupPath = selfFile
+
+	eff := readCgroupEffectiveCoresWithScope(16, "container")
+	if eff != 2.0 {
+		t.Errorf("nested v2 effective cores = %v, want 2.0 (must ignore qp-agent.service 0.05 quota)", eff)
+	}
+	col := NewWithConfig("/", "", true, "container")
+	if repCores := col.EffectiveCPUCores(16); repCores != 2 {
+		t.Errorf("EffectiveCPUCores(16) = %d, want 2", repCores)
+	}
+	usageNS, okNS := readCgroupCPUUsageNSWithScope("container")
+	if !okNS || usageNS != 9_000_000_000 {
+		t.Errorf("nested v2 cpu usage = %d/%v, want 9000000000/true", usageNS, okNS)
+	}
+	memUsed, memLim, okMem := readCgroupMemoryWithScope(16*gib, "container")
+	if !okMem || memLim != 1*gib || memUsed != 300*mib {
+		t.Errorf("nested v2 mem = %d/%d/%v, want %d/%d/true", memUsed, memLim, okMem, 300*mib, 1*gib)
+	}
+	oom := readOOMKillsWithScope(true, "container")
+	if oom == nil || *oom != 2 {
+		t.Errorf("nested v2 oom_kill = %v, want 2", oom)
+	}
+
+	// Case 2: /proc/1/cgroup ends in init.scope -> strips init.scope to container root ct101
+	p1File := filepath.Join(tmp, "proc-1-cgroup")
+	write(p1File, "0::/lxc.payload/ct101/init.scope\n")
+	proc1CgroupPath = p1File
+	if effP1 := readCgroupEffectiveCoresWithScope(16, "container"); effP1 != 2.0 {
+		t.Errorf("pid1 init.scope effective cores = %v, want 2.0", effP1)
+	}
+
+	// Case 3: fractional 0.5 core container reports EffectiveCPUCores = 1 while float effective cores = 0.5
+	write(filepath.Join(ctDir, "cpu.max"), "50000 100000\n")
+	if effHalf := readCgroupEffectiveCoresWithScope(8, "container"); effHalf != 0.5 {
+		t.Errorf("half-core effective cores = %v, want 0.5", effHalf)
+	}
+	if repHalf := col.EffectiveCPUCores(8); repHalf != 1 {
+		t.Errorf("half-core integer EffectiveCPUCores = %d, want 1", repHalf)
+	}
+
+	// Case 4: scope="self" reads user slice quota while still excluding qp-agent.service
+	userDir := filepath.Join(cgRoot, "user.slice", "user-1000.slice")
+	userSvcDir := filepath.Join(userDir, "qp-agent.service")
+	if err := os.MkdirAll(userSvcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(userDir, "cpu.max"), "150000 100000\n") // 1.5 cores
+	write(filepath.Join(userSvcDir, "cpu.max"), "5000 100000\n")
+	write(selfFile, "0::/user.slice/user-1000.slice/qp-agent.service\n")
+	if effSelf := readCgroupEffectiveCoresWithScope(8, "self"); effSelf != 1.5 {
+		t.Errorf("self scope effective cores = %v, want 1.5", effSelf)
+	}
+	colSelf := NewWithConfig("/", "", true, "self")
+	if repSelf := colSelf.EffectiveCPUCores(8); repSelf != 2 {
+		t.Errorf("self scope rounded EffectiveCPUCores(8) = %d, want 2 (round(1.5))", repSelf)
+	}
+
+	// Case 5: cgroup v1 nested ancestor chain
+	v1Root := filepath.Join(tmp, "cgroup_v1")
+	cgroupRootDir = v1Root
+	v1CpuParent := filepath.Join(v1Root, "cpu", "kubepods")
+	v1CpuPod := filepath.Join(v1CpuParent, "pod1")
+	v1MemPod := filepath.Join(v1Root, "memory", "kubepods", "pod1")
+	if err := os.MkdirAll(v1CpuPod, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(v1MemPod, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(v1CpuParent, "cpu.cfs_quota_us"), "300000\n")
+	write(filepath.Join(v1CpuParent, "cpu.cfs_period_us"), "100000\n")
+	write(filepath.Join(v1CpuPod, "cpu.cfs_quota_us"), "-1\n")
+	write(filepath.Join(v1CpuPod, "cpu.cfs_period_us"), "100000\n")
+	write(filepath.Join(v1CpuPod, "cpuacct.usage"), "4500000000\n")
+	write(filepath.Join(v1MemPod, "memory.limit_in_bytes"), "536870912\n")
+	write(filepath.Join(v1MemPod, "memory.usage_in_bytes"), "268435456\n")
+	write(p1File, "5:cpu,cpuacct:/kubepods/pod1\n7:memory:/kubepods/pod1\n")
+
+	if effV1 := readCgroupEffectiveCoresWithScope(16, "container"); effV1 != 3.0 {
+		t.Errorf("nested v1 effective cores = %v, want 3.0", effV1)
+	}
+	v1Usage, okV1 := readCgroupCPUUsageNSWithScope("container")
+	if !okV1 || v1Usage != 4_500_000_000 {
+		t.Errorf("nested v1 cpu usage = %d/%v, want 4500000000/true", v1Usage, okV1)
+	}
+	v1Used, v1Lim, okV1Mem := readCgroupMemoryWithScope(16*gib, "container")
+	if !okV1Mem || v1Lim != 512*mib || v1Used != 256*mib {
+		t.Errorf("nested v1 mem = %d/%d/%v, want %d/%d/true", v1Used, v1Lim, okV1Mem, 256*mib, 512*mib)
+	}
+}
+
+func TestProcMountsUnescapeAndZFSPoolDeduplication(t *testing.T) {
+	if got := unescapeProcMountPath(`/mnt/my\040data\134sub\011x\134040y`); got != `/mnt/my data\sub`+"\t"+`x\040y` {
+		t.Errorf("unescapeProcMountPath got %q", got)
+	}
+
+	mountsTxt := `rootfs / rootfs rw 0 0
+rpool/ROOT/debian / zfs rw,noatime 0 0
+rpool/data /mnt/my\040data zfs rw,noatime 0 0
+/dev/sda1 /boot ext4 rw 0 0
+trimafs /vol00 trimafs rw 0 0
+`
+	mounts := parseProcMounts(strings.NewReader(mountsTxt))
+	mRoot, okRoot := matchProcMount("/", mounts)
+	if !okRoot || mRoot.fsType != "zfs" || mRoot.source != "rpool/ROOT/debian" {
+		t.Errorf("matchProcMount(/) got %#v ok=%v", mRoot, okRoot)
+	}
+	mSpace, okSpace := matchProcMount("/mnt/my data/subdir", mounts)
+	if !okSpace || mSpace.fsType != "zfs" || mSpace.source != "rpool/data" {
+		t.Errorf("matchProcMount(/mnt/my data/subdir) got %#v ok=%v", mSpace, okSpace)
+	}
+
+	// Single 100 GiB ZFS pool `rpool` with 2 datasets (20G + 30G used, 50G shared avail) + 10G ext4 /boot + trimafs virtual layer
+	const gib = 1024 * 1024 * 1024
+	used, total, details := aggregateDiskMounts([]rawMountEntry{
+		{path: "/", used: 20 * gib, total: 70 * gib, devID: 101, hasDev: true, fsType: "zfs", source: "rpool/ROOT/debian"},
+		{path: "/mnt/my data", used: 30 * gib, total: 80 * gib, devID: 102, hasDev: true, fsType: "zfs", source: "rpool/data"},
+		{path: "/boot", used: 2 * gib, total: 10 * gib, devID: 201, hasDev: true, fsType: "ext4", source: "/dev/sda1"},
+		{path: "/vol00", used: 50 * gib, total: 100 * gib, devID: 301, hasDev: true, fsType: "trimafs", source: "trimafs"},
+	})
+	// Expected: rpool (50G used, 100G cap) + /boot (2G used, 10G cap) = 52G used / 110G cap; trimafs excluded!
+	if used != 52*gib || total != 110*gib || len(details) != 3 {
+		t.Fatalf("ZFS + trimafs aggregate got used=%d total=%d details=%#v, want %d/%d/3",
+			used, total, details, 52*gib, 110*gib)
+	}
+	// Per-mount detail preserves individual dataset numbers for per-mount near-full alerting
+	if details[0].Path != "/" || details[1].Path != "/mnt/my data" || details[2].Path != "/boot" {
+		t.Errorf("unexpected mount detail paths: %#v", details)
+	}
+}
+
