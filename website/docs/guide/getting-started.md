@@ -1,13 +1,13 @@
 # 图解从 0 到 1 免费部署指南
 
-> **适用版本**：QuietPulse Worker `v1.4.4`（D1 Migrations `0001`–`0007`） / Go Agent `v1.4.4`
+> **适用版本**：QuietPulse Worker `v1.5.0`（D1 Migrations `0001`–`0008`） / Go Agent `v1.5.0`
 
 ## 先搞懂一件事：为什么不能直接把 GitHub 源码上传到 Cloudflare？
 
 很多刚接触 Cloudflare Workers 的朋友都会疑惑：**「我把 GitHub 代码克隆下来或者传到 Cloudflare 不就行了吗？为什么教程里要提 Node.js 和 pnpm？」**
 
 用一句话讲透：
-- **GitHub 仓库里装的是「设计图纸与原材料」**：包括 TypeScript 源码（`worker/src/*.ts`、`worker/web/*.ts`）和 7 份 D1 建表 SQL（`migrations/0001–0007.sql`）——浏览器和 Cloudflare 边缘节点并不能直接执行未编译的 `.ts` 文件，也不会自己帮你建数据库表。
+- **GitHub 仓库里装的是「设计图纸与原材料」**：包括 TypeScript 源码（`worker/src/*.ts`、`worker/web/*.ts`）和 8 份 D1 建表 SQL（`migrations/0001–0008.sql`）——浏览器和 Cloudflare 边缘节点并不能直接执行未编译的 `.ts` 文件，也不会自己帮你建数据库表。
 - **Node.js + pnpm + Wrangler 只是「一次性施工工具」**：它们负责把前端打成 `app.js`、在你的 Cloudflare 账号里自动建 D1 表、加密写入管理员密码 Secret、并把成品推送到全球边缘节点。
 - **部署完成后，你可以直接关掉电脑**：运行期 **0 本地依赖**，QuietPulse 会 7×24 运行在 Cloudflare 免费套餐上；只有将来升级版本时才需要再运行一次推送。
 
@@ -61,7 +61,7 @@ pnpm run dev
 
 另开终端注入本地演示数据：`pnpm run seed:local`，浏览器打开 `http://127.0.0.1:8788`（本地调试默认口令 `quietpulse-dev-admin`，公网域名下自动禁用并 fail-closed 返回 `503`；若需在本地调试 WebAuthn Passkey，请改用 `http://localhost:8788` 访问）。
 
-### 3. 登录 Cloudflare、创建 D1 数据库并执行 7 份迁移
+### 3. 登录 Cloudflare、创建 D1 数据库并执行 8 份迁移
 
 1. 授权 Wrangler 登录 Cloudflare（会弹出浏览器点击 **Allow**）：
 

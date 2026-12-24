@@ -19,9 +19,9 @@
 
 - **只读、无远控、零入站**：Go 静态二进制只读采集状态并单向上报，没有 WebSSH、不能下发远程命令、不自动更新，主机不开任何监听端口，也不发 Ping/TCP 主动拨测。
 - **零中心机，CF 免费套餐够跑**：每 60 秒一次短连接上报（发完即断），断网时内存自动缓存 2–3 小时并在恢复后补传。按 60 秒默认间隔，6–10 台约占 D1 免费日写额 27%–44%，20 台约 88%（节点更多可将间隔调至 120 秒）。
-- **把月流量与成本算准**：支持单向 / 双向 / 取大值、`1000` (GB) 与 `1024` (GiB) 进制、独立计费时区与重启续算；自动过滤 Docker / WAF / WireGuard 等虚拟网桥防止流量翻倍；附带离线多币种持机成本与续费提醒。
-- **8 路告警 + 防误报**：支持 Cloudflare 邮件 / Resend / Brevo，以及企业微信、Telegram、Bark、飞书、钉钉、Discord、Ntfy 并行推送（面板直配自动加密存储）。支持国内节点 12 分钟防抖、内核 OOM 告警、CPU/磁盘/Swap 持续异常告警、单节点维护静音与每周摘要。
-- **跨平台且省心**：单条安装脚本兼容常规 Linux（systemd）、非特权 LXC 容器、Alpine（OpenRC）、OpenWrt 软路由与 FreeBSD；面板原生中/英双语、深浅主题、支持指纹 / Face ID（Passkey）免密登录与脱敏配置备份。
+- **把月流量与成本算准**：支持单向 / 双向 / 取大值、自然月与固定天数滚动周期（如每 30 天）、`1000` (GB) 与 `1024` (GiB) 进制、独立计费时区与重启续算；自动过滤 Docker / WAF / WireGuard 等虚拟网桥并去重 ZFS 同池容量；附带离线多币种持机成本、剩余价值估值与可选自动顺延到期日。
+- **全通道告警 + 防误报**：支持 Cloudflare 邮件、**通用 SMTP 直连**（QQ / 163 / 企业邮箱 / Gmail / Outlook，附带卡片 HTML / 标准 / 极简 3 套邮件模板）、Resend、Brevo，以及企业微信、Telegram、Bark、飞书、钉钉、Discord、Ntfy 与 **自定义模板 Webhook**（内置 Server酱 / Gotify / PushPlus / WxPusher / Slack 预设）并行推送（面板直配均 AES-256-GCM 加密）。支持国内节点 12 分钟防抖、内核 OOM、CPU/磁盘/Swap/TCP 连接数持续异常告警、单节点维护静音与每周摘要。
+- **跨平台、免密且可扩展**：单条安装脚本兼容常规 Linux（systemd）、非特权 LXC 容器、Alpine（OpenRC）、OpenWrt 软路由与 FreeBSD，并支持基于上报响应 `Date` 头的零外联时钟校准与嵌套容器真实核数识别；面板原生中/英双语、深浅主题、支持指纹 / Face ID（Passkey）免密登录、脱敏配置备份、可吊销 `qpro_` 只读令牌（附官方 [iOS Scriptable 桌面小组件](docs/widgets/quietpulse-scriptable.js)）与可选 Cloudflare GraphQL 真实免费额度面板。
 
 ---
 
@@ -68,7 +68,7 @@ npx wrangler secret put SESSION_SECRET
 pnpm run upgrade -- --skip-git
 ```
 
-上线后用浏览器打开你的域名登录面板，在 **「设置 → 通知」** 配置邮件或企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy，点 **保存 → 发送测试** 即可。
+上线后用浏览器打开你的域名登录面板，在 **「设置 → 通知」** 配置通用 SMTP / Cloudflare 邮件或企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy / 自定义 Webhook，点 **保存 → 发送测试** 即可。
 
 ### 方式 C：不想装本地 Node.js？用 Cloudflare Git 云端构建
 

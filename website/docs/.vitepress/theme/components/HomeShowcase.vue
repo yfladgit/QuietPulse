@@ -77,7 +77,7 @@ function setDemoTheme(mode: "dark" | "light") {
     <section aria-labelledby="sec-demo-title">
       <div class="qp-sec-head">
         <span class="qp-sec-eyebrow">IN-BROWSER SIMULATION</span>
-        <h2 id="sec-demo-title">免部署体验新版 v1.4.4 监控看板</h2>
+        <h2 id="sec-demo-title">免部署体验新版 v1.5.0 监控看板</h2>
         <p>
           纯浏览器内存模拟 6 节点 90 天数据：可自由体验中英切换、深浅主题、SVG 双曲线趋势、静音、拖拽排序与配置编辑，所有操作不连接任何真实后端。
         </p>
@@ -141,7 +141,7 @@ function setDemoTheme(mode: "dark" | "light") {
               <img
                 :src="coverPngUrl"
                 :data-full-src="coverPngUrl"
-                alt="QuietPulse v1.4.4 零远控边缘静默探针总览封面：展示东京、首尔 ARM 与上海节点状态、流量配额与零入站红线"
+                alt="QuietPulse v1.5.0 零远控边缘静默探针总览封面：展示东京、首尔 ARM 与上海节点状态、流量配额与零入站红线"
                 width="1280"
                 height="640"
                 loading="lazy"

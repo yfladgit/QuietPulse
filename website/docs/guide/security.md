@@ -36,12 +36,13 @@ QuietPulse 专为私有及对网络指纹高度敏感的 Linux VPS 机群打造�
 
 ---
 
-## 2. 面板 8 通道告警凭证金库（AES-256-GCM）
+## 2. 面板多通道告警凭证金库（AES-256-GCM）与只读令牌
 
-当你在面板直接填写企业微信、Telegram、Bark、飞书（含加签密钥）、钉钉（含加签密钥）、Discord 或 Ntfy 凭证时：
+当你在面板直接填写通用 SMTP 授权码、企业微信、Telegram、Bark、飞书（含加签密钥）、钉钉（含加签密钥）、Discord、Ntfy、自定义模板 Webhook（含自定义 Header 密钥）或可选 Cloudflare Analytics API Token 时：
 - Worker 使用从 `SESSION_SECRET` 派生的 **AES-256-GCM** 密钥与每次独立的 96-bit 随机 IV 加密落库。
 - API 严格**只写不回显**（页面仅返回末位掩码与凭证来源标记 `panel` / `env`）。
-- 后端强校验各平台官方域名、拒绝私网/环回 SSRF 地址、禁止重定向跟随；且环境变量 `TG_BOT_TOKEN` 与面板自定义 `tgApiBase` 严格隔离，变更反代基址时强制要求同次提交新 Bot Token，杜绝 Token 重定向外带。
+- 后端强校验公网 HTTPS / 加密 SMTP（仅允许 `465 / 587 / 2525`，严禁明文 `25` 端口）、拒绝私网/环回 SSRF 地址、禁止重定向跟随；自定义 Webhook 模板按 `Content-Type` 自动执行上下文转义（防 JSON/表单注入）；且变更 `tgApiBase`、`smtpHost/smtpPort` 或 `customWebhookUrl` 时若存在已存密文，强制同次重填凭证，杜绝凭证重定向外带。
+- **可吊销 `qpro_` 只读 API 令牌**：仅以 SHA-256 哈希存库（上限 8 个），签发与吊销强制二次验证管理员口令并记入审计事件；非法前缀 `0` 次 D1 读、独立 IP 防爆破限流、只读请求 `0` 次 D1 写，且仅放行 `/overview`（自动脱敏邮箱、节点 Token 指纹与默认备注）、`/servers/:id/history` 与 `/events`，其余路由一律 `403`。
 
 ---
 

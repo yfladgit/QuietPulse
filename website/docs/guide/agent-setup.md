@@ -44,14 +44,15 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --upgrade-
 
 ## 4. 全平台自适应（systemd / LXC / Alpine / OpenWrt / FreeBSD）
 
-`v1.4.4` 纯 POSIX `/bin/sh` 安装脚本自动检测操作系统、init 管理器与内核权限，彻底告别容器与精简固件报错：
+`v1.5.0` 纯 POSIX `/bin/sh` 安装脚本自动检测操作系统、init 管理器与内核权限，彻底告别容器与精简固件报错：
 
 - **systemd 完整沙箱（KVM / 物理机）**：检测到 `CAP_SYS_ADMIN` 时启用完整只读隔离（`ProtectSystem=strict`、`PrivateDevices=yes`、`CapabilityBoundingSet=`、`MemoryMax=32M`、`CPUQuota=5%`）。
 - **非特权 LXC / Podman 容器**：读取 `/proc/self/status` `CapEff` 自动识别无 `CAP_SYS_ADMIN`，降级为兼容安全单元（规避 `226/NAMESPACE` 与 `217/USER` 失败），仍保留 `User=qpagent`、`NoNewPrivileges=yes` 与 `MemoryMax=32M` 限制。
 - **Alpine Linux (`OpenRC`)**：自动使用 `addgroup -S` / `adduser -S` 建立 `qpagent`，生成无 `source` 注入风险的 `/etc/init.d/qp-agent` 并注册到 `default` 运行级别。
 - **OpenWrt / ImmortalWrt (`procd`)**：原生支持无 `bash`/`curl` 软路由固件，生成 `USE_PROCD=1` 守护脚本与自动重启策略。
 - **FreeBSD (`rc.d`)**：纯 `sysctl` 与 `NET_RT_IFLIST` 零 cgo 采集（CPU、内存、负载、磁盘与网卡字节），通过 `/usr/local/etc/rc.d/qp_agent` 托管。
-- **容器配额 CPU & Working-Set 内存**：若宿主机限制了容器核数/内存，安装时加 `--cgroup-cpu`（或在 `agent.env` 设置 `QP_CGROUP_CPU=1`）即可按 cgroup v2/v1 配额计算真实占用并采集容器 `oom_kill`。
+- **容器配额 CPU & Working-Set 内存**：若宿主机限制了容器核数/内存，安装时加 `--cgroup-cpu`（或在 `agent.env` 设置 `QP_CGROUP_CPU=1`）即可沿 cgroup v2/v1 祖先链精确识别嵌套容器有效核数与 Working-Set 内存（自动排除 `qp-agent.service` 自身 `32M/5%` 沙箱），并采集容器 `oom_kill`。
+- **零外联时钟校准与 ZFS 同池去重**：`v1.5.0` 自动借助心跳响应的 HTTP `Date` 头维护单调时钟偏移补偿，无需外联第三方 NTP 即可纠正主机时钟漂移；多挂载点磁盘采集自动对同一 ZFS Pool 去重并过滤 `trimafs` / `mergerfs` 虚拟聚合挂载。
 
 ## 5. 国内服务器特别优化
 

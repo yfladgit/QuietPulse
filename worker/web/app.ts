@@ -68,7 +68,7 @@ let freshRoToken: { token: string; label: string } | null = null;
 let cfUsageCache: CfUsageResponse | null = null;
 const PASSKEY_HINT_STORAGE_KEY = "qp-passkey-bound";
 let serverTimeSec = Math.floor(Date.now() / 1000);
-let workerVersion = "1.4.4";
+let workerVersion = "1.5.0";
 let projectMeta: ProjectMeta = {
   update_check_enabled: true,
   repo: "yfladgit/QuietPulse",
@@ -3209,6 +3209,7 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
     "cfg-webhook-url",
     "cfg-webhook-header-name",
     "cfg-webhook-header-value",
+    "cfg-webhook-template",
     "cfg-tg-chat-id",
     "cfg-tg-api-base",
     "cfg-custom-report-origin",

@@ -90,7 +90,7 @@ const fleet = [
     cpu_cores: 1,
     cpu_model: "AMD EPYC 7763 64-Core Processor",
     virt_type: "KVM",
-    agent_version: "1.4.4",
+    agent_version: "1.5.0",
     uptimeDays: 18,
     cpuBase: 4.8,
     cpuSteal: 0.4,
@@ -131,7 +131,7 @@ const fleet = [
     cpu_cores: 4,
     cpu_model: "Ampere Altra Neoverse-N1",
     virt_type: "KVM",
-    agent_version: "1.4.4",
+    agent_version: "1.5.0",
     uptimeDays: 146,
     cpuBase: 19.4,
     cpuSteal: 0.1,
@@ -172,7 +172,7 @@ const fleet = [
     cpu_cores: 2,
     cpu_model: "Intel Xeon Platinum 8369B @ 2.70GHz",
     virt_type: "KVM",
-    agent_version: "1.4.4",
+    agent_version: "1.5.0",
     uptimeDays: 63,
     cpuBase: 13.8,
     cpuSteal: 1.2,
@@ -213,7 +213,7 @@ const fleet = [
     cpu_cores: 1,
     cpu_model: "AMD EPYC 7443P 24-Core Processor",
     virt_type: "LXC",
-    agent_version: "1.4.4",
+    agent_version: "1.5.0",
     uptimeDays: 31,
     cpuBase: 7.6,
     cpuSteal: 6.4,
@@ -295,7 +295,7 @@ const fleet = [
     cpu_cores: 2,
     cpu_model: "AMD EPYC 7K62 48-Core Processor",
     virt_type: "KVM",
-    agent_version: "1.4.4",
+    agent_version: "1.5.0",
     uptimeDays: 120,
     cpuBase: 9.6,
     cpuSteal: 0.6,
@@ -431,7 +431,7 @@ for (const s of fleet) {
   }
 }
 
-// Seed realistic v1.4.4 lifecycle, billing, and anti-miner resource alert events
+// Seed realistic v1.5.0 lifecycle, billing, and anti-miner resource alert events
 const demoEvents = [
   [nowSec - 16 * 60, "us-lax-backup", "US-LAX-Backup", "offline", "critical", "节点失联告警 (逾 3 分钟)", "连续 19 分钟无心跳上报，状态跃迁 online → offline。", 1, "cf_email, telegram"],
   [nowSec - 2 * 3600 - 15 * 60, "oracle-seoul", "Oracle-Seoul-ARM", "resource", "ok", "CPU 持续高负载已恢复", "连续 6 分钟 CPU ≥ 90%（容器镜像构建峰值）现已回落至 19.4%，状态位清零，防挖矿边沿监测恢复正常。", 1, "telegram"],
@@ -459,4 +459,4 @@ execFileSync(
 );
 
 rmSync(sqlFile, { force: true });
-console.log("[QuietPulse] Seeded 6 v1.4.4 servers + 7d raw + 90d hourly + events into local D1.");
+console.log("[QuietPulse] Seeded 6 v1.5.0 servers + 7d raw + 90d hourly + events into local D1.");

@@ -65,7 +65,7 @@ ${domainLine}
 ### 阶段 3：自动建库、迁移、配置与发版
 1. 从 wrangler.example.jsonc 复制生成 worker/wrangler.jsonc（保持 workers_dev: false），写入我的自定义域名与对应告警 provider（以及按托管偏好配置 AGENT_RELEASE_BASE_URL；若我未选 cf_email 或 deploy 提示 CF 账号尚未开启 Email Routing，请移除 send_email 块并将 ALERT_EMAIL_PROVIDER 设为 none 或 resend）。
 2. 检查是否已有同名 D1 数据库，若无则执行 npx wrangler d1 create quietpulse-db --location ${d1Region.value}，自动把输出的 database_id 填入 worker/wrangler.jsonc。
-3. 执行远程与本地全量表结构迁移：pnpm run db:migrate:remote 与 pnpm run db:migrate:local（确认 0001–0007 全部成功）。
+3. 执行远程与本地全量表结构迁移：pnpm run db:migrate:remote 与 pnpm run db:migrate:local（确认 0001–0008 全部成功）。
 4. 安全写入 Secret：
    - 自动用 Node crypto 生成 256-bit 随机 SESSION_SECRET 并直接管道传入 npx wrangler secret put SESSION_SECRET（不落盘、不打印明文）。
    - 暂停并给我一条可在本机终端盲输执行的 \`npx wrangler secret put ADMIN_PASSWORD\` 命令（同时提供 Cloudflare 网页端 Settings → Variables and Secrets 替代入口），等我确认「已设置好密码」后继续。

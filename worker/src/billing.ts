@@ -1,7 +1,7 @@
 import type { BillingCycleType, BillingMode, ServerRow } from "./types";
 
 const DEFAULT_TZ_OFFSET_MIN = 480; // Asia/Shanghai (UTC+8)
-export const WORKER_VERSION = "1.4.4";
+export const WORKER_VERSION = "1.5.0";
 
 export interface BillingCycleOptions {
   cycleType?: BillingCycleType | string | null;
