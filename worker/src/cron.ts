@@ -3,8 +3,12 @@ import {
   computeBillableBytes,
   computeBillingCycleKey,
   daysUntilExpiry,
+  extendExpiryDateDays,
+  extendExpiryDateMonths,
+  normalizeBillingCycleDays,
   normalizeTrafficUnitBase,
   normalizeTzOffsetMin,
+  serverBillingCycleOpts,
   toShanghaiParts,
 } from "./billing";
 import { invalidateAllHistoryCache } from "./history-cache";
@@ -99,7 +103,12 @@ export async function dispatchWeeklyHealthDigest(
 
     const tzMin = normalizeTzOffsetMin(s.billing_tz_offset_min);
     const unitBase = normalizeTrafficUnitBase(s.traffic_unit_base);
-    const expectedCycle = computeBillingCycleKey(nowSec, s.billing_reset_day, tzMin);
+    const expectedCycle = computeBillingCycleKey(
+      nowSec,
+      s.billing_reset_day,
+      tzMin,
+      serverBillingCycleOpts(s)
+    );
     const sameCycle = !s.current_cycle_key || s.current_cycle_key === expectedCycle;
     const rx = sameCycle ? s.cycle_rx_bytes : 0;
     const tx = sameCycle ? s.cycle_tx_bytes : 0;
@@ -337,7 +346,12 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
     // Keep cycle key fresh even on quiet/offline nodes when crossing billing reset day (in vendor timezone)
     // Optimistic lock `AND current_cycle_key = ?` prevents wiping new-cycle traffic already written at reset midnight
     const tzOffsetMin = normalizeTzOffsetMin(s.billing_tz_offset_min);
-    const expectedCycle = computeBillingCycleKey(nowSec, s.billing_reset_day, tzOffsetMin);
+    const expectedCycle = computeBillingCycleKey(
+      nowSec,
+      s.billing_reset_day,
+      tzOffsetMin,
+      serverBillingCycleOpts(s)
+    );
     if (s.current_cycle_key && s.current_cycle_key !== expectedCycle) {
       await env.DB.prepare(
         `UPDATE servers
@@ -604,6 +618,52 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
   let weeklyDigestSent = false;
 
   if (lastDailyKey !== todayKey && sh.hour >= 9) {
+    // Optional automatic expiry extension (runs before expiry reminders so renewed nodes don't trigger overdue alerts)
+    for (const s of servers) {
+      if (Number(s.auto_renew || 0) !== 1 || !(s.expiry_date || "").trim()) continue;
+      const tzMin = normalizeTzOffsetMin(s.billing_tz_offset_min);
+      const daysLeft = daysUntilExpiry(s.expiry_date, nowSec, tzMin);
+      if (daysLeft === null || daysLeft >= 0) continue;
+
+      const oldExpiry = s.expiry_date;
+      const renewMonths = Math.max(0, Math.floor(Number(s.auto_renew_months ?? 1)));
+      const rollingDays = normalizeBillingCycleDays(s.billing_cycle_days);
+      let nextExpiry = oldExpiry;
+      for (let step = 0; step < 12; step++) {
+        nextExpiry =
+          renewMonths > 0
+            ? extendExpiryDateMonths(nextExpiry, renewMonths, nowSec, tzMin)
+            : extendExpiryDateDays(nextExpiry, rollingDays, nowSec, tzMin);
+        const rem = daysUntilExpiry(nextExpiry, nowSec, tzMin);
+        if (rem !== null && rem >= 0) break;
+      }
+      if (nextExpiry !== oldExpiry) {
+        const stepLabel =
+          renewMonths > 0
+            ? renewMonths === 12
+              ? "+1 年"
+              : `+${renewMonths} 个月`
+            : `+${rollingDays} 天（滚动周期）`;
+        await env.DB.batch([
+          env.DB.prepare(
+            "UPDATE servers SET expiry_date = ?, expiry_alert_level = 0, updated_at = ? WHERE id = ? AND expiry_date = ?"
+          ).bind(nextExpiry, nowSec, s.id, oldExpiry),
+          env.DB.prepare(
+            `INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel)
+             VALUES (?, ?, ?, 'expiry', 'info', ?, ?, 0, '')`
+          ).bind(
+            nowSec,
+            s.id,
+            s.name,
+            `自动顺延到期日 (${oldExpiry} → ${nextExpiry})`,
+            `已按配置自动顺延到期日（步长 ${stepLabel}）：${oldExpiry} → ${nextExpiry}，并重置续费提醒状态。`
+          ),
+        ]);
+        s.expiry_date = nextExpiry;
+        s.expiry_alert_level = 0;
+      }
+    }
+
     // Expiry reminders (7 days and 1 day, evaluated in vendor timezone; deferred while muted)
     for (const s of servers) {
       if (Number(s.muted_until || 0) > nowSec) continue;

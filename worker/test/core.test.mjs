@@ -58,6 +58,7 @@ const MIGRATION_0004 = readFileSync(resolve(root, "migrations/0004_optimize_d1_i
 const MIGRATION_0005 = readFileSync(resolve(root, "migrations/0005_drop_unused_events_index.sql"), "utf-8");
 const MIGRATION_0006 = readFileSync(resolve(root, "migrations/0006_v130_precision_and_alerts.sql"), "utf-8");
 const MIGRATION_0007 = readFileSync(resolve(root, "migrations/0007_v140_telemetry_mute_and_channels.sql"), "utf-8");
+const MIGRATION_0008 = readFileSync(resolve(root, "migrations/0008_v150_billing_and_alerts.sql"), "utf-8");
 
 /**
  * Lightweight D1-compatible adapter over Node's built-in SQLite (`node:sqlite`)
@@ -72,6 +73,7 @@ function createTestD1(queryLog = null) {
   db.exec(MIGRATION_0005);
   db.exec(MIGRATION_0006);
   db.exec(MIGRATION_0007);
+  db.exec(MIGRATION_0008);
 
   function makeStatement(sql, params = []) {
     return {
@@ -4982,6 +4984,294 @@ test("v1.5.0 M1: fast-clock HTTP Date calibration step-back accepted while abnor
   assert.equal(afterBogus.last_sample_ts, nowSec);
   assert.equal(afterBogus.cycle_rx_bytes, 25_000);
   assert.equal(afterBogus.uptime_sec, 180);
+});
+
+test("v1.5.0 M2: rolling N-day billing cycle, remaining value FinOps, auto-renew Cron, and backup roundtrip", async () => {
+  // 1. Rolling N-day billing cycle math (leap year, boundary rollover, future anchor, empty anchor fallback)
+  const leapDayNoonUtc8 = Math.floor(Date.UTC(2024, 1, 29, 4, 0, 0) / 1000); // 2024-02-29 12:00 UTC+8
+  const opts30 = { cycleType: "rolling_days", cycleDays: 30, anchorDate: "2024-02-29" };
+  assert.equal(billing.computeBillingCycleKey(leapDayNoonUtc8, 1, 480, opts30), "2024-02-29");
+  assert.equal(billing.daysUntilNextReset(leapDayNoonUtc8, 1, 480, opts30), 30);
+
+  const day29Utc8 = Math.floor(Date.UTC(2024, 2, 29, 4, 0, 0) / 1000); // 2024-03-29 12:00 UTC+8
+  assert.equal(billing.computeBillingCycleKey(day29Utc8, 1, 480, opts30), "2024-02-29");
+  assert.equal(billing.daysUntilNextReset(day29Utc8, 1, 480, opts30), 1);
+
+  const day30Utc8 = Math.floor(Date.UTC(2024, 2, 30, 4, 0, 0) / 1000); // 2024-03-30 12:00 UTC+8
+  assert.equal(billing.computeBillingCycleKey(day30Utc8, 1, 480, opts30), "2024-03-30");
+  assert.equal(billing.daysUntilNextReset(day30Utc8, 1, 480, opts30), 30);
+
+  // Future anchor rolls backward by cycleDays
+  const dec1Utc8 = Math.floor(Date.UTC(2026, 11, 1, 4, 0, 0) / 1000); // 2026-12-01 12:00 UTC+8
+  assert.equal(
+    billing.computeBillingCycleKey(dec1Utc8, 1, 480, {
+      cycleType: "rolling_days",
+      cycleDays: 30,
+      anchorDate: "2026-12-31",
+    }),
+    "2026-12-01"
+  );
+
+  // Empty anchor falls back to fallbackCreatedAtSec
+  const createdNov10 = Math.floor(Date.UTC(2026, 10, 10, 4, 0, 0) / 1000);
+  assert.equal(
+    billing.computeBillingCycleKey(dec1Utc8, 1, 480, {
+      cycleType: "rolling_days",
+      cycleDays: 30,
+      anchorDate: "",
+      fallbackCreatedAtSec: createdNov10,
+    }),
+    "2026-11-10"
+  );
+
+  // 2. Switching to rolling_days via handleUpdateServer triggers retroactive history reconstruction
+  const db = createTestD1();
+  const env = { DB: db, ALERT_EMAIL_PROVIDER: "console" };
+  const nowSec = Math.floor(Date.now() / 1000);
+  const anchorSec = nowSec - 15 * 86400;
+  const ap = billing.toOffsetParts(anchorSec, 480);
+  const anchorYmd = `${ap.year}-${String(ap.month).padStart(2, "0")}-${String(ap.day).padStart(2, "0")}`;
+
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Rolling-Edge",
+          region_code: "JP",
+          billing_mode: "bidirectional",
+          billing_reset_day: 1,
+          monthly_quota_gb: 500,
+        }),
+      }),
+      env
+    )
+  ).json();
+
+  // Seed hourly history (>7d) + raw history (<7d) & mark server as having reported
+  const insideHourlyTs = Math.floor((nowSec - 10 * 86400) / 3600) * 3600;
+  const insideRawTs = nowSec - 2 * 86400;
+  const outsideTs = Math.floor((nowSec - 40 * 86400) / 3600) * 3600;
+  await db.prepare("UPDATE servers SET last_seen_at = ? WHERE id = ?").bind(nowSec - 60, cr.id).run();
+  await db
+    .prepare(
+      `INSERT INTO metrics_hourly (server_id, hour_ts, samples, cpu_avg, cpu_max, mem_avg, mem_max, disk_max, rx_rate_max, tx_rate_max, rx_bytes, tx_bytes)
+       VALUES (?, ?, 60, 10, 20, 30, 35, 40, 1000, 1000, 250000000, 150000000),
+              (?, ?, 60, 10, 20, 30, 35, 40, 1000, 1000, 900000000, 800000000)`
+    )
+    .bind(cr.id, insideHourlyTs, cr.id, outsideTs)
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO metrics_raw (server_id, ts, cpu_pct, load_1, mem_pct, swap_pct, disk_pct, rx_rate_bps, tx_rate_bps, rx_delta_bytes, tx_delta_bytes)
+       VALUES (?, ?, 10, 0.2, 30, 0, 40, 1000, 1000, 50000000, 50000000)`
+    )
+    .bind(cr.id, insideRawTs)
+    .run();
+
+  const updResp = await api.handleUpdateServer(
+    cr.id,
+    new Request(`https://pulse.example.com/api/v1/servers/${cr.id}`, {
+      method: "PUT",
+      body: JSON.stringify({
+        billing_cycle_type: "rolling_days",
+        billing_cycle_days: 30,
+        billing_anchor_date: anchorYmd,
+        auto_renew: true,
+        auto_renew_months: 0,
+      }),
+    }),
+    env
+  );
+  assert.equal(updResp.status, 200);
+  const updatedRow = await db
+    .prepare(
+      "SELECT billing_cycle_type, billing_cycle_days, billing_anchor_date, auto_renew, auto_renew_months, current_cycle_key, cycle_rx_bytes, cycle_tx_bytes FROM servers WHERE id = ?"
+    )
+    .bind(cr.id)
+    .first();
+  assert.equal(updatedRow.billing_cycle_type, "rolling_days");
+  assert.equal(updatedRow.billing_cycle_days, 30);
+  assert.equal(updatedRow.billing_anchor_date, anchorYmd);
+  assert.equal(updatedRow.auto_renew, 1);
+  assert.equal(updatedRow.auto_renew_months, 0);
+  assert.equal(updatedRow.current_cycle_key, anchorYmd);
+  assert.equal(updatedRow.cycle_rx_bytes, 300_000_000);
+  assert.equal(updatedRow.cycle_tx_bytes, 200_000_000);
+
+  // 3. Remaining Value FinOps calculation
+  const fx = { USD: 7.25, EUR: 7.85, HKD: 0.93, GBP: 9.15, JPY: 0.048 };
+  const sAnnual = { price_label: "¥99/年", expiry_date: "2027-06-24", days_until_expiry: 180 };
+  const sMonthlyAhead = { price_label: "$5/mo", expiry_date: "2027-03-24", days_until_expiry: 90 };
+  const sExpired = { price_label: "¥50/月", expiry_date: "2026-12-20", days_until_expiry: -3 };
+  const sFree = { price_label: "免费", expiry_date: "", days_until_expiry: null };
+
+  const rvAnnual = webFormat.computeServerRemainingValue(sAnnual, fx);
+  assert.ok(rvAnnual);
+  assert.equal(rvAnnual.currency, "CNY");
+  assert.ok(Math.abs(rvAnnual.valueCny - 99 * (180 / 365)) < 0.05);
+
+  const rvMonthly = webFormat.computeServerRemainingValue(sMonthlyAhead, fx);
+  assert.ok(rvMonthly);
+  assert.equal(rvMonthly.currency, "USD");
+  const expectedUsd = (5 / 30.4375) * 90;
+  assert.ok(Math.abs(rvMonthly.valueInCurrency - expectedUsd) < 0.05);
+  assert.ok(Math.abs(rvMonthly.valueCny - expectedUsd * 7.25) < 0.15);
+
+  const rvExpired = webFormat.computeServerRemainingValue(sExpired, fx);
+  assert.ok(rvExpired);
+  assert.equal(rvExpired.valueCny, 0);
+
+  assert.equal(webFormat.computeServerRemainingValue(sFree, fx), null);
+
+  const fleetFinOps = webFormat.computeFleetFinOpsSummary([sAnnual, sMonthlyAhead, sExpired, sFree], fx);
+  assert.equal(fleetFinOps.remainingCount, 2);
+  assert.ok(Math.abs(fleetFinOps.remainingTotalCny - (rvAnnual.valueCny + rvMonthly.valueCny)) < 0.15);
+
+  // 4. Daily Cron auto_renew (month clamping, rolling days, 12-iteration cap, no false overdue alert)
+  const dbCron = createTestD1();
+  const envCron = { DB: dbCron, ALERT_EMAIL_PROVIDER: "console" };
+  const cronNowSec = Math.floor(Date.UTC(2026, 1, 1, 1, 0, 0) / 1000); // 2026-02-01 09:00 UTC+8
+
+  const nMonth = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "AutoMonth",
+          expiry_date: "2026-01-31",
+          auto_renew: true,
+          auto_renew_months: 1,
+        }),
+      }),
+      envCron
+    )
+  ).json();
+  await dbCron.prepare("UPDATE servers SET expiry_alert_level = 3 WHERE id = ?").bind(nMonth.id).run();
+
+  const nRolling = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "AutoRolling",
+          billing_cycle_type: "rolling_days",
+          billing_cycle_days: 30,
+          expiry_date: "2026-01-20",
+          auto_renew: true,
+          auto_renew_months: 0,
+        }),
+      }),
+      envCron
+    )
+  ).json();
+
+  const nAncient = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "AutoAncient",
+          expiry_date: "2020-01-01",
+          auto_renew: true,
+          auto_renew_months: 1,
+        }),
+      }),
+      envCron
+    )
+  ).json();
+
+  const cronRes = await cron.runScheduledTasks(envCron, cronNowSec * 1000);
+  assert.equal(cronRes.dailyMaintained, true);
+
+  const rowMonth = await dbCron
+    .prepare("SELECT expiry_date, expiry_alert_level FROM servers WHERE id = ?")
+    .bind(nMonth.id)
+    .first();
+  assert.equal(rowMonth.expiry_date, "2026-02-28");
+  assert.equal(rowMonth.expiry_alert_level, 0);
+
+  const rowRolling = await dbCron
+    .prepare("SELECT expiry_date, expiry_alert_level FROM servers WHERE id = ?")
+    .bind(nRolling.id)
+    .first();
+  assert.equal(rowRolling.expiry_date, "2026-02-19");
+  assert.equal(rowRolling.expiry_alert_level, 0);
+
+  const rowAncient = await dbCron
+    .prepare("SELECT expiry_date FROM servers WHERE id = ?")
+    .bind(nAncient.id)
+    .first();
+  assert.equal(rowAncient.expiry_date, "2021-01-01"); // capped at 12 iterations
+
+  const monthEvents = await dbCron
+    .prepare("SELECT category, severity, title FROM events WHERE server_id = ?")
+    .bind(nMonth.id)
+    .all();
+  assert.equal(monthEvents.results.length, 1);
+  assert.equal(monthEvents.results[0].category, "expiry");
+  assert.equal(monthEvents.results[0].severity, "info");
+  assert.match(monthEvents.results[0].title, /自动顺延/);
+
+  // 5. Backup export & import roundtrip + backward compatibility with v1.4.x backup JSON
+  const expResp = await api.handleBackupExport(env);
+  assert.equal(expResp.status, 200);
+  const exported = await expResp.json();
+  const expNode = exported.servers.find((s) => s.id === cr.id);
+  assert.equal(expNode.billing_cycle_type, "rolling_days");
+  assert.equal(expNode.billing_cycle_days, 30);
+  assert.equal(expNode.billing_anchor_date, anchorYmd);
+  assert.equal(expNode.auto_renew, true);
+  assert.equal(expNode.auto_renew_months, 0);
+
+  // Modify fields and re-import
+  expNode.billing_cycle_days = 14;
+  expNode.auto_renew_months = 3;
+  const impResp = await api.handleBackupImport(
+    new Request("https://pulse.example.com/api/v1/system/backup/import", {
+      method: "POST",
+      body: JSON.stringify(exported),
+    }),
+    env
+  );
+  assert.equal(impResp.status, 200);
+  const afterImp = await db
+    .prepare("SELECT billing_cycle_days, auto_renew_months FROM servers WHERE id = ?")
+    .bind(cr.id)
+    .first();
+  assert.equal(afterImp.billing_cycle_days, 14);
+  assert.equal(afterImp.auto_renew_months, 3);
+
+  // Legacy v1.4.x backup without v1.5.0 fields imports cleanly and falls back to monthly defaults
+  const legacyPayload = {
+    format: "quietpulse-backup-v1",
+    servers: [
+      {
+        id: "legacy-node-01",
+        name: "Legacy-V14",
+        region_code: "US",
+        billing_mode: "tx_only",
+        billing_reset_day: 15,
+        monthly_quota_gb: 200,
+      },
+    ],
+  };
+  const legacyImp = await api.handleBackupImport(
+    new Request("https://pulse.example.com/api/v1/system/backup/import", {
+      method: "POST",
+      body: JSON.stringify(legacyPayload),
+    }),
+    env
+  );
+  assert.equal(legacyImp.status, 200);
+  const legacyRow = await db
+    .prepare("SELECT billing_cycle_type, billing_cycle_days, billing_anchor_date, auto_renew, auto_renew_months FROM servers WHERE id = 'legacy-node-01'")
+    .first();
+  assert.equal(legacyRow.billing_cycle_type, "monthly");
+  assert.equal(legacyRow.billing_cycle_days, 30);
+  assert.equal(legacyRow.billing_anchor_date, "");
+  assert.equal(legacyRow.auto_renew, 0);
+  assert.equal(legacyRow.auto_renew_months, 1);
 });
 
 

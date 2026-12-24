@@ -6,8 +6,11 @@ import {
   computeBillingCycleKey,
   computeMonotonicDelta,
   daysUntilNextReset,
+  normalizeBillingCycleDays,
+  normalizeBillingCycleType,
   normalizeTrafficUnitBase,
   normalizeTzOffsetMin,
+  serverBillingCycleOpts,
 } from "./billing";
 import { dispatchAlert, loadRuntimeNotifySettings } from "./notify";
 import type {
@@ -336,6 +339,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   let nicChangeLog: { from: string; to: string } | null = null;
 
   const tzOffsetMin = normalizeTzOffsetMin(server.billing_tz_offset_min);
+  const cycleOpts = serverBillingCycleOpts(server);
   const unitBase = normalizeTrafficUnitBase(server.traffic_unit_base);
   const unitGbBytes = bytesPerTrafficGB(unitBase);
   const unitGbLabel = unitBase === 1000 ? "GB" : "GiB";
@@ -348,7 +352,12 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     const alignedTs = Math.min(maxAllowedTs, Math.max(1, sampleRawTs + clockShiftSec));
 
     // Check billing cycle rollover at aligned timestamp in vendor timezone
-    const expectedCycle = computeBillingCycleKey(alignedTs, server.billing_reset_day, tzOffsetMin);
+    const expectedCycle = computeBillingCycleKey(
+      alignedTs,
+      server.billing_reset_day,
+      tzOffsetMin,
+      cycleOpts
+    );
     if (cycleKey !== expectedCycle) {
       cycleKey = expectedCycle;
       cycleRx = 0;
@@ -1064,7 +1073,15 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   if (triggeredTrafficThreshold !== null) {
     const usedGB = formatBytesGB(billableBytes, unitBase);
     const pctStr = quotaPct.toFixed(1);
-    const leftDays = daysUntilNextReset(nowSec, server.billing_reset_day, tzOffsetMin);
+    const leftDays = daysUntilNextReset(nowSec, server.billing_reset_day, tzOffsetMin, cycleOpts);
+    const isRolling = normalizeBillingCycleType(server.billing_cycle_type) === "rolling_days";
+    const rollingDays = normalizeBillingCycleDays(server.billing_cycle_days);
+    const resetDescEn = isRolling
+      ? `rolling ${rollingDays}d`
+      : `day ${server.billing_reset_day}`;
+    const resetDescZh = isRolling
+      ? `每 ${rollingDays} 天滚动`
+      : `${server.billing_reset_day}日`;
     const sev = triggeredTrafficThreshold >= 95 ? "critical" : "warn";
     const cfgLoc = (await loadRuntimeNotifySettings(env)).alertLocale === "en" ? "en" : "zh";
 
@@ -1085,19 +1102,21 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
           ? [
               `Billable used: ${usedGB} ${unitGbLabel} / ${server.monthly_quota_gb} ${unitGbLabel} (${pctStr}%)`,
               `Inbound RX: ${formatBytesGB(cycleRx, unitBase)} ${unitGbLabel} | Outbound TX: ${formatBytesGB(cycleTx, unitBase)} ${unitGbLabel}`,
-              `Billing mode: ${server.billing_mode} | Next reset (day ${server.billing_reset_day}): in ${leftDays}d`,
+              `Billing mode: ${server.billing_mode} | Next reset (${resetDescEn}): in ${leftDays}d`,
             ]
           : [
               `已用计费流量: ${usedGB} ${unitGbLabel} / ${server.monthly_quota_gb} ${unitGbLabel} (${pctStr}%)`,
               `下行 RX: ${formatBytesGB(cycleRx, unitBase)} ${unitGbLabel} | 上行 TX: ${formatBytesGB(cycleTx, unitBase)} ${unitGbLabel}`,
-              `计费口径: ${server.billing_mode} | 距离下次重置 (${server.billing_reset_day}日): ${leftDays} 天`,
+              `计费口径: ${server.billing_mode} | 距离下次重置 (${resetDescZh}): ${leftDays} 天`,
             ],
       occurredAtSec: nowSec,
     });
 
     const isDisabled = alertRes.channel === "disabled";
     const notifiedFlag = alertRes.sent ? 1 : isDisabled ? 0 : -1;
-    let detailMsg = `本账单周期已消耗 ${usedGB} / ${server.monthly_quota_gb} ${unitGbLabel} (${pctStr}%)，距每月 ${server.billing_reset_day} 日重置还有 ${leftDays} 天。`;
+    let detailMsg = isRolling
+      ? `本账单周期已消耗 ${usedGB} / ${server.monthly_quota_gb} ${unitGbLabel} (${pctStr}%)，按每 ${rollingDays} 天滚动重置还有 ${leftDays} 天。`
+      : `本账单周期已消耗 ${usedGB} / ${server.monthly_quota_gb} ${unitGbLabel} (${pctStr}%)，距每月 ${server.billing_reset_day} 日重置还有 ${leftDays} 天。`;
     if (isDisabled) {
       detailMsg += "（全局告警推送已关闭，静默归档）";
     } else if (alertRes.sent) {

@@ -22,6 +22,9 @@ export interface ClientServer {
   primary_nic: string;
   billing_mode: "bidirectional" | "tx_only" | "max_dir";
   billing_reset_day: number;
+  billing_cycle_type?: "monthly" | "rolling_days";
+  billing_cycle_days?: number;
+  billing_anchor_date?: string;
   monthly_quota_gb: number;
   traffic_unit_base?: 1000 | 1024;
   billing_tz_offset_min?: number;
@@ -35,6 +38,8 @@ export interface ClientServer {
   expiry_date: string;
   days_until_expiry: number | null;
   price_label: string;
+  auto_renew?: boolean;
+  auto_renew_months?: number;
   offline_threshold_sec: number;
   report_interval_sec: number;
   notes: string;

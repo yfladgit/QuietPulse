@@ -1493,6 +1493,21 @@ html.qp-dragging * {
   color: var(--fg);
 }
 
+.qp-autorenew-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-inline-start: 0.28rem;
+  padding: 0 0.28rem;
+  border-radius: 0.3rem;
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: var(--c-cyan);
+  background: rgba(6, 182, 212, 0.13);
+  border: 1px solid rgba(6, 182, 212, 0.28);
+  vertical-align: baseline;
+}
+
 .qp-card-more {
   appearance: none;
   flex: none;
@@ -2889,6 +2904,24 @@ input.qp-input {
 .qp-ed-date-row .qp-renew-pills {
   margin-block-start: 0;
   flex: none;
+}
+
+.qp-ed-autorenew-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem 1rem;
+  padding-block-start: 0.2rem;
+}
+
+.qp-ed-autorenew-step {
+  flex: 0 1 13rem;
+  min-inline-size: 10.5rem;
+}
+
+.qp-ed-autorenew-step[hidden] {
+  display: none;
 }
 
 .qp-ed-advanced {

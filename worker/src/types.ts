@@ -1,4 +1,5 @@
 export type BillingMode = "bidirectional" | "tx_only" | "max_dir";
+export type BillingCycleType = "monthly" | "rolling_days";
 export type ServerStatus = "pending" | "online" | "offline";
 export type EventCategory =
   | "offline"
@@ -74,6 +75,9 @@ export interface ServerRow {
 
   billing_mode: BillingMode;
   billing_reset_day: number;
+  billing_cycle_type?: BillingCycleType;
+  billing_cycle_days?: number;
+  billing_anchor_date?: string;
   monthly_quota_gb: number;
   traffic_unit_base?: number; // 1024 (GiB) | 1000 (decimal GB)
   billing_tz_offset_min?: number; // e.g. 480 (UTC+8), 0 (UTC), -300 (EST)
@@ -86,6 +90,8 @@ export interface ServerRow {
   expiry_date: string;
   price_label: string;
   expiry_alert_level: number;
+  auto_renew?: number;
+  auto_renew_months?: number;
 
   offline_threshold_sec: number;
   report_interval_sec: number;
@@ -104,6 +110,7 @@ export interface ServerRow {
   cpu_pct: number;
   cpu_steal_pct?: number;
   cpu_high_streak?: number;
+  tcp_high_streak?: number;
   resource_alert_mask?: number;
   load_1: number;
   load_5: number;

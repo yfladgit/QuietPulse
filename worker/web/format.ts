@@ -337,9 +337,77 @@ export function parsePriceLabel(raw: string): ParsedServerPrice {
   };
 }
 
+export function currencySymbol(code: CurrencyCode): string {
+  switch (code) {
+    case "USD":
+      return "$";
+    case "EUR":
+      return "€";
+    case "HKD":
+      return "HK$";
+    case "GBP":
+      return "£";
+    case "JPY":
+      return "JP¥";
+    case "CNY":
+    default:
+      return "¥";
+  }
+}
+
+export interface ServerRemainingValue {
+  valueInCurrency: number;
+  valueCny: number;
+  currency: CurrencyCode;
+  daysLeft: number;
+}
+
+/**
+ * Estimates remaining prepaid asset value for a priced node with an expiry date.
+ * - Permanent/free/unpriced nodes return `null`.
+ * - Expired priced nodes (`days_until_expiry <= 0`) return `0`.
+ * - Active priced nodes use daily amortized cost × min(days_until_expiry, 3650).
+ */
+export function computeServerRemainingValue(
+  s: Pick<ClientServer, "price_label" | "days_until_expiry">,
+  fxOverrides?: Partial<Record<CurrencyCode, number>>
+): ServerRemainingValue | null {
+  const parsed = parsePriceLabel(s.price_label);
+  if (parsed.status !== "priced") return null;
+  if (s.days_until_expiry === null || s.days_until_expiry === undefined) return null;
+  if (s.days_until_expiry <= 0) {
+    return {
+      valueInCurrency: 0,
+      valueCny: 0,
+      currency: parsed.currency,
+      daysLeft: 0,
+    };
+  }
+  const rates: Record<CurrencyCode, number> = {
+    ...DEFAULT_FX_RATES_TO_CNY,
+    ...(fxOverrides || {}),
+  };
+  const fx = rates[parsed.currency] > 0 ? rates[parsed.currency] : 1;
+  const dailyCost =
+    parsed.periodMonths === 12
+      ? parsed.amount / 365
+      : parsed.monthlyInCurrency / 30.4375;
+  const cappedDays = Math.min(s.days_until_expiry, 3650);
+  const valueInCurrency = dailyCost * cappedDays;
+  const valueCny = valueInCurrency * fx;
+  return {
+    valueInCurrency: Math.round(valueInCurrency * 100) / 100,
+    valueCny: Math.round(valueCny * 100) / 100,
+    currency: parsed.currency,
+    daysLeft: s.days_until_expiry,
+  };
+}
+
 export interface FleetFinOpsSummary {
   monthlyTotalCny: number;
   yearlyTotalCny: number;
+  remainingTotalCny: number;
+  remainingCount: number;
   pricedCount: number;
   freeCount: number;
   unlabeledCount: number;
@@ -358,6 +426,8 @@ export function computeFleetFinOpsSummary(
   };
 
   let monthlyTotalCny = 0;
+  let remainingTotalCny = 0;
+  let remainingCount = 0;
   let pricedCount = 0;
   let freeCount = 0;
   let unlabeledCount = 0;
@@ -372,6 +442,11 @@ export function computeFleetFinOpsSummary(
     if (parsed.status === "priced") {
       pricedCount += 1;
       monthlyTotalCny += parsed.monthlyInCurrency * fx;
+      const rem = computeServerRemainingValue(s, rates);
+      if (rem && rem.valueCny > 0) {
+        remainingTotalCny += rem.valueCny;
+        remainingCount += 1;
+      }
     } else if (parsed.status === "free") {
       freeCount += 1;
     } else {
@@ -396,6 +471,8 @@ export function computeFleetFinOpsSummary(
   return {
     monthlyTotalCny: Math.round(monthlyTotalCny * 100) / 100,
     yearlyTotalCny: Math.round(monthlyTotalCny * 12 * 100) / 100,
+    remainingTotalCny: Math.round(remainingTotalCny * 100) / 100,
+    remainingCount,
     pricedCount,
     freeCount,
     unlabeledCount,

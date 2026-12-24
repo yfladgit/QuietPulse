@@ -1,7 +1,35 @@
-import type { BillingMode } from "./types";
+import type { BillingCycleType, BillingMode, ServerRow } from "./types";
 
 const DEFAULT_TZ_OFFSET_MIN = 480; // Asia/Shanghai (UTC+8)
 export const WORKER_VERSION = "1.4.4";
+
+export interface BillingCycleOptions {
+  cycleType?: BillingCycleType | string | null;
+  cycleDays?: number | null;
+  anchorDate?: string | null;
+  fallbackCreatedAtSec?: number | null;
+}
+
+export function normalizeBillingCycleType(raw?: unknown): BillingCycleType {
+  return raw === "rolling_days" ? "rolling_days" : "monthly";
+}
+
+export function normalizeBillingCycleDays(raw?: unknown): number {
+  const n = Math.floor(Number(raw));
+  if (!Number.isFinite(n) || n < 1) return 30;
+  return Math.max(1, Math.min(366, n));
+}
+
+export function serverBillingCycleOpts(
+  s: Pick<ServerRow, "billing_cycle_type" | "billing_cycle_days" | "billing_anchor_date" | "created_at">
+): BillingCycleOptions {
+  return {
+    cycleType: s.billing_cycle_type,
+    cycleDays: s.billing_cycle_days,
+    anchorDate: s.billing_anchor_date,
+    fallbackCreatedAtSec: s.created_at,
+  };
+}
 
 export function normalizeTrafficUnitBase(raw?: number | null): 1000 | 1024 {
   return Number(raw) === 1000 ? 1000 : 1024;
@@ -64,15 +92,60 @@ function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
 
+function parseCalendarDateUtcMs(dateStr?: string | null): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((dateStr || "").trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const utcMs = Date.UTC(y, mo - 1, d);
+  const dt = new Date(utcMs);
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
+    return null;
+  }
+  return utcMs;
+}
+
+function formatUtcDateYMD(utcMs: number): string {
+  const d = new Date(utcMs);
+  return `${String(d.getUTCFullYear()).padStart(4, "0")}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+}
+
+function resolveRollingAnchorUtcMs(
+  opts: BillingCycleOptions | undefined,
+  tzOffsetMin: number,
+  epochSec: number
+): number {
+  const parsed = parseCalendarDateUtcMs(opts?.anchorDate);
+  if (parsed !== null) return parsed;
+  const refSec =
+    opts?.fallbackCreatedAtSec && Number.isFinite(opts.fallbackCreatedAtSec) && opts.fallbackCreatedAtSec > 0
+      ? opts.fallbackCreatedAtSec
+      : epochSec;
+  const p = toOffsetParts(refSec, tzOffsetMin);
+  return Date.UTC(p.year, p.month - 1, p.day);
+}
+
 /**
  * Computes the active billing cycle start date key ("YYYY-MM-DD" in vendor timezone)
- * for a server whose monthly quota resets on `resetDay` (1..31).
+ * for either a calendar-month reset day (`monthly`) or a strict N-day rolling cycle (`rolling_days`).
  */
 export function computeBillingCycleKey(
   epochSec: number,
   resetDay: number,
-  tzOffsetMin = DEFAULT_TZ_OFFSET_MIN
+  tzOffsetMin = DEFAULT_TZ_OFFSET_MIN,
+  opts?: BillingCycleOptions
 ): string {
+  if (normalizeBillingCycleType(opts?.cycleType) === "rolling_days") {
+    const safeDays = normalizeBillingCycleDays(opts?.cycleDays);
+    const { year, month, day } = toOffsetParts(epochSec, tzOffsetMin);
+    const todayUtc = Date.UTC(year, month - 1, day);
+    const anchorUtc = resolveRollingAnchorUtcMs(opts, tzOffsetMin, epochSec);
+    const deltaDays = Math.floor((todayUtc - anchorUtc) / 86400000);
+    const periodIdx = Math.floor(deltaDays / safeDays);
+    return formatUtcDateYMD(anchorUtc + periodIdx * safeDays * 86400000);
+  }
+
   const clampedReset = Math.max(1, Math.min(31, Math.floor(resetDay || 1)));
   const { year, month, day } = toOffsetParts(epochSec, tzOffsetMin);
   const thisMonthMax = daysInMonth(year, month);
@@ -116,8 +189,19 @@ export function computeCycleStartEpochSec(
 export function daysUntilNextReset(
   epochSec: number,
   resetDay: number,
-  tzOffsetMin = DEFAULT_TZ_OFFSET_MIN
+  tzOffsetMin = DEFAULT_TZ_OFFSET_MIN,
+  opts?: BillingCycleOptions
 ): number {
+  if (normalizeBillingCycleType(opts?.cycleType) === "rolling_days") {
+    const safeDays = normalizeBillingCycleDays(opts?.cycleDays);
+    const { year, month, day } = toOffsetParts(epochSec, tzOffsetMin);
+    const todayUtc = Date.UTC(year, month - 1, day);
+    const anchorUtc = resolveRollingAnchorUtcMs(opts, tzOffsetMin, epochSec);
+    const deltaDays = Math.floor((todayUtc - anchorUtc) / 86400000);
+    const rem = ((deltaDays % safeDays) + safeDays) % safeDays;
+    return safeDays - rem;
+  }
+
   const clampedReset = Math.max(1, Math.min(31, Math.floor(resetDay || 1)));
   const { year, month, day } = toOffsetParts(epochSec, tzOffsetMin);
   const todayUtc = Date.UTC(year, month - 1, day);
@@ -327,4 +411,22 @@ export function extendExpiryDateMonths(
   const targetMonth = (zeroBased % 12) + 1;
   const targetDay = Math.min(d, daysInMonth(targetYear, targetMonth));
   return `${targetYear}-${pad2(targetMonth)}-${pad2(targetDay)}`;
+}
+
+/**
+ * Safely extends a YYYY-MM-DD expiry date by N exact calendar days (for rolling-day billing plans).
+ */
+export function extendExpiryDateDays(
+  currentExpiry: string,
+  addDays: number,
+  epochSec = Math.floor(Date.now() / 1000),
+  tzOffsetMin = DEFAULT_TZ_OFFSET_MIN
+): string {
+  const safeDays = Math.max(1, Math.min(3650, Math.floor(addDays || 30)));
+  let baseUtc = parseCalendarDateUtcMs(currentExpiry);
+  if (baseUtc === null) {
+    const today = toOffsetParts(epochSec, tzOffsetMin);
+    baseUtc = Date.UTC(today.year, today.month - 1, today.day);
+  }
+  return formatUtcDateYMD(baseUtc + safeDays * 86400000);
 }

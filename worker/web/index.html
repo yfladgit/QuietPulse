@@ -1181,7 +1181,7 @@
 
       <section class="qp-ed-section">
         <h2 class="qp-ed-title" data-en="Monthly traffic">月流量计费</h2>
-        <div class="qp-field-row-3">
+        <div class="qp-field-row">
           <label class="qp-field">
             <span data-en="Billing mode">计费方式</span>
             <select id="ed-billing-mode">
@@ -1191,12 +1191,31 @@
             </select>
           </label>
           <label class="qp-field">
+            <span data-en="Quota (GB)">流量配额 (GB)</span>
+            <input type="number" id="ed-quota-gb" min="1" step="1" value="1000" required />
+          </label>
+        </div>
+        <div class="qp-field-row">
+          <label class="qp-field">
+            <span data-en="Reset cycle">计费周期</span>
+            <select id="ed-cycle-type">
+              <option value="monthly" data-en="Calendar month (reset day)">自然月（按每月重置日）</option>
+              <option value="rolling_days" data-en="Rolling N days (e.g. 30d)">固定天数滚动（如每 30 天）</option>
+            </select>
+          </label>
+          <label id="ed-reset-day-wrap" class="qp-field">
             <span data-en="Reset day (1-31)">每月重置日</span>
             <input type="number" id="ed-reset-day" min="1" max="31" value="1" required />
           </label>
+        </div>
+        <div id="ed-rolling-row" class="qp-field-row" hidden>
           <label class="qp-field">
-            <span data-en="Quota (GB)">流量配额 (GB)</span>
-            <input type="number" id="ed-quota-gb" min="1" step="1" value="1000" required />
+            <span data-en="Cycle length (days)">滚动周期天数</span>
+            <input type="number" id="ed-cycle-days" min="1" max="366" step="1" value="30" />
+          </label>
+          <label class="qp-field">
+            <span data-en="Anchor start date (optional)">锚点起始日（留空取创建日）</span>
+            <input type="date" id="ed-anchor-date" />
           </label>
         </div>
         <label class="qp-field-inline">
@@ -1222,6 +1241,25 @@
           <label class="qp-field">
             <span data-en="Price">价格</span>
             <input type="text" id="ed-price-label" placeholder="¥15.99/月 · $49/yr" data-en-ph="$4.99/mo · $49/yr" />
+          </label>
+        </div>
+        <div class="qp-ed-autorenew-row">
+          <label class="qp-field-inline">
+            <input type="checkbox" id="ed-auto-renew" />
+            <span data-en="Auto-extend expiry date after due date">到期后自动顺延到期日</span>
+          </label>
+          <label id="ed-auto-renew-step-wrap" class="qp-field qp-ed-autorenew-step" hidden>
+            <span data-en="Renew step">顺延步长</span>
+            <select id="ed-auto-renew-months">
+              <option value="1" data-en="+1 month">+1 个月</option>
+              <option value="2" data-en="+2 months">+2 个月</option>
+              <option value="3" data-en="+3 months">+3 个月</option>
+              <option value="6" data-en="+6 months">+6 个月</option>
+              <option value="12" data-en="+1 year">+1 年</option>
+              <option value="24" data-en="+2 years">+2 年</option>
+              <option value="36" data-en="+3 years">+3 年</option>
+              <option value="0" data-en="Rolling cycle days">按滚动周期天数</option>
+            </select>
           </label>
         </div>
       </section>

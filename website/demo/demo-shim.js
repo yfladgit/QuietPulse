@@ -68,8 +68,27 @@
     return formatDateYMD(p.y, p.m, p.day);
   }
 
-  function computeCycleKey(resetDay, tsSec, offsetMin = 480) {
+  function parseDateUtcMs(str) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(str || "").trim());
+    if (!m) return null;
+    const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    const ms = Date.UTC(y, mo - 1, d);
+    const dt = new Date(ms);
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return null;
+    return ms;
+  }
+
+  function computeCycleKey(resetDay, tsSec, offsetMin = 480, opts) {
     const p = offsetParts(tsSec, offsetMin);
+    if (opts && opts.cycleType === "rolling_days") {
+      const days = Math.max(1, Math.min(366, Math.floor(Number(opts.cycleDays) || 30)));
+      const todayUtc = Date.UTC(p.y, p.m - 1, p.day);
+      const anchorUtc = parseDateUtcMs(opts.anchorDate) ?? todayUtc;
+      const deltaDays = Math.floor((todayUtc - anchorUtc) / 86400000);
+      const periodIdx = Math.floor(deltaDays / days);
+      const st = new Date(anchorUtc + periodIdx * days * 86400000);
+      return formatDateYMD(st.getUTCFullYear(), st.getUTCMonth() + 1, st.getUTCDate());
+    }
     const clampDay = (y, m, day) => {
       const maxD = new Date(Date.UTC(y, m, 0)).getUTCDate();
       return Math.min(Math.max(1, day), maxD);
@@ -83,13 +102,20 @@
     return formatDateYMD(prevY, prevM, clampDay(prevY, prevM, resetDay));
   }
 
-  function daysUntilNextReset(resetDay, tsSec, offsetMin = 480) {
+  function daysUntilNextReset(resetDay, tsSec, offsetMin = 480, opts) {
     const p = offsetParts(tsSec, offsetMin);
+    const todayUtc = Date.UTC(p.y, p.m - 1, p.day);
+    if (opts && opts.cycleType === "rolling_days") {
+      const days = Math.max(1, Math.min(366, Math.floor(Number(opts.cycleDays) || 30)));
+      const anchorUtc = parseDateUtcMs(opts.anchorDate) ?? todayUtc;
+      const deltaDays = Math.floor((todayUtc - anchorUtc) / 86400000);
+      const rem = ((deltaDays % days) + days) % days;
+      return days - rem;
+    }
     const clampDay = (y, m, day) => {
       const maxD = new Date(Date.UTC(y, m, 0)).getUTCDate();
       return Math.min(Math.max(1, day), maxD);
     };
-    const todayUtc = Date.UTC(p.y, p.m - 1, p.day);
     let targetY = p.y;
     let targetM = p.m;
     let targetD = clampDay(p.y, p.m, resetDay);
@@ -167,6 +193,9 @@
         primary_nic: "eth0",
         billing_mode: "bidirectional",
         billing_reset_day: 18,
+        billing_cycle_type: "rolling_days",
+        billing_cycle_days: 30,
+        billing_anchor_date: futureDateStr(-12, 540),
         monthly_quota_gb: 1000,
         traffic_unit_base: 1000,
         billing_tz_offset_min: 540,
@@ -175,9 +204,11 @@
         usedTxGB: 90.4,
         expiry_date: futureDateStr(29, 540),
         price_label: "¥15.99/月",
+        auto_renew: true,
+        auto_renew_months: 1,
         offline_threshold_sec: 180,
         report_interval_sec: 60,
-        notes: "AI 专属落地 · 禁拨测 · 零入站暴露（十进制 GB + UTC+9）",
+        notes: "AI 专属落地 · 30天滚动计费 + 到期自动顺延 · 十进制 GB + UTC+9",
         status: "online",
         os_info: "Debian GNU/Linux 12",
         kernel_info: "6.1.0-32-cloud-amd64",
@@ -502,19 +533,32 @@
         primary_nic: s.primary_nic,
         billing_mode: s.billing_mode,
         billing_reset_day: s.billing_reset_day,
+        billing_cycle_type: s.billing_cycle_type || "monthly",
+        billing_cycle_days: s.billing_cycle_days || 30,
+        billing_anchor_date: s.billing_anchor_date || "",
         monthly_quota_gb: s.monthly_quota_gb,
         traffic_unit_base: s.traffic_unit_base,
         billing_tz_offset_min: s.billing_tz_offset_min,
         exclude_from_total: s.exclude_from_total,
-        cycle_key: computeCycleKey(s.billing_reset_day, t, s.billing_tz_offset_min),
+        cycle_key: computeCycleKey(s.billing_reset_day, t, s.billing_tz_offset_min, {
+          cycleType: s.billing_cycle_type || "monthly",
+          cycleDays: s.billing_cycle_days || 30,
+          anchorDate: s.billing_anchor_date || "",
+        }),
         cycle_rx_bytes: rxBytes,
         cycle_tx_bytes: txBytes,
         cycle_billable_bytes: billable,
         traffic_pct: trafficPct,
-        days_until_reset: daysUntilNextReset(s.billing_reset_day, t, s.billing_tz_offset_min),
+        days_until_reset: daysUntilNextReset(s.billing_reset_day, t, s.billing_tz_offset_min, {
+          cycleType: s.billing_cycle_type || "monthly",
+          cycleDays: s.billing_cycle_days || 30,
+          anchorDate: s.billing_anchor_date || "",
+        }),
         expiry_date: s.expiry_date,
         days_until_expiry: daysUntilExpiry(s.expiry_date, t, s.billing_tz_offset_min),
         price_label: s.price_label,
+        auto_renew: Boolean(s.auto_renew),
+        auto_renew_months: s.auto_renew_months ?? 1,
         offline_threshold_sec: s.offline_threshold_sec,
         report_interval_sec: s.report_interval_sec,
         notes: s.notes,
@@ -743,11 +787,16 @@
   function recomputeServerDerived(s, tNow) {
     const tz = typeof s.billing_tz_offset_min === "number" ? s.billing_tz_offset_min : 480;
     const unitBytes = bytesPerUnit(s.traffic_unit_base);
-    s.cycle_key = computeCycleKey(s.billing_reset_day, tNow, tz);
+    const cycleOpts = {
+      cycleType: s.billing_cycle_type || "monthly",
+      cycleDays: s.billing_cycle_days || 30,
+      anchorDate: s.billing_anchor_date || "",
+    };
+    s.cycle_key = computeCycleKey(s.billing_reset_day, tNow, tz, cycleOpts);
     s.cycle_billable_bytes = computeBillable(s.billing_mode, s.cycle_rx_bytes, s.cycle_tx_bytes);
     const quotaBytes = (s.monthly_quota_gb || 1000) * unitBytes;
     s.traffic_pct = quotaBytes > 0 ? +((s.cycle_billable_bytes / quotaBytes) * 100).toFixed(1) : 0;
-    s.days_until_reset = daysUntilNextReset(s.billing_reset_day, tNow, tz);
+    s.days_until_reset = daysUntilNextReset(s.billing_reset_day, tNow, tz, cycleOpts);
     s.days_until_expiry = daysUntilExpiry(s.expiry_date, tNow, tz);
   }
 
@@ -1002,6 +1051,9 @@
         primary_nic: String(body.primary_nic || "").trim(),
         billing_mode: body.billing_mode || "bidirectional",
         billing_reset_day: Number(body.billing_reset_day) || 1,
+        billing_cycle_type: body.billing_cycle_type === "rolling_days" ? "rolling_days" : "monthly",
+        billing_cycle_days: Math.max(1, Math.min(366, Math.floor(Number(body.billing_cycle_days) || 30))),
+        billing_anchor_date: String(body.billing_anchor_date || "").trim(),
         monthly_quota_gb: Number(body.monthly_quota_gb) || 1000,
         traffic_unit_base: unitBase,
         billing_tz_offset_min: tz,
@@ -1015,6 +1067,8 @@
         expiry_date: String(body.expiry_date || "").trim(),
         days_until_expiry: null,
         price_label: String(body.price_label || "").trim(),
+        auto_renew: Boolean(body.auto_renew),
+        auto_renew_months: Number.isFinite(Number(body.auto_renew_months)) ? Number(body.auto_renew_months) : 1,
         offline_threshold_sec: Number(body.offline_threshold_sec) || (body.is_domestic ? 720 : 180),
         report_interval_sec: Number(body.report_interval_sec) || 60,
         notes: String(body.notes || "").trim(),
@@ -1107,6 +1161,13 @@
       if (typeof body.region_label === "string") srv.region_label = body.region_label.trim();
       if (typeof body.is_domestic === "boolean") srv.is_domestic = body.is_domestic;
       if (typeof body.billing_mode === "string") srv.billing_mode = body.billing_mode;
+      if (body.billing_cycle_type === "monthly" || body.billing_cycle_type === "rolling_days") {
+        srv.billing_cycle_type = body.billing_cycle_type;
+      }
+      if (Number.isFinite(Number(body.billing_cycle_days))) {
+        srv.billing_cycle_days = Math.max(1, Math.min(366, Math.floor(Number(body.billing_cycle_days))));
+      }
+      if (typeof body.billing_anchor_date === "string") srv.billing_anchor_date = body.billing_anchor_date.trim();
       if (Number.isFinite(Number(body.billing_reset_day))) srv.billing_reset_day = Number(body.billing_reset_day);
       if (Number.isFinite(Number(body.monthly_quota_gb))) srv.monthly_quota_gb = Number(body.monthly_quota_gb);
       if (body.traffic_unit_base === 1000 || body.traffic_unit_base === 1024) srv.traffic_unit_base = body.traffic_unit_base;
@@ -1114,6 +1175,8 @@
       if (typeof body.exclude_from_total === "boolean") srv.exclude_from_total = body.exclude_from_total;
       if (typeof body.expiry_date === "string") srv.expiry_date = body.expiry_date.trim();
       if (typeof body.price_label === "string") srv.price_label = body.price_label.trim();
+      if (typeof body.auto_renew === "boolean") srv.auto_renew = body.auto_renew;
+      if (Number.isFinite(Number(body.auto_renew_months))) srv.auto_renew_months = Number(body.auto_renew_months);
       if (Number.isFinite(Number(body.offline_threshold_sec))) srv.offline_threshold_sec = Number(body.offline_threshold_sec);
       if (Number.isFinite(Number(body.report_interval_sec))) srv.report_interval_sec = Number(body.report_interval_sec);
       if (typeof body.primary_nic === "string") srv.primary_nic = body.primary_nic.trim();
@@ -1434,12 +1497,17 @@
           primary_nic: s.primary_nic,
           billing_mode: s.billing_mode,
           billing_reset_day: s.billing_reset_day,
+          billing_cycle_type: s.billing_cycle_type || "monthly",
+          billing_cycle_days: s.billing_cycle_days || 30,
+          billing_anchor_date: s.billing_anchor_date || "",
           monthly_quota_gb: s.monthly_quota_gb,
           traffic_unit_base: s.traffic_unit_base || 1024,
           billing_tz_offset_min: s.billing_tz_offset_min ?? 480,
           exclude_from_total: Boolean(s.exclude_from_total),
           expiry_date: s.expiry_date,
           price_label: s.price_label,
+          auto_renew: Boolean(s.auto_renew),
+          auto_renew_months: s.auto_renew_months ?? 1,
           offline_threshold_sec: s.offline_threshold_sec,
           report_interval_sec: s.report_interval_sec,
           notes: s.notes,
@@ -1494,6 +1562,13 @@
             existing.traffic_unit_base = item.traffic_unit_base;
           }
           if (typeof item.exclude_from_total === "boolean") existing.exclude_from_total = item.exclude_from_total;
+          if (item.billing_cycle_type === "monthly" || item.billing_cycle_type === "rolling_days") {
+            existing.billing_cycle_type = item.billing_cycle_type;
+          }
+          if (typeof item.billing_cycle_days === "number") existing.billing_cycle_days = item.billing_cycle_days;
+          if (typeof item.billing_anchor_date === "string") existing.billing_anchor_date = item.billing_anchor_date;
+          if (typeof item.auto_renew === "boolean") existing.auto_renew = item.auto_renew;
+          if (typeof item.auto_renew_months === "number") existing.auto_renew_months = item.auto_renew_months;
           recomputeServerDerived(existing, t);
           updated += 1;
         } else {
@@ -1509,6 +1584,9 @@
             primary_nic: String(item.primary_nic || ""),
             billing_mode: item.billing_mode || "bidirectional",
             billing_reset_day: Number(item.billing_reset_day) || 1,
+            billing_cycle_type: item.billing_cycle_type === "rolling_days" ? "rolling_days" : "monthly",
+            billing_cycle_days: Number(item.billing_cycle_days) || 30,
+            billing_anchor_date: String(item.billing_anchor_date || ""),
             monthly_quota_gb: Number(item.monthly_quota_gb) || 1000,
             traffic_unit_base: item.traffic_unit_base === 1000 ? 1000 : 1024,
             billing_tz_offset_min: typeof item.billing_tz_offset_min === "number" ? item.billing_tz_offset_min : 480,
@@ -1522,6 +1600,8 @@
             expiry_date: String(item.expiry_date || ""),
             days_until_expiry: null,
             price_label: String(item.price_label || ""),
+            auto_renew: Boolean(item.auto_renew),
+            auto_renew_months: typeof item.auto_renew_months === "number" ? item.auto_renew_months : 1,
             offline_threshold_sec: Number(item.offline_threshold_sec) || 180,
             report_interval_sec: Number(item.report_interval_sec) || 60,
             notes: String(item.notes || ""),

@@ -11,7 +11,9 @@ import {
   bytesPerTrafficGB,
   compareSemver,
   computeFleetFinOpsSummary,
+  computeServerRemainingValue,
   copyTextWithFeedback,
+  currencySymbol,
   describeResourceAlertMask,
   esc,
   extendDateMonths,
@@ -352,6 +354,17 @@ function renderFinOpsStrip(servers: ClientServer[]): void {
         <span>${tr("年成本", "Yearly")}</span>
         <strong>¥${fin.yearlyTotalCny.toFixed(0)}</strong>
       </span>
+      ${
+        fin.remainingCount > 0
+          ? `<span class="qp-finops-item" title="${esc(tr(
+              `按剩余有效天数折算 ${fin.remainingCount} 台未过期付费节点当前剩余价值（参考估值）`,
+              `Amortized remaining value across ${fin.remainingCount} active paid node(s)`
+            ))}">
+              <span>${tr("剩余价值", "Remaining value")}</span>
+              <strong>≈ ¥${fin.remainingTotalCny.toFixed(0)}</strong>
+            </span>`
+          : ""
+      }
       <span class="qp-finops-item ${fin.renewals30dCount > 0 ? "is-warn" : ""}" title="${esc(renewalTooltip)}">
         <span>${tr("30 天内续费", "Renewals in 30d")}</span>
         <strong>${esc(renewalText)}</strong>
@@ -599,8 +612,9 @@ function renderServersView(): void {
   };
   const expiryInfo = (s: ClientServer) => {
     const price = s.price_label ? ` · ${esc(s.price_label)}` : "";
+    const autoBadge = s.auto_renew ? ` <span class="qp-autorenew-pill" title="${tr("已开启到期自动顺延", "Auto-extend enabled")}">↻</span>` : "";
     if (s.days_until_expiry === null) {
-      return { text: `${tr("长期", "No expiry")}${price}`, short: tr("长期", "No expiry"), level: "" };
+      return { text: `${tr("长期", "No expiry")}${price}`, html: `${tr("长期", "No expiry")}${price}`, short: tr("长期", "No expiry"), level: "" };
     }
     const d = s.days_until_expiry;
     const short =
@@ -609,7 +623,12 @@ function renderServersView(): void {
         : d === 0
           ? tr("今天到期", "Due today")
           : tr(`${d} 天后到期`, `Due in ${d}d`);
-    return { text: `${short}${price}`, short, level: d <= 7 ? "warn" : d <= 30 ? "soon" : "" };
+    return {
+      text: `${short}${price}${s.auto_renew ? tr(" · 自动续费", " · Auto-renew") : ""}`,
+      html: `${short}${price}${autoBadge}`,
+      short,
+      level: d <= 7 ? "warn" : d <= 30 ? "soon" : "",
+    };
   };
 
   cardsEl.innerHTML = list
@@ -709,7 +728,11 @@ function renderServersView(): void {
                   <span class="qp-rate-tx">↑ ${isOff ? "0 B/s" : fmtRate(s.tx_rate_bps)}</span>
                 </span>
               </span>
-              <span class="qp-mono qp-quota-val ${s.traffic_pct >= 80 ? "is-warn" : ""}" title="${billingModeLabel(s.billing_mode)} · ${tr(`每月 ${s.billing_reset_day} 日重置`, `resets on day ${s.billing_reset_day}`)}${s.exclude_from_total ? tr(" · 不计入总池", " · excluded from pool") : ""}">
+              <span class="qp-mono qp-quota-val ${s.traffic_pct >= 80 ? "is-warn" : ""}" title="${billingModeLabel(s.billing_mode)} · ${
+                s.billing_cycle_type === "rolling_days"
+                  ? tr(`每 ${s.billing_cycle_days || 30} 天滚动重置`, `rolling ${s.billing_cycle_days || 30}d reset`)
+                  : tr(`每月 ${s.billing_reset_day} 日重置`, `resets on day ${s.billing_reset_day}`)
+              }${s.exclude_from_total ? tr(" · 不计入总池", " · excluded from pool") : ""}">
                 ${fmtGB(s.cycle_billable_bytes, s.traffic_unit_base)} / ${s.monthly_quota_gb} ${unitLabel}
               </span>
             </div>
@@ -721,7 +744,7 @@ function renderServersView(): void {
           ${resAlertStripHtml}
 
           <div class="qp-node-foot">
-            <span class="qp-expiry-chip ${exp.level}" title="${exp.text}">${exp.text}</span>
+            <span class="qp-expiry-chip ${exp.level}" title="${esc(exp.text)}">${exp.html}</span>
             <button type="button" class="qp-card-more" data-card-menu="${esc(s.id)}" data-muted="${isMuted ? "1" : "0"}" aria-haspopup="menu" aria-label="${tr(`${esc(s.name)} 的更多操作`, `More actions for ${esc(s.name)}`)}" title="${tr("更多操作", "More")}">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
             </button>
@@ -966,8 +989,28 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
         ? tr(`已过期 ${Math.abs(srv.days_until_expiry)} 天`, `${Math.abs(srv.days_until_expiry)}d overdue`)
         : tr(`剩余 ${srv.days_until_expiry} 天`, `${srv.days_until_expiry}d left`);
     const priceSuffix = srv.price_label ? ` · ${esc(srv.price_label)}` : "";
-    expiryHtml = `<span class="${isWarn ? "qp-spec-warn" : ""}">${esc(srv.expiry_date)} (${remTxt})${priceSuffix}</span>`;
+    const autoSuffix = srv.auto_renew
+      ? ` <span class="qp-spec-badge">${tr("自动顺延", "Auto-renew")}</span>`
+      : "";
+    const remVal = computeServerRemainingValue(srv, loadCustomFxRates());
+    const remValSuffix =
+      remVal && remVal.valueCny > 0
+        ? ` <span class="qp-spec-muted">· ${tr("剩余估值", "Rem. value")} ≈ ${
+            remVal.currency !== "CNY"
+              ? `${currencySymbol(remVal.currency)}${remVal.valueInCurrency.toFixed(2)} (¥${remVal.valueCny.toFixed(0)})`
+              : `¥${remVal.valueCny.toFixed(2)}`
+          }</span>`
+        : "";
+    expiryHtml = `<span class="${isWarn ? "qp-spec-warn" : ""}">${esc(srv.expiry_date)} (${remTxt})${priceSuffix}</span>${autoSuffix}${remValSuffix}`;
   }
+
+  const cycleDescHtml =
+    srv.billing_cycle_type === "rolling_days"
+      ? tr(
+          `每 ${srv.billing_cycle_days || 30} 天滚动${srv.billing_anchor_date ? ` (锚点 ${esc(srv.billing_anchor_date)})` : ""}`,
+          `Rolling ${srv.billing_cycle_days || 30}d${srv.billing_anchor_date ? ` (anchor ${esc(srv.billing_anchor_date)})` : ""}`
+        )
+      : tr(`${srv.billing_reset_day}日重置`, `Day ${srv.billing_reset_day}`);
 
   $("detail-specs-grid").innerHTML = `
     <section class="qp-spec-card" aria-label="${tr("硬件与系统", "Hardware & System")}">
@@ -1011,7 +1054,7 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
         <dd>${srv.is_domestic ? tr("国内", "China") : tr("海外", "Overseas")} · ${Math.round(srv.offline_threshold_sec / 60)}m</dd>
         <dt>${tr("月流量", "Traffic")}</dt>
         <dd>
-          ${billingModeLabel(srv.billing_mode)} · ${tr(`${srv.billing_reset_day}日重置`, `Day ${srv.billing_reset_day}`)} (${tzLabel} · ${unitBaseTag}${srv.exclude_from_total ? tr(" · 不计入总池", " · excl.") : ""}) ·
+          ${billingModeLabel(srv.billing_mode)} · ${cycleDescHtml} (${tzLabel} · ${unitBaseTag}${srv.exclude_from_total ? tr(" · 不计入总池", " · excl.") : ""}) ·
           <span class="qp-nowrap">${fmtGB(srv.cycle_billable_bytes, srv.traffic_unit_base)}/${srv.monthly_quota_gb} ${unitLabel}</span>
           <span class="qp-spec-muted">(<span class="qp-nowrap">↓${fmtGB(srv.cycle_rx_bytes, srv.traffic_unit_base)}</span> / <span class="qp-nowrap">↑${fmtGB(srv.cycle_tx_bytes, srv.traffic_unit_base)}</span>)</span>
         </dd>
@@ -2417,6 +2460,15 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
 
 // ---------------- Add / Edit Server Dialog ----------------
 
+function syncEditorBillingFields(): void {
+  const isRolling = ($("ed-cycle-type") as HTMLSelectElement).value === "rolling_days";
+  $("ed-reset-day-wrap").hidden = isRolling;
+  $("ed-rolling-row").hidden = !isRolling;
+  ($("ed-reset-day") as HTMLInputElement).required = !isRolling;
+  const autoRenewOn = ($("ed-auto-renew") as HTMLInputElement).checked;
+  $("ed-auto-renew-step-wrap").hidden = !autoRenewOn;
+}
+
 function openEditorDialog(serverId = ""): void {
   const dlg = $("editor-dialog") as HTMLDialogElement;
   const errEl = $("editor-error");
@@ -2437,7 +2489,11 @@ function openEditorDialog(serverId = ""): void {
   ($("ed-region-label") as HTMLInputElement).value = existing?.region_label || "";
   ($("ed-domestic") as HTMLSelectElement).value = existing?.is_domestic ? "1" : "0";
   ($("ed-billing-mode") as HTMLSelectElement).value = existing?.billing_mode || "bidirectional";
+  ($("ed-cycle-type") as HTMLSelectElement).value =
+    existing?.billing_cycle_type === "rolling_days" ? "rolling_days" : "monthly";
   ($("ed-reset-day") as HTMLInputElement).value = String(existing?.billing_reset_day ?? 1);
+  ($("ed-cycle-days") as HTMLInputElement).value = String(existing?.billing_cycle_days ?? 30);
+  ($("ed-anchor-date") as HTMLInputElement).value = existing?.billing_anchor_date || "";
   ($("ed-quota-gb") as HTMLInputElement).value = String(existing?.monthly_quota_gb ?? 1000);
   ($("ed-unit-base") as HTMLSelectElement).value = String(existing?.traffic_unit_base === 1000 ? 1000 : 1024);
   const tzSel = $("ed-tz-offset") as HTMLSelectElement;
@@ -2454,6 +2510,8 @@ function openEditorDialog(serverId = ""): void {
   ($("ed-exclude-total") as HTMLInputElement).checked = Boolean(existing?.exclude_from_total);
   ($("ed-expiry-date") as HTMLInputElement).value = existing?.expiry_date || "";
   ($("ed-price-label") as HTMLInputElement).value = existing?.price_label || "";
+  ($("ed-auto-renew") as HTMLInputElement).checked = Boolean(existing?.auto_renew);
+  ($("ed-auto-renew-months") as HTMLSelectElement).value = String(existing?.auto_renew_months ?? 1);
   ($("ed-manual-gb") as HTMLInputElement).value = "";
   ($("ed-interval-sec") as HTMLInputElement).value = String(existing?.report_interval_sec ?? 60);
   ($("ed-threshold-min") as HTMLInputElement).value = String(
@@ -2462,6 +2520,7 @@ function openEditorDialog(serverId = ""): void {
   ($("ed-nic") as HTMLInputElement).value = existing?.primary_nic || "";
   ($("ed-notes") as HTMLInputElement).value = existing?.notes || "";
   ($("ed-sort-order") as HTMLInputElement).value = existing ? String(existing.sort_order ?? 0) : "";
+  syncEditorBillingFields();
 
   $("btn-delete-node").hidden = !existing;
   if (!dlg.open) dlg.showModal();
@@ -3551,6 +3610,8 @@ async function bootstrap(): Promise<void> {
       thInput.value = isDom ? "12" : "3";
     }
   });
+  $("ed-cycle-type").addEventListener("change", syncEditorBillingFields);
+  $("ed-auto-renew").addEventListener("change", syncEditorBillingFields);
 
   // Quick-extend expiry date buttons (+1m / +3m / +1y with month-end clamping)
   (
@@ -3590,13 +3651,18 @@ async function bootstrap(): Promise<void> {
       region_label: ($("ed-region-label") as HTMLInputElement).value.trim(),
       is_domestic: ($("ed-domestic") as HTMLSelectElement).value === "1",
       billing_mode: ($("ed-billing-mode") as HTMLSelectElement).value,
-      billing_reset_day: Number(($("ed-reset-day") as HTMLInputElement).value),
+      billing_cycle_type: ($("ed-cycle-type") as HTMLSelectElement).value,
+      billing_reset_day: Number(($("ed-reset-day") as HTMLInputElement).value || "1"),
+      billing_cycle_days: Number(($("ed-cycle-days") as HTMLInputElement).value || "30"),
+      billing_anchor_date: ($("ed-anchor-date") as HTMLInputElement).value.trim(),
       monthly_quota_gb: Number(($("ed-quota-gb") as HTMLInputElement).value),
       traffic_unit_base: Number(($("ed-unit-base") as HTMLSelectElement).value) === 1000 ? 1000 : 1024,
       billing_tz_offset_min: Number(($("ed-tz-offset") as HTMLSelectElement).value),
       exclude_from_total: ($("ed-exclude-total") as HTMLInputElement).checked,
       expiry_date: ($("ed-expiry-date") as HTMLInputElement).value.trim(),
       price_label: ($("ed-price-label") as HTMLInputElement).value.trim(),
+      auto_renew: ($("ed-auto-renew") as HTMLInputElement).checked,
+      auto_renew_months: Number(($("ed-auto-renew-months") as HTMLSelectElement).value || "1"),
       report_interval_sec: Number(($("ed-interval-sec") as HTMLInputElement).value),
       offline_threshold_sec: Number(($("ed-threshold-min") as HTMLInputElement).value) * 60,
       primary_nic: ($("ed-nic") as HTMLInputElement).value.trim(),

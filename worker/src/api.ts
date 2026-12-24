@@ -27,8 +27,11 @@ import {
   computeCycleStartEpochSec,
   daysUntilExpiry,
   daysUntilNextReset,
+  normalizeBillingCycleDays,
+  normalizeBillingCycleType,
   normalizeTrafficUnitBase,
   normalizeTzOffsetMin,
+  serverBillingCycleOpts,
 } from "./billing";
 import { dispatchWeeklyHealthDigest } from "./cron";
 import { checkUpstreamRelease, getProjectMeta } from "./updates";
@@ -78,11 +81,13 @@ import {
   setCachedHistoryPayload,
   type HistoryRange,
 } from "./history-cache";
-import type { BillingMode, DiskMountItem, Env, ServerRow, SparkPoint } from "./types";
+import type { BillingCycleType, BillingMode, DiskMountItem, Env, ServerRow, SparkPoint } from "./types";
 
 export { invalidateServerHistoryCache, resetHistoryCacheForTest };
 
 const VALID_BILLING_MODES = new Set<BillingMode>(["bidirectional", "tx_only", "max_dir"]);
+const VALID_BILLING_CYCLE_TYPES = new Set<BillingCycleType>(["monthly", "rolling_days"]);
+const VALID_AUTO_RENEW_MONTHS = new Set<number>([0, 1, 2, 3, 6, 12, 24, 36]);
 
 async function readJsonObject(
   req: Request,
@@ -206,7 +211,11 @@ function slugifyId(input: string): string {
 function serializeServerForClient(s: ServerRow, nowSec: number) {
   const unitBase = normalizeTrafficUnitBase(s.traffic_unit_base);
   const tzOffsetMin = normalizeTzOffsetMin(s.billing_tz_offset_min);
-  const cycleKey = computeBillingCycleKey(nowSec, s.billing_reset_day, tzOffsetMin);
+  const cycleType = normalizeBillingCycleType(s.billing_cycle_type);
+  const cycleDays = normalizeBillingCycleDays(s.billing_cycle_days);
+  const anchorDate = (s.billing_anchor_date || "").trim();
+  const cycleOpts = serverBillingCycleOpts(s);
+  const cycleKey = computeBillingCycleKey(nowSec, s.billing_reset_day, tzOffsetMin, cycleOpts);
   const sameCycle = !s.current_cycle_key || s.current_cycle_key === cycleKey;
   const rxBytes = sameCycle ? s.cycle_rx_bytes : 0;
   const txBytes = sameCycle ? s.cycle_tx_bytes : 0;
@@ -245,6 +254,9 @@ function serializeServerForClient(s: ServerRow, nowSec: number) {
     primary_nic: s.primary_nic,
     billing_mode: s.billing_mode,
     billing_reset_day: s.billing_reset_day,
+    billing_cycle_type: cycleType,
+    billing_cycle_days: cycleDays,
+    billing_anchor_date: anchorDate,
     monthly_quota_gb: s.monthly_quota_gb,
     traffic_unit_base: unitBase,
     billing_tz_offset_min: tzOffsetMin,
@@ -254,10 +266,14 @@ function serializeServerForClient(s: ServerRow, nowSec: number) {
     cycle_tx_bytes: txBytes,
     cycle_billable_bytes: billableBytes,
     traffic_pct: trafficPct,
-    days_until_reset: daysUntilNextReset(nowSec, s.billing_reset_day, tzOffsetMin),
+    days_until_reset: daysUntilNextReset(nowSec, s.billing_reset_day, tzOffsetMin, cycleOpts),
     expiry_date: s.expiry_date,
     days_until_expiry: daysUntilExpiry(s.expiry_date, nowSec, tzOffsetMin),
     price_label: s.price_label,
+    auto_renew: Boolean(s.auto_renew),
+    auto_renew_months: VALID_AUTO_RENEW_MONTHS.has(Number(s.auto_renew_months ?? 1))
+      ? Number(s.auto_renew_months ?? 1)
+      : 1,
     offline_threshold_sec: s.offline_threshold_sec,
     report_interval_sec: s.report_interval_sec,
     notes: s.notes,
@@ -819,12 +835,17 @@ interface UpsertServerBody {
   primary_nic?: string;
   billing_mode?: BillingMode;
   billing_reset_day?: number;
+  billing_cycle_type?: BillingCycleType;
+  billing_cycle_days?: number;
+  billing_anchor_date?: string;
   monthly_quota_gb?: number;
   traffic_unit_base?: number;
   billing_tz_offset_min?: number;
   exclude_from_total?: boolean;
   expiry_date?: string;
   price_label?: string;
+  auto_renew?: boolean;
+  auto_renew_months?: number;
   offline_threshold_sec?: number;
   report_interval_sec?: number;
   notes?: string;
@@ -859,6 +880,39 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
 
   const resetDayRes = parseValidatedNumber(body.billing_reset_day, 1, 1, 31, "账单重置日", true);
   if (!resetDayRes.ok) return Response.json({ ok: false, error: resetDayRes.error }, { status: 400 });
+
+  const cycleTypeRaw =
+    typeof body.billing_cycle_type === "string" && body.billing_cycle_type.trim()
+      ? body.billing_cycle_type.trim()
+      : "monthly";
+  if (!VALID_BILLING_CYCLE_TYPES.has(cycleTypeRaw as BillingCycleType)) {
+    return Response.json(
+      { ok: false, error: "计费周期类型无效，仅支持 monthly / rolling_days" },
+      { status: 400 }
+    );
+  }
+  const cycleType = cycleTypeRaw as BillingCycleType;
+
+  const cycleDaysRes = parseValidatedNumber(body.billing_cycle_days, 30, 1, 366, "滚动周期天数", true);
+  if (!cycleDaysRes.ok) return Response.json({ ok: false, error: cycleDaysRes.error }, { status: 400 });
+
+  const anchorDate = typeof body.billing_anchor_date === "string" ? body.billing_anchor_date.trim() : "";
+  if (!isValidExpiryDate(anchorDate)) {
+    return Response.json({ ok: false, error: "滚动周期锚点日期格式无效，应为 YYYY-MM-DD" }, { status: 400 });
+  }
+
+  const autoRenew = body.auto_renew ? 1 : 0;
+  let autoRenewMonths = 1;
+  if (body.auto_renew_months !== undefined && body.auto_renew_months !== null && (body.auto_renew_months as unknown) !== "") {
+    const mVal = Math.floor(Number(body.auto_renew_months));
+    if (!Number.isFinite(mVal) || !VALID_AUTO_RENEW_MONTHS.has(mVal)) {
+      return Response.json(
+        { ok: false, error: "自动续费步长无效，仅支持 0（按滚动天数）或 1/2/3/6/12/24/36 月" },
+        { status: 400 }
+      );
+    }
+    autoRenewMonths = mVal;
+  }
 
   const quotaRes = parseValidatedNumber(
     body.monthly_quota_gb,
@@ -926,7 +980,12 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
 
   const nowSec = Math.floor(Date.now() / 1000);
   const resetDay = resetDayRes.value;
-  const cycleKey = computeBillingCycleKey(nowSec, resetDay, tzRes.value);
+  const cycleKey = computeBillingCycleKey(nowSec, resetDay, tzRes.value, {
+    cycleType,
+    cycleDays: cycleDaysRes.value,
+    anchorDate,
+    fallbackCreatedAtSec: nowSec,
+  });
 
   if (sortOrder === null) {
     const maxRow = await env.DB.prepare("SELECT MAX(sort_order) AS m FROM servers").first<{ m: number | null }>();
@@ -936,11 +995,12 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
   await env.DB.prepare(
     `INSERT INTO servers (
       id, name, region_code, region_label, is_domestic, token_hash, token_hint,
-      sort_order, primary_nic, billing_mode, billing_reset_day, monthly_quota_gb,
-      traffic_unit_base, billing_tz_offset_min, exclude_from_total,
-      current_cycle_key, expiry_date, price_label, offline_threshold_sec,
-      report_interval_sec, notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      sort_order, primary_nic, billing_mode, billing_reset_day,
+      billing_cycle_type, billing_cycle_days, billing_anchor_date,
+      monthly_quota_gb, traffic_unit_base, billing_tz_offset_min, exclude_from_total,
+      current_cycle_key, expiry_date, price_label, auto_renew, auto_renew_months,
+      offline_threshold_sec, report_interval_sec, notes, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       finalId,
@@ -954,6 +1014,9 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
       sanitizeNicList(typeof body.primary_nic === "string" ? body.primary_nic : ""),
       billingMode,
       resetDay,
+      cycleType,
+      cycleDaysRes.value,
+      anchorDate,
       quotaRes.value,
       trafficUnitBase,
       tzRes.value,
@@ -961,6 +1024,8 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
       cycleKey,
       expiryDate,
       (typeof body.price_label === "string" ? body.price_label : "").trim().slice(0, 48),
+      autoRenew,
+      autoRenewMonths,
       thresholdRes.value,
       intervalRes.value,
       (typeof body.notes === "string" ? body.notes : "").trim().slice(0, 200),
@@ -1028,6 +1093,64 @@ export async function handleUpdateServer(
     true
   );
   if (!resetDayRes.ok) return Response.json({ ok: false, error: resetDayRes.error }, { status: 400 });
+
+  const existingCycleType = normalizeBillingCycleType(existing.billing_cycle_type);
+  const nextCycleTypeRaw =
+    body.billing_cycle_type !== undefined
+      ? typeof body.billing_cycle_type === "string"
+        ? body.billing_cycle_type.trim()
+        : ""
+      : existingCycleType;
+  if (!VALID_BILLING_CYCLE_TYPES.has(nextCycleTypeRaw as BillingCycleType)) {
+    return Response.json(
+      { ok: false, error: "计费周期类型无效，仅支持 monthly / rolling_days" },
+      { status: 400 }
+    );
+  }
+  const nextCycleType = nextCycleTypeRaw as BillingCycleType;
+
+  const existingCycleDays = normalizeBillingCycleDays(existing.billing_cycle_days);
+  const cycleDaysRes = parseValidatedNumber(
+    body.billing_cycle_days,
+    existingCycleDays,
+    1,
+    366,
+    "滚动周期天数",
+    true
+  );
+  if (!cycleDaysRes.ok) return Response.json({ ok: false, error: cycleDaysRes.error }, { status: 400 });
+  const nextCycleDays = cycleDaysRes.value;
+
+  const existingAnchorDate = (existing.billing_anchor_date || "").trim();
+  const nextAnchorDate =
+    body.billing_anchor_date !== undefined
+      ? typeof body.billing_anchor_date === "string"
+        ? body.billing_anchor_date.trim()
+        : ""
+      : existingAnchorDate;
+  if (!isValidExpiryDate(nextAnchorDate)) {
+    return Response.json({ ok: false, error: "滚动周期锚点日期格式无效，应为 YYYY-MM-DD" }, { status: 400 });
+  }
+
+  const nextAutoRenew =
+    body.auto_renew !== undefined
+      ? body.auto_renew
+        ? 1
+        : 0
+      : Number(existing.auto_renew || 0);
+  let nextAutoRenewMonths = VALID_AUTO_RENEW_MONTHS.has(Number(existing.auto_renew_months ?? 1))
+    ? Number(existing.auto_renew_months ?? 1)
+    : 1;
+  if (body.auto_renew_months !== undefined && body.auto_renew_months !== null && (body.auto_renew_months as unknown) !== "") {
+    const mVal = Math.floor(Number(body.auto_renew_months));
+    if (!Number.isFinite(mVal) || !VALID_AUTO_RENEW_MONTHS.has(mVal)) {
+      return Response.json(
+        { ok: false, error: "自动续费步长无效，仅支持 0（按滚动天数）或 1/2/3/6/12/24/36 月" },
+        { status: 400 }
+      );
+    }
+    nextAutoRenewMonths = mVal;
+  }
 
   const quotaRes = parseValidatedNumber(
     body.monthly_quota_gb,
@@ -1124,8 +1247,18 @@ export async function handleUpdateServer(
   const nextQuotaGb = quotaRes.value;
   const expiryChanged = expiryDate !== existing.expiry_date;
 
-  const expectedCycleKey = computeBillingCycleKey(nowSec, resetDay, nextTzOffset);
-  const resetDayChanged = resetDay !== existing.billing_reset_day || nextTzOffset !== existingTzOffset;
+  const expectedCycleKey = computeBillingCycleKey(nowSec, resetDay, nextTzOffset, {
+    cycleType: nextCycleType,
+    cycleDays: nextCycleDays,
+    anchorDate: nextAnchorDate,
+    fallbackCreatedAtSec: existing.created_at,
+  });
+  const resetDayChanged =
+    resetDay !== existing.billing_reset_day ||
+    nextTzOffset !== existingTzOffset ||
+    nextCycleType !== existingCycleType ||
+    nextCycleDays !== existingCycleDays ||
+    nextAnchorDate !== existingAnchorDate;
   const manualCalibrated = manualUsedGb !== null;
 
   // Sync current_cycle_key whenever reset day / timezone changes or traffic is manually calibrated
@@ -1191,6 +1324,9 @@ export async function handleUpdateServer(
       primary_nic = ?,
       billing_mode = ?,
       billing_reset_day = ?,
+      billing_cycle_type = ?,
+      billing_cycle_days = ?,
+      billing_anchor_date = ?,
       monthly_quota_gb = ?,
       traffic_unit_base = ?,
       billing_tz_offset_min = ?,
@@ -1202,6 +1338,8 @@ export async function handleUpdateServer(
       expiry_date = ?,
       expiry_alert_level = CASE WHEN ? = 1 THEN 0 ELSE expiry_alert_level END,
       price_label = ?,
+      auto_renew = ?,
+      auto_renew_months = ?,
       offline_threshold_sec = ?,
       report_interval_sec = ?,
       notes = ?,
@@ -1219,6 +1357,9 @@ export async function handleUpdateServer(
       sanitizeNicList(typeof body.primary_nic === "string" ? body.primary_nic : existing.primary_nic),
       nextBillingMode,
       resetDay,
+      nextCycleType,
+      nextCycleDays,
+      nextAnchorDate,
       nextQuotaGb,
       nextUnitBase,
       nextTzOffset,
@@ -1232,6 +1373,8 @@ export async function handleUpdateServer(
       (typeof body.price_label === "string" ? body.price_label : existing.price_label)
         .trim()
         .slice(0, 48),
+      nextAutoRenew,
+      nextAutoRenewMonths,
       thresholdRes.value,
       intervalRes.value,
       (typeof body.notes === "string" ? body.notes : existing.notes).trim().slice(0, 200),
@@ -1949,12 +2092,19 @@ export async function handleBackupExport(env: Env, req?: Request): Promise<Respo
     primary_nic: s.primary_nic,
     billing_mode: s.billing_mode,
     billing_reset_day: s.billing_reset_day,
+    billing_cycle_type: normalizeBillingCycleType(s.billing_cycle_type),
+    billing_cycle_days: normalizeBillingCycleDays(s.billing_cycle_days),
+    billing_anchor_date: (s.billing_anchor_date || "").trim(),
     monthly_quota_gb: s.monthly_quota_gb,
     traffic_unit_base: normalizeTrafficUnitBase(s.traffic_unit_base),
     billing_tz_offset_min: normalizeTzOffsetMin(s.billing_tz_offset_min),
     exclude_from_total: Boolean(s.exclude_from_total),
     expiry_date: s.expiry_date,
     price_label: s.price_label,
+    auto_renew: Boolean(s.auto_renew),
+    auto_renew_months: VALID_AUTO_RENEW_MONTHS.has(Number(s.auto_renew_months ?? 1))
+      ? Number(s.auto_renew_months ?? 1)
+      : 1,
     offline_threshold_sec: s.offline_threshold_sec,
     report_interval_sec: s.report_interval_sec,
     notes: s.notes,
@@ -2065,22 +2215,41 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
         : "";
     const unitBase = normalizeTrafficUnitBase(item.traffic_unit_base);
     const excludeTotal = item.exclude_from_total ? 1 : 0;
+    const cycleType = normalizeBillingCycleType(item.billing_cycle_type);
+    const cycleDays = normalizeBillingCycleDays(item.billing_cycle_days);
+    const anchorDate =
+      typeof item.billing_anchor_date === "string" && isValidExpiryDate(item.billing_anchor_date.trim())
+        ? item.billing_anchor_date.trim()
+        : "";
+    const autoRenew = item.auto_renew ? 1 : 0;
+    const rawAutoMonths =
+      item.auto_renew_months !== undefined && item.auto_renew_months !== null
+        ? Math.floor(Number(item.auto_renew_months))
+        : 1;
+    const autoRenewMonths = VALID_AUTO_RENEW_MONTHS.has(rawAutoMonths) ? rawAutoMonths : 1;
     const regionCode =
       (typeof item.region_code === "string" ? item.region_code : "JP").trim().toUpperCase().slice(0, 8) || "JP";
     const regionLabel = (typeof item.region_label === "string" ? item.region_label : "").trim().slice(0, 48);
     const primaryNic = sanitizeNicList(typeof item.primary_nic === "string" ? item.primary_nic : "");
     const priceLabel = (typeof item.price_label === "string" ? item.price_label : "").trim().slice(0, 48);
     const notes = (typeof item.notes === "string" ? item.notes : "").trim().slice(0, 200);
-    const cycleKey = computeBillingCycleKey(nowSec, resetRes.value, tzRes.value);
+    const cycleKey = computeBillingCycleKey(nowSec, resetRes.value, tzRes.value, {
+      cycleType,
+      cycleDays,
+      anchorDate,
+      fallbackCreatedAtSec: nowSec,
+    });
 
     if (existingIds.has(id)) {
       stmts.push(
         env.DB.prepare(
           `UPDATE servers SET
             name = ?, region_code = ?, region_label = ?, is_domestic = ?, sort_order = ?,
-            primary_nic = ?, billing_mode = ?, billing_reset_day = ?, monthly_quota_gb = ?,
-            traffic_unit_base = ?, billing_tz_offset_min = ?, exclude_from_total = ?,
-            expiry_date = ?, price_label = ?, offline_threshold_sec = ?, report_interval_sec = ?,
+            primary_nic = ?, billing_mode = ?, billing_reset_day = ?,
+            billing_cycle_type = ?, billing_cycle_days = ?, billing_anchor_date = ?,
+            monthly_quota_gb = ?, traffic_unit_base = ?, billing_tz_offset_min = ?, exclude_from_total = ?,
+            expiry_date = ?, price_label = ?, auto_renew = ?, auto_renew_months = ?,
+            offline_threshold_sec = ?, report_interval_sec = ?,
             notes = ?, updated_at = ?
            WHERE id = ?`
         ).bind(
@@ -2092,12 +2261,17 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
           primaryNic,
           billingMode,
           resetRes.value,
+          cycleType,
+          cycleDays,
+          anchorDate,
           quotaRes.value,
           unitBase,
           tzRes.value,
           excludeTotal,
           expiryDate,
           priceLabel,
+          autoRenew,
+          autoRenewMonths,
           thRes.value,
           intRes.value,
           notes,
@@ -2115,11 +2289,12 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
         env.DB.prepare(
           `INSERT INTO servers (
             id, name, region_code, region_label, is_domestic, token_hash, token_hint,
-            sort_order, primary_nic, billing_mode, billing_reset_day, monthly_quota_gb,
-            traffic_unit_base, billing_tz_offset_min, exclude_from_total,
-            current_cycle_key, expiry_date, price_label, offline_threshold_sec,
-            report_interval_sec, notes, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            sort_order, primary_nic, billing_mode, billing_reset_day,
+            billing_cycle_type, billing_cycle_days, billing_anchor_date,
+            monthly_quota_gb, traffic_unit_base, billing_tz_offset_min, exclude_from_total,
+            current_cycle_key, expiry_date, price_label, auto_renew, auto_renew_months,
+            offline_threshold_sec, report_interval_sec, notes, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).bind(
           id,
           name,
@@ -2132,6 +2307,9 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
           primaryNic,
           billingMode,
           resetRes.value,
+          cycleType,
+          cycleDays,
+          anchorDate,
           quotaRes.value,
           unitBase,
           tzRes.value,
@@ -2139,6 +2317,8 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
           cycleKey,
           expiryDate,
           priceLabel,
+          autoRenew,
+          autoRenewMonths,
           thRes.value,
           intRes.value,
           notes,
