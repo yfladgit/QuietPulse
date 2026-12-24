@@ -293,15 +293,44 @@ export async function downloadAndVerifyBinaries({
 
   let verifiedCount = 0;
 
-  for (const binName of REQUIRED_LINUX_BINARIES) {
+  const ensureBinary = async (binName, optional) => {
     const expectedHash = sumsMap.get(binName);
+    const destPath = resolve(relDir, binName);
     if (!expectedHash) {
+      if (optional) return;
       throw new Error(`SHA256SUMS.txt 中未找到 ${binName} 的有效校验值`);
     }
-    const buf = await fetchBufferWithRetry(`${baseUrl}/${binName}`, {
-      label: binName,
-      fetchFn,
-    });
+
+    // Idempotent resume: if local file already exists and passes ELF64 + SHA-256, reuse immediately
+    if (existsSync(destPath)) {
+      const existingBuf = readFileSync(destPath);
+      const existingElf = validateElfBinary(existingBuf, binName);
+      if (
+        existingElf.ok &&
+        createHash("sha256").update(existingBuf).digest("hex").toLowerCase() === expectedHash
+      ) {
+        verifiedCount++;
+        console.log(`  ✓ ${binName} (本地校验已一致，跳过重复下载 · ${expectedHash.slice(0, 12)}...)`);
+        return;
+      }
+    }
+
+    let buf;
+    try {
+      buf = await fetchBufferWithRetry(`${baseUrl}/${binName}`, {
+        label: binName,
+        retries: 4,
+        fetchFn,
+      });
+    } catch (err) {
+      if (optional && /HTTP 404\b/.test(String(err))) {
+        rmSync(destPath, { force: true });
+        console.log(`  - 跳过可选平台 ${binName}（当前 Release 未提供）`);
+        return;
+      }
+      throw err;
+    }
+
     const elfCheck = validateElfBinary(buf, binName);
     if (!elfCheck.ok) throw new Error(elfCheck.reason);
 
@@ -311,34 +340,16 @@ export async function downloadAndVerifyBinaries({
         `${binName} SHA-256 校验不匹配 (expected ${expectedHash}, got ${actualHash})`
       );
     }
-    writeFileAtomic(resolve(relDir, binName), buf);
+    writeFileAtomic(destPath, buf);
     verifiedCount++;
     console.log(`  ✓ ${binName} (${buf.length} B · ${actualHash.slice(0, 12)}...)`);
-  }
+  };
 
+  for (const binName of REQUIRED_LINUX_BINARIES) {
+    await ensureBinary(binName, false);
+  }
   for (const optBin of OPTIONAL_FREEBSD_BINARIES) {
-    const expectedHash = sumsMap.get(optBin);
-    if (!expectedHash) continue;
-    let buf;
-    try {
-      buf = await fetchBufferWithRetry(`${baseUrl}/${optBin}`, {
-        label: optBin,
-        retries: 3,
-        fetchFn,
-      });
-    } catch {
-      console.log(`  - 跳过可选平台 ${optBin}（当前 Release 未提供或拉取跳过）`);
-      continue;
-    }
-    const elfCheck = validateElfBinary(buf, optBin);
-    if (!elfCheck.ok) throw new Error(elfCheck.reason);
-    const actualHash = createHash("sha256").update(buf).digest("hex").toLowerCase();
-    if (actualHash !== expectedHash) {
-      throw new Error(`${optBin} SHA-256 校验不匹配`);
-    }
-    writeFileAtomic(resolve(relDir, optBin), buf);
-    verifiedCount++;
-    console.log(`  ✓ ${optBin} (${buf.length} B · ${actualHash.slice(0, 12)}...)`);
+    await ensureBinary(optBin, true);
   }
 
   writeFileAtomic(resolve(relDir, "SHA256SUMS.txt"), Buffer.from(sumsText, "utf8"));
@@ -488,15 +499,41 @@ export async function runProductionSmokeCheck({
     console.log(`  [${ok ? "PASS" : "FAIL"}] ${name} :: ${detail}`);
   };
 
+  const smokeFetch = async (url, init = {}) => {
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        return await fetchFn(url, {
+          redirect: "manual",
+          signal: AbortSignal.timeout(15000),
+          ...init,
+        });
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 3) await new Promise((r) => setTimeout(r, 600 * attempt));
+      }
+    }
+    throw lastErr;
+  };
+
+  const drainBody = async (resp) => {
+    try {
+      await resp.body?.cancel();
+    } catch {
+      // ignore
+    }
+  };
+
   console.log(`\n[QuietPulse Smoke] 正在验收生产站点 ${displayBase} ...`);
 
   // 1. GET / security headers
   {
-    const r = await fetchFn(`${cleanBase}/`, { redirect: "manual", signal: AbortSignal.timeout(15000) });
+    const r = await smokeFetch(`${cleanBase}/`);
     const xfo = r.headers.get("X-Frame-Options") || "";
     const xcto = r.headers.get("X-Content-Type-Options") || "";
     const rp = r.headers.get("Referrer-Policy") || "";
     const csp = r.headers.get("Content-Security-Policy") || "";
+    await drainBody(r);
     const ok =
       r.status === 200 &&
       xfo === "DENY" &&
@@ -512,10 +549,7 @@ export async function runProductionSmokeCheck({
 
   // 2. GET /api/v1/auth/check
   {
-    const r = await fetchFn(`${cleanBase}/api/v1/auth/check`, {
-      redirect: "manual",
-      signal: AbortSignal.timeout(15000),
-    });
+    const r = await smokeFetch(`${cleanBase}/api/v1/auth/check`);
     const cc = r.headers.get("Cache-Control") || "";
     let j = null;
     try {
@@ -547,11 +581,8 @@ export async function runProductionSmokeCheck({
     let all401 = true;
     const summary = [];
     for (const p of probes) {
-      const r = await fetchFn(`${cleanBase}${p.path}`, {
-        headers: p.headers,
-        redirect: "manual",
-        signal: AbortSignal.timeout(15000),
-      });
+      const r = await smokeFetch(`${cleanBase}${p.path}`, { headers: p.headers });
+      await drainBody(r);
       if (r.status !== 401) all401 = false;
       summary.push(`${p.path}${p.headers.Authorization ? "[bad-bearer]" : ""}=${r.status}`);
     }
@@ -560,26 +591,18 @@ export async function runProductionSmokeCheck({
 
   // 4. CSRF missing Origin -> 403
   {
-    const r = await fetchFn(`${cleanBase}/api/v1/auth/logout`, {
-      method: "POST",
-      redirect: "manual",
-      signal: AbortSignal.timeout(15000),
-    });
+    const r = await smokeFetch(`${cleanBase}/api/v1/auth/logout`, { method: "POST" });
+    await drainBody(r);
     record("CSRF Origin guard (403)", r.status === 403, `status=${r.status}`);
   }
 
   // 5. HEAD /install-agent.sh + GET /theme-init.js
   {
-    const rInst = await fetchFn(`${cleanBase}/install-agent.sh`, {
-      method: "HEAD",
-      redirect: "manual",
-      signal: AbortSignal.timeout(15000),
-    });
+    const rInst = await smokeFetch(`${cleanBase}/install-agent.sh`, { method: "HEAD" });
     const cc = rInst.headers.get("Cache-Control") || "";
-    const rTheme = await fetchFn(`${cleanBase}/theme-init.js`, {
-      redirect: "manual",
-      signal: AbortSignal.timeout(15000),
-    });
+    await drainBody(rInst);
+    const rTheme = await smokeFetch(`${cleanBase}/theme-init.js`);
+    await drainBody(rTheme);
     const ok = rInst.status === 200 && cc.includes("no-store") && rTheme.status === 200;
     record(
       "Installer & theme-init assets",
@@ -590,11 +613,8 @@ export async function runProductionSmokeCheck({
 
   // 6. /releases/SHA256SUMS.txt check (unless external release URL explicitly skipped)
   if (!skipReleases) {
-    const r = await fetchFn(`${cleanBase}/releases/SHA256SUMS.txt`, {
-      redirect: "manual",
-      signal: AbortSignal.timeout(15000),
-    });
-    const text = r.status === 200 ? await r.text() : "";
+    const r = await smokeFetch(`${cleanBase}/releases/SHA256SUMS.txt`);
+    const text = r.status === 200 ? await r.text() : (await drainBody(r), "");
     const parsed = parseSha256Sums(text);
     let localExact = true;
     let localChecked = false;
