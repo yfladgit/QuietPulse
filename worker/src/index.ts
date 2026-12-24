@@ -44,6 +44,7 @@ import {
 } from "./enroll";
 import { handleAgentReport } from "./ingest";
 import { buildAgentInstallScript } from "./installer";
+import { handleReleaseAssetRequest } from "./releases";
 import { verifyReadOnlyToken } from "./ro-tokens";
 import type { Env } from "./types";
 
@@ -69,7 +70,7 @@ function withSecurityHeaders(resp: Response, isApi = false): Response {
 }
 
 export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
+  async fetch(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
     const { pathname } = url;
     const method = req.method.toUpperCase();
@@ -328,7 +329,14 @@ export default {
         );
       }
 
-      // 5. Fallback to static frontend assets
+      // 5. Self-hosted /releases/* (static assets first, optional version-pinned edge cache proxy)
+      if (pathname.startsWith("/releases/")) {
+        return withSecurityHeaders(
+          await handleReleaseAssetRequest(req, pathname, method, env, ctx)
+        );
+      }
+
+      // 6. Fallback to static frontend assets
       if (env.ASSETS) {
         return withSecurityHeaders(await env.ASSETS.fetch(req));
       }

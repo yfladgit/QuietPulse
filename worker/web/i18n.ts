@@ -205,6 +205,8 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
   "cheatsheet-title": { zh: "常用命令", en: "Commands" },
   "cheatsheet-upg-lbl": { zh: "升级（保留 Token 与配置）", en: "Upgrade (keeps token & config)" },
   "btn-sys-copy-upgrade": { zh: "复制", en: "Copy" },
+  "cheatsheet-batch-upg-lbl": { zh: "批量滚动升级（本机 SSH，零远控）", en: "Batch rolling upgrade (local SSH, zero-RCE)" },
+  "btn-sys-copy-batch-upgrade": { zh: "复制", en: "Copy" },
   "cheatsheet-uninst-lbl": { zh: "卸载", en: "Uninstall" },
   "btn-sys-copy-uninstall": { zh: "复制", en: "Copy" },
   "passkey-card-title": { zh: "Passkey 免密登录", en: "Passkey Sign-in" },

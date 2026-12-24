@@ -20,26 +20,29 @@
     "crons": ["* * * * *"]
   },
   "vars": {
-    "ALERT_EMAIL_PROVIDER": "cf_email",
-    "ALERT_EMAIL_FROM": "pulse@example.com",
+    // Default "none" avoids first-deploy failure on accounts without Cloudflare Email Routing.
+    // After deploying, configure Direct SMTP (QQ/163/Gmail/Outlook), Resend, Brevo, or 8+ IM/Webhook channels in the UI.
+    "ALERT_EMAIL_PROVIDER": "none",
+    "ALERT_EMAIL_FROM": "",
     "ALERT_EMAIL_TO": "",
     "ALERT_COOLDOWN_MINUTES": "30",
     "SESSION_TTL_HOURS": "720"
-    // Optional: uncomment below if you prefer downloading qp-agent directly from GitHub Releases
-    // instead of placing binaries in worker/public/releases/
+    // Optional: set "true" to edge-proxy & cache /releases/* from pinned v<VERSION> GitHub Releases
+    // when local worker/public/releases/ binaries are not bundled (zero binary upload, 0 D1 reads)
+    // ,"AGENT_RELEASE_EDGE_PROXY": "true"
+    // Optional: uncomment below if you prefer VPS hosts downloading qp-agent directly from GitHub Releases
     // ,"AGENT_RELEASE_BASE_URL": "https://github.com/yfladgit/QuietPulse/releases/latest/download"
     // Optional: set UPDATE_CHECK_ENABLED to "false" to disable all on-demand & weekly GitHub release checks,
     // or set UPDATE_CHECK_REPO to "owner/repo" when maintaining your own fork
     // ,"UPDATE_CHECK_ENABLED": "true"
     // ,"UPDATE_CHECK_REPO": "yfladgit/QuietPulse"
   },
-  // Required only when ALERT_EMAIL_PROVIDER = "cf_email" (Cloudflare Email Routing enabled on account).
-  // If you only use Telegram / WeCom / Resend and have NOT enabled Email Routing, delete this block.
-  "send_email": [
-    {
-      "name": "SEND_EMAIL"
-    }
-  ],
+  // Optional: uncomment ONLY when ALERT_EMAIL_PROVIDER = "cf_email" and Cloudflare Email Routing is enabled on your domain.
+  // "send_email": [
+  //   {
+  //     "name": "SEND_EMAIL"
+  //   }
+  // ],
   "d1_databases": [
     {
       "binding": "DB",

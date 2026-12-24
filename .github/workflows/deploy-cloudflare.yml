@@ -1,0 +1,218 @@
+name: Deploy QuietPulse to Cloudflare (Manual)
+
+# Zero-local-environment cloud deploy & upgrade workflow for forked repositories.
+# Never runs automatically on push/PR; trigger manually via Actions -> "Run workflow".
+#
+# Required Repository Secrets (Settings -> Secrets and variables -> Actions -> Secrets):
+#   - CLOUDFLARE_API_TOKEN   (Edit Cloudflare Workers + D1 Edit + Zone/Routes Edit)
+#   - CLOUDFLARE_ACCOUNT_ID  (32-hex Cloudflare Account ID)
+#
+# Required Repository Variables (or Secrets) (Actions -> Variables):
+#   - QP_DOMAIN              (e.g. pulse.yourdomain.com, hosted on Cloudflare DNS)
+#   - QP_D1_DATABASE_ID      (UUID of existing D1 DB; leave empty to auto-create on first run)
+#
+# Optional Repository Variables:
+#   - QP_D1_DATABASE_NAME    (default: quietpulse-db)
+#   - QP_ENABLE_CF_EMAIL     ("true" to bind SEND_EMAIL + cf_email; default: "false")
+#   - QP_ALERT_EMAIL_FROM    (only used when QP_ENABLE_CF_EMAIL=true)
+#   - QP_UPSTREAM_REPO       (default: yfladgit/QuietPulse)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_mode:
+        description: "Agent binary hosting mode (edge_proxy = zero upload, static = bundle 4 binaries)"
+        required: true
+        default: "edge_proxy"
+        type: choice
+        options:
+          - edge_proxy
+          - static
+          - github
+      d1_location:
+        description: "D1 region hint (only used if QP_D1_DATABASE_ID is empty and DB is auto-created)"
+        required: false
+        default: "apac"
+        type: choice
+        options:
+          - apac
+          - wnam
+          - enam
+          - weur
+          - eeur
+      run_smoke_check:
+        description: "Run 6-point production smoke verification after deploy"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-cloudflare-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Migrate D1, Verify & Deploy Worker
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: worker
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      QP_DOMAIN: ${{ vars.QP_DOMAIN || secrets.QP_DOMAIN }}
+      QP_D1_DATABASE_ID: ${{ vars.QP_D1_DATABASE_ID || secrets.QP_D1_DATABASE_ID }}
+      QP_D1_DATABASE_NAME: ${{ vars.QP_D1_DATABASE_NAME || 'quietpulse-db' }}
+      QP_ENABLE_CF_EMAIL: ${{ vars.QP_ENABLE_CF_EMAIL || 'false' }}
+      QP_ALERT_EMAIL_FROM: ${{ vars.QP_ALERT_EMAIL_FROM || '' }}
+      QP_UPSTREAM_REPO: ${{ vars.QP_UPSTREAM_REPO || 'yfladgit/QuietPulse' }}
+      QP_RELEASE_MODE: ${{ inputs.release_mode }}
+      QP_D1_LOCATION: ${{ inputs.d1_location }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate required Cloudflare & domain config
+        shell: bash
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID in repository Secrets."
+            exit 1
+          fi
+          if [ -z "$QP_DOMAIN" ]; then
+            echo "::error::Missing QP_DOMAIN in repository Variables or Secrets (e.g. pulse.yourdomain.com)."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+          cache: true
+          cache_dependency_path: worker/pnpm-lock.yaml
+
+      - name: Install Worker dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Ensure D1 database & generate ephemeral wrangler.jsonc
+        run: |
+          node - <<'EOF'
+          import { writeFileSync } from "node:fs";
+          import { spawnSync } from "node:child_process";
+          import { sanitizeCustomDomain } from "./scripts/setup.mjs";
+
+          const domain = sanitizeCustomDomain(process.env.QP_DOMAIN || "");
+          if (!domain) {
+            throw new Error("Invalid QP_DOMAIN value");
+          }
+          const dbName = (process.env.QP_D1_DATABASE_NAME || "quietpulse-db").trim();
+          const location = (process.env.QP_D1_LOCATION || "apac").trim();
+          const releaseMode = (process.env.QP_RELEASE_MODE || "edge_proxy").trim();
+          const enableCfEmail = (process.env.QP_ENABLE_CF_EMAIL || "").toLowerCase() === "true";
+          const alertFrom = (process.env.QP_ALERT_EMAIL_FROM || "").trim();
+          const upstreamRepo = (process.env.QP_UPSTREAM_REPO || "yfladgit/QuietPulse").trim();
+
+          let dbId = (process.env.QP_D1_DATABASE_ID || "").trim();
+          if (!dbId) {
+            const listRes = spawnSync("npx", ["wrangler", "d1", "list", "--json"], { encoding: "utf8" });
+            if (listRes.status === 0) {
+              try {
+                const list = JSON.parse(listRes.stdout || "[]");
+                const hit = Array.isArray(list) ? list.find((d) => d?.name === dbName && d?.uuid) : null;
+                if (hit) dbId = hit.uuid;
+              } catch {}
+            }
+          }
+          if (!dbId) {
+            const createRes = spawnSync(
+              "npx",
+              ["wrangler", "d1", "create", dbName, "--location", location],
+              { encoding: "utf8" }
+            );
+            if (createRes.status !== 0) {
+              throw new Error(`Failed to create D1 database: ${createRes.stderr || createRes.stdout}`);
+            }
+            const m = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.exec(
+              `${createRes.stdout || ""}\n${createRes.stderr || ""}`
+            );
+            if (!m) throw new Error("Created D1 database but could not parse UUID");
+            dbId = m[0];
+          }
+
+          const vars = {
+            ALERT_EMAIL_PROVIDER: enableCfEmail ? "cf_email" : "none",
+            ALERT_EMAIL_FROM: enableCfEmail ? alertFrom : "",
+            ALERT_EMAIL_TO: "",
+            ALERT_COOLDOWN_MINUTES: "30",
+            SESSION_TTL_HOURS: "720",
+            UPDATE_CHECK_REPO: upstreamRepo,
+          };
+          if (releaseMode === "edge_proxy") {
+            vars.AGENT_RELEASE_EDGE_PROXY = "true";
+          } else if (releaseMode === "github") {
+            vars.AGENT_RELEASE_BASE_URL = `https://github.com/${upstreamRepo}/releases/latest/download`;
+          }
+
+          const cfg = {
+            $schema: "node_modules/wrangler/config-schema.json",
+            name: "quietpulse",
+            main: "src/index.ts",
+            compatibility_date: "2025-02-14",
+            workers_dev: false,
+            routes: [{ pattern: domain, custom_domain: true }],
+            assets: { directory: "./public", binding: "ASSETS" },
+            triggers: { crons: ["* * * * *"] },
+            vars,
+            ...(enableCfEmail ? { send_email: [{ name: "SEND_EMAIL" }] } : {}),
+            d1_databases: [
+              {
+                binding: "DB",
+                database_name: dbName,
+                database_id: dbId,
+                migrations_dir: "migrations",
+              },
+            ],
+          };
+
+          writeFileSync("wrangler.jsonc", JSON.stringify(cfg, null, 2) + "\n", "utf8");
+          console.log(`Generated ephemeral wrangler.jsonc (db=${dbName}, mode=${releaseMode}, cf_email=${enableCfEmail})`);
+          EOF
+
+      - name: Apply remote D1 migrations (always before Worker deploy)
+        run: npx wrangler d1 migrations apply "$QP_D1_DATABASE_NAME" --remote
+
+      - name: Download & SHA-256 verify Agent binaries (static mode only)
+        if: ${{ inputs.release_mode == 'static' }}
+        run: |
+          node - <<'EOF'
+          import { readFileSync } from "node:fs";
+          import { downloadAndVerifyBinaries } from "./scripts/deploy-lib.mjs";
+          const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+          const repoSlug = (process.env.QP_UPSTREAM_REPO || "yfladgit/QuietPulse").trim();
+          const tag = pkg.version ? `v${pkg.version}` : "";
+          try {
+            await downloadAndVerifyBinaries({ workerRoot: process.cwd(), tag, repoSlug });
+          } catch (err) {
+            console.warn(`Pinned tag ${tag} unavailable (${err.message}), falling back to latest release...`);
+            await downloadAndVerifyBinaries({ workerRoot: process.cwd(), tag: "", repoSlug });
+          }
+          EOF
+
+      - name: Build Web Assets, Typecheck & Run Integration Tests
+        run: |
+          pnpm run build:web
+          pnpm run typecheck
+          pnpm test
+          pnpm run check:deploy
+
+      - name: Deploy Worker to Cloudflare
+        run: npx wrangler deploy
+
+      - name: Post-deploy production smoke verification
+        if: ${{ inputs.run_smoke_check }}
+        run: node scripts/smoke-check.mjs --redact

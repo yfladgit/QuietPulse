@@ -45,34 +45,23 @@
 
 复制 [DEPLOY_WITH_AI.md](DEPLOY_WITH_AI.md) 里的提示词（或去 [官网生成器](https://yfladgit.github.io/QuietPulse/guide/ai-deploy) 勾选偏好），发给 Antigravity / Claude Code / Cursor / Codex / Gemini CLI，自动完成建库、迁移、测试、上线与 6 项验收。
 
-### 方式 B：命令行快速部署（约 5 分钟）
+### 方式 B：命令行一键首装向导（推荐，约 2 分钟）
 
 前置条件：本机已装 Node.js `>= 22.13` 和 `pnpm >= 9`。
 
 ```bash
 cd worker
-cp wrangler.example.jsonc wrangler.jsonc
-
-# 1. 登录 Cloudflare 并创建免费 D1 数据库
-npx wrangler login
-npx wrangler d1 create quietpulse-db --location apac
-# 将输出的 database_id 和你的自定义域名（如 pulse.example.com）填入 worker/wrangler.jsonc
-
-# 2. 安装构建工具、执行远程建表，并设置管理员密码与会话密钥
 pnpm install
-pnpm run db:migrate:remote
-npx wrangler secret put ADMIN_PASSWORD
-npx wrangler secret put SESSION_SECRET
-
-# 3. 自动拉取并校验官方预编译 Agent 二进制、跑完测试并上线
-pnpm run upgrade -- --skip-git
+pnpm run setup
 ```
+
+`pnpm run setup` 会交互式询问你的域名、D1 区域与二进制托管方式（支持 **静态同源** / **边缘按需缓存代理 `edge_proxy`** / **直连 GitHub**），自动完成登录检测、D1 建库、生成无 Email Routing 报错的配置、盲输设置密码、远程迁移、单测发版与 6 项线上冒烟验收。
 
 上线后用浏览器打开你的域名登录面板，在 **「设置 → 通知」** 配置通用 SMTP / Cloudflare 邮件或企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy / 自定义 Webhook，点 **保存 → 发送测试** 即可。
 
-### 方式 C：不想装本地 Node.js？用 Cloudflare Git 云端构建
+### 方式 C：零本机环境？用 GitHub Actions 云端一键部署/升级
 
-直接看官网图解步骤：[图解 0→1 免费部署指南](https://yfladgit.github.io/QuietPulse/guide/getting-started)。
+无需在本机装 Node.js / pnpm 或折腾代理：Fork 本仓库 → 在仓库 Secrets 填入 `CLOUDFLARE_API_TOKEN`、`CLOUDFLARE_ACCOUNT_ID` 与 `QP_DOMAIN`（可选 `QP_D1_DATABASE_ID`）→ 进入 **Actions → Deploy QuietPulse to Cloudflare (Manual) → Run workflow** 即可在云端自动完成 D1 迁移、测试、发布与冒烟验收（支持 `edge_proxy` 零上传秒部署）。详细图解见：[图解 0→1 免费部署指南](https://yfladgit.github.io/QuietPulse/guide/getting-started)。
 
 ---
 

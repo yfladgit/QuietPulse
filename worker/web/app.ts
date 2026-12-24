@@ -68,7 +68,7 @@ let freshRoToken: { token: string; label: string } | null = null;
 let cfUsageCache: CfUsageResponse | null = null;
 const PASSKEY_HINT_STORAGE_KEY = "qp-passkey-bound";
 let serverTimeSec = Math.floor(Date.now() / 1000);
-let workerVersion = "1.5.0";
+let workerVersion = "1.5.1";
 let projectMeta: ProjectMeta = {
   update_check_enabled: true,
   repo: "yfladgit/QuietPulse",
@@ -1361,6 +1361,10 @@ async function loadAndRenderEvents(): Promise<void> {
 
 // ---------------- Manage, Installer & Settings Panel ----------------
 
+function buildBatchUpgradeCommand(origin: string): string {
+  return `for h in host1 host2; do echo "==> $h"; ssh "$h" 'curl -fsSL ${origin}/install-agent.sh | sudo sh -s -- --upgrade-only && qp-agent --version'; done`;
+}
+
 function buildUninstallCommand(origin: string): string {
   return `curl -fsSL ${origin}/install-agent.sh | sudo sh -s -- --uninstall`;
 }
@@ -1890,6 +1894,7 @@ async function loadAndRenderCfUsage(force = false): Promise<void> {
 function renderSystemCheatsheet(): void {
   const origin = getScriptOrigin();
   $("sys-upgrade-pre").textContent = buildUpgradeCommand(origin);
+  $("sys-batch-upgrade-pre").textContent = buildBatchUpgradeCommand(origin);
   $("sys-uninstall-pre").textContent = buildUninstallCommand(origin);
   renderSystemVersionStatus();
 }
@@ -3796,6 +3801,12 @@ async function bootstrap(): Promise<void> {
   });
   $("btn-sys-copy-upgrade").addEventListener("click", () => {
     void copyTextWithFeedback($("btn-sys-copy-upgrade"), buildUpgradeCommand(getScriptOrigin()));
+  });
+  $("btn-sys-copy-batch-upgrade").addEventListener("click", () => {
+    void copyTextWithFeedback(
+      $("btn-sys-copy-batch-upgrade"),
+      buildBatchUpgradeCommand(getScriptOrigin())
+    );
   });
   $("btn-sys-copy-uninstall").addEventListener("click", () => {
     void copyTextWithFeedback($("btn-sys-copy-uninstall"), buildUninstallCommand(getScriptOrigin()));

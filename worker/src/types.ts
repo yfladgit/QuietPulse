@@ -65,6 +65,8 @@ export interface Env {
 
   // Optional GitHub release base URL for binary download in install-agent.sh
   AGENT_RELEASE_BASE_URL?: string;
+  // Optional: set "true" to edge-proxy /releases/* from pinned v<VERSION> GitHub Releases (when static assets absent)
+  AGENT_RELEASE_EDGE_PROXY?: string;
 
   // Optional privacy/fork controls for on-demand & opt-in weekly upstream release checks
   UPDATE_CHECK_ENABLED?: string; // default enabled; set "false" to disable all GitHub checks

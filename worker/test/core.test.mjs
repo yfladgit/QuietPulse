@@ -27,6 +27,7 @@ await build({
     resolve(root, "src/ingest.ts"),
     resolve(root, "src/cron.ts"),
     resolve(root, "src/installer.ts"),
+    resolve(root, "src/releases.ts"),
     resolve(root, "src/updates.ts"),
     resolve(root, "web/format.ts"),
     resolve(root, "web/i18n.ts"),
@@ -53,8 +54,11 @@ const api = await import(pathToFileURL(join(tmp, "src/api.js")).href);
 const ingest = await import(pathToFileURL(join(tmp, "src/ingest.js")).href);
 const cron = await import(pathToFileURL(join(tmp, "src/cron.js")).href);
 const installer = await import(pathToFileURL(join(tmp, "src/installer.js")).href);
+const releases = await import(pathToFileURL(join(tmp, "src/releases.js")).href);
 const updates = await import(pathToFileURL(join(tmp, "src/updates.js")).href);
 const webFormat = await import(pathToFileURL(join(tmp, "web/format.js")).href);
+const deployLib = await import(pathToFileURL(resolve(root, "scripts/deploy-lib.mjs")).href);
+const setupHelper = await import(pathToFileURL(resolve(root, "scripts/setup.mjs")).href);
 const upgradeHelper = await import(pathToFileURL(resolve(root, "scripts/upgrade.mjs")).href);
 
 const MIGRATION_0001 = readFileSync(resolve(root, "migrations/0001_init.sql"), "utf-8");
@@ -6153,6 +6157,394 @@ test("v1.5.0 M4: revocable read-only qpro_ tokens (0 D1 reads on invalid prefix,
   } finally {
     cfUsage.setCfUsageFetchForTest(null);
   }
+});
+
+test("v1.5.1: /releases/* edge-cache proxy respects static precedence, whitelist, redirect SSRF guard, ELF validation & caching", async () => {
+  const mkValidElf64 = (eMachine = 62) => {
+    const b = new Uint8Array(128);
+    b[0] = 0x7f;
+    b[1] = 0x45;
+    b[2] = 0x4c;
+    b[3] = 0x46;
+    b[4] = 2; // ELF64
+    b[5] = 1; // little-endian
+    b[18] = eMachine & 0xff;
+    b[19] = (eMachine >> 8) & 0xff;
+    return b;
+  };
+  const validSums =
+    `${"a".repeat(64)}  qp-agent-linux-amd64\n` +
+    `${"b".repeat(64)}  qp-agent-linux-arm64\n`;
+
+  const cacheStore = new Map();
+  const mockCache = {
+    async match(req) {
+      const k = typeof req === "string" ? req : req.url;
+      const hit = cacheStore.get(k);
+      if (!hit) return undefined;
+      return new Response(hit.buf.slice(), {
+        status: hit.status,
+        headers: new Headers(hit.headers),
+      });
+    },
+    async put(req, resp) {
+      const k = typeof req === "string" ? req : req.url;
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      cacheStore.set(k, {
+        status: resp.status,
+        headers: Array.from(resp.headers.entries()),
+        buf,
+      });
+    },
+  };
+
+  let fetchCount = 0;
+  const baseEnv = {
+    DB: null,
+    ASSETS: {
+      async fetch() {
+        return new Response("Not Found", { status: 404 });
+      },
+    },
+    AGENT_RELEASE_EDGE_PROXY: "true",
+  };
+
+  // 1. Static asset hit ALWAYS wins with 0 upstream fetches
+  const staticEnv = {
+    ...baseEnv,
+    ASSETS: {
+      async fetch() {
+        return new Response(validSums, { status: 200 });
+      },
+    },
+  };
+  const rStatic = await releases.handleReleaseAssetRequest(
+    new Request("https://pulse.example.com/releases/SHA256SUMS.txt"),
+    "/releases/SHA256SUMS.txt",
+    "GET",
+    staticEnv,
+    undefined,
+    {
+      cache: mockCache,
+      fetchFn: async () => {
+        fetchCount++;
+        return new Response("should not call", { status: 500 });
+      },
+    }
+  );
+  assert.equal(rStatic.status, 200);
+  assert.equal(fetchCount, 0);
+
+  // 2. Disabled proxy returns 404 with 0 fetches
+  const rDisabled = await releases.handleReleaseAssetRequest(
+    new Request("https://pulse.example.com/releases/SHA256SUMS.txt"),
+    "/releases/SHA256SUMS.txt",
+    "GET",
+    { ...baseEnv, AGENT_RELEASE_EDGE_PROXY: "" },
+    undefined,
+    {
+      cache: mockCache,
+      fetchFn: async () => {
+        fetchCount++;
+        return new Response("nope", { status: 500 });
+      },
+    }
+  );
+  assert.equal(rDisabled.status, 404);
+  assert.equal(fetchCount, 0);
+
+  // 3. Whitelist blocks arbitrary filenames, path traversal & non-GET/HEAD methods
+  for (const badPath of ["/releases/evil.bin", "/releases/../secret", "/releases/sub/SHA256SUMS.txt"]) {
+    const rBad = await releases.handleReleaseAssetRequest(
+      new Request(`https://pulse.example.com${badPath}`),
+      badPath,
+      "GET",
+      baseEnv,
+      undefined,
+      {
+        cache: mockCache,
+        fetchFn: async () => {
+          fetchCount++;
+          return new Response("nope", { status: 200 });
+        },
+      }
+    );
+    assert.equal(rBad.status, 404);
+  }
+  assert.equal(fetchCount, 0);
+
+  const rPost = await releases.handleReleaseAssetRequest(
+    new Request("https://pulse.example.com/releases/SHA256SUMS.txt", { method: "POST" }),
+    "/releases/SHA256SUMS.txt",
+    "POST",
+    baseEnv,
+    undefined,
+    { cache: mockCache }
+  );
+  assert.equal(rPost.status, 405);
+
+  // 4. Rejects SSRF redirect to non-GitHub host and does NOT cache
+  const rSsrf = await releases.handleReleaseAssetRequest(
+    new Request("https://pulse.example.com/releases/qp-agent-linux-amd64"),
+    "/releases/qp-agent-linux-amd64",
+    "GET",
+    baseEnv,
+    undefined,
+    {
+      cache: mockCache,
+      fetchFn: async () =>
+        new Response(null, { status: 302, headers: { Location: "https://evil.example/pwn" } }),
+    }
+  );
+  assert.equal(rSsrf.status, 502);
+  assert.equal(cacheStore.size, 0);
+
+  // 5. Rejects HTML/corrupt binary (invalid ELF magic) and does NOT cache
+  const rBadElf = await releases.handleReleaseAssetRequest(
+    new Request("https://pulse.example.com/releases/qp-agent-linux-amd64"),
+    "/releases/qp-agent-linux-amd64",
+    "GET",
+    baseEnv,
+    undefined,
+    {
+      cache: mockCache,
+      fetchFn: async () => new Response("<html>not an elf</html>", { status: 200 }),
+    }
+  );
+  assert.equal(rBadElf.status, 502);
+  assert.equal(cacheStore.size, 0);
+
+  // 6. Valid GitHub -> objects.githubusercontent.com redirect with valid ELF64 serves & populates edge cache
+  const elfBytes = mkValidElf64(62);
+  const seenUrls = [];
+  const rElf1 = await releases.handleReleaseAssetRequest(
+    new Request("https://pulse.example.com/releases/qp-agent-linux-amd64"),
+    "/releases/qp-agent-linux-amd64",
+    "GET",
+    baseEnv,
+    undefined,
+    {
+      cache: mockCache,
+      fetchFn: async (u) => {
+        fetchCount++;
+        seenUrls.push(String(u));
+        if (String(u).startsWith("https://github.com/")) {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: "https://objects.githubusercontent.com/releases/qp-agent-linux-amd64" },
+          });
+        }
+        return new Response(elfBytes, { status: 200 });
+      },
+    }
+  );
+  assert.equal(rElf1.status, 200);
+  assert.equal(rElf1.headers.get("X-QuietPulse-Release-Source"), "edge-proxy");
+  assert.match(rElf1.headers.get("Cache-Control") || "", /immutable/);
+  assert.equal(seenUrls[0], `https://github.com/yfladgit/QuietPulse/releases/download/v${billing.WORKER_VERSION}/qp-agent-linux-amd64`);
+  assert.equal((await rElf1.arrayBuffer()).byteLength, elfBytes.byteLength);
+  const fetchCountAfterFirst = fetchCount;
+
+  // 7. Subsequent GET & HEAD hit edge-cache with 0 upstream fetches
+  const rElf2 = await releases.handleReleaseAssetRequest(
+    new Request("https://pulse.example.com/releases/qp-agent-linux-amd64"),
+    "/releases/qp-agent-linux-amd64",
+    "GET",
+    baseEnv,
+    undefined,
+    {
+      cache: mockCache,
+      fetchFn: async () => {
+        fetchCount++;
+        return new Response("should hit cache", { status: 500 });
+      },
+    }
+  );
+  assert.equal(rElf2.status, 200);
+  assert.equal(rElf2.headers.get("X-QuietPulse-Release-Source"), "edge-cache");
+  assert.equal((await rElf2.arrayBuffer()).byteLength, elfBytes.byteLength);
+  assert.equal(fetchCount, fetchCountAfterFirst);
+
+  const rElfHead = await releases.handleReleaseAssetRequest(
+    new Request("https://pulse.example.com/releases/qp-agent-linux-amd64", { method: "HEAD" }),
+    "/releases/qp-agent-linux-amd64",
+    "HEAD",
+    baseEnv,
+    undefined,
+    { cache: mockCache }
+  );
+  assert.equal(rElfHead.status, 200);
+  assert.equal(rElfHead.headers.get("Content-Length"), String(elfBytes.byteLength));
+  assert.equal((await rElfHead.arrayBuffer()).byteLength, 0);
+
+  // 8. Valid & malformed SHA256SUMS.txt handling
+  const rBadSums = await releases.handleReleaseAssetRequest(
+    new Request("https://pulse.example.com/releases/SHA256SUMS.txt"),
+    "/releases/SHA256SUMS.txt",
+    "GET",
+    baseEnv,
+    undefined,
+    {
+      cache: mockCache,
+      fetchFn: async () => new Response("not valid checksums", { status: 200 }),
+    }
+  );
+  assert.equal(rBadSums.status, 502);
+
+  const rGoodSums = await releases.handleReleaseAssetRequest(
+    new Request("https://pulse.example.com/releases/SHA256SUMS.txt"),
+    "/releases/SHA256SUMS.txt",
+    "GET",
+    baseEnv,
+    undefined,
+    {
+      cache: mockCache,
+      fetchFn: async () => new Response(validSums, { status: 200 }),
+    }
+  );
+  assert.equal(rGoodSums.status, 200);
+  assert.equal(await rGoodSums.text(), validSums);
+});
+
+test("v1.5.1: deploy-lib, wrangler.example.jsonc defaults, setup builder, predeploy guard & smoke checker", async () => {
+  const { createHash } = await import("node:crypto");
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+
+  // 1. wrangler.example.jsonc defaults to ALERT_EMAIL_PROVIDER=none and omits active send_email binding
+  const exRaw = readFileSync(resolve(root, "wrangler.example.jsonc"), "utf8");
+  const exParsed = deployLib.parseJsoncText(exRaw);
+  assert.equal(exParsed.vars.ALERT_EMAIL_PROVIDER, "none");
+  assert.equal(exParsed.send_email, undefined);
+
+  // 2. setupHelper.sanitizeCustomDomain & buildWranglerJsonc produce valid JSONC across all 3 modes
+  assert.equal(setupHelper.sanitizeCustomDomain("https://Pulse.Example.COM/foo"), "pulse.example.com");
+  assert.equal(setupHelper.sanitizeCustomDomain("not a domain!"), "");
+  for (const mode of ["static", "edge_proxy", "github"]) {
+    const gen = setupHelper.buildWranglerJsonc({
+      domain: "pulse.example.org",
+      dbId: "11111111-2222-4333-8444-555555555555",
+      releaseMode: mode,
+    });
+    const meta = deployLib.extractWranglerUpgradeMeta(gen);
+    assert.equal(meta.customDomain, "pulse.example.org");
+    assert.equal(meta.edgeProxy, mode === "edge_proxy");
+    assert.equal(Boolean(meta.releaseBase), mode === "github");
+    assert.equal(deployLib.parseJsoncText(gen).send_email, undefined);
+  }
+
+  // 3. ELF64 validator catches wrong architecture & accepts x86_64/arm64
+  const mkElf = (machine) => {
+    const b = Buffer.alloc(128, 0);
+    b[0] = 0x7f;
+    b[1] = 0x45;
+    b[2] = 0x4c;
+    b[3] = 0x46;
+    b[4] = 2;
+    b[5] = 1;
+    b.writeUInt16LE(machine, 18);
+    return b;
+  };
+  assert.equal(deployLib.validateElfBinary(mkElf(62), "qp-agent-linux-amd64").ok, true);
+  assert.equal(deployLib.validateElfBinary(mkElf(183), "qp-agent-linux-arm64").ok, true);
+  assert.equal(deployLib.validateElfBinary(mkElf(183), "qp-agent-linux-amd64").ok, false);
+  assert.equal(deployLib.validateElfBinary(Buffer.from("<html>"), "qp-agent-linux-amd64").ok, false);
+
+  // 4. checkStaticReleaseAssets fail-closed in static mode, passes in edge_proxy / external / valid static
+  const sandboxRoot = mkdtempSync(join(tmpdir(), "qp-predeploy-"));
+  try {
+    const staticCfg = setupHelper.buildWranglerJsonc({
+      domain: "pulse.example.org",
+      dbId: "11111111-2222-4333-8444-555555555555",
+      releaseMode: "static",
+    });
+    const edgeCfg = setupHelper.buildWranglerJsonc({
+      domain: "pulse.example.org",
+      dbId: "11111111-2222-4333-8444-555555555555",
+      releaseMode: "edge_proxy",
+    });
+
+    const cMissing = deployLib.checkStaticReleaseAssets({ workerRoot: sandboxRoot, jsoncRaw: staticCfg });
+    assert.equal(cMissing.ok, false);
+    assert.ok(cMissing.missing.includes("SHA256SUMS.txt"));
+
+    const cEdge = deployLib.checkStaticReleaseAssets({ workerRoot: sandboxRoot, jsoncRaw: edgeCfg });
+    assert.equal(cEdge.ok, true);
+    assert.equal(cEdge.mode, "edge_proxy");
+
+    // Populate valid static binaries & hashes
+    const relDir = resolve(sandboxRoot, "public", "releases");
+    mkdirSync(relDir, { recursive: true });
+    const amd = mkElf(62);
+    const arm = mkElf(183);
+    const hAmd = createHash("sha256").update(amd).digest("hex");
+    const hArm = createHash("sha256").update(arm).digest("hex");
+    writeFileSync(resolve(relDir, "qp-agent-linux-amd64"), amd);
+    writeFileSync(resolve(relDir, "qp-agent-linux-arm64"), arm);
+    writeFileSync(
+      resolve(relDir, "SHA256SUMS.txt"),
+      `${hAmd}  qp-agent-linux-amd64\n${hArm}  qp-agent-linux-arm64\n`,
+      "utf8"
+    );
+    const cValid = deployLib.checkStaticReleaseAssets({ workerRoot: sandboxRoot, jsoncRaw: staticCfg });
+    assert.equal(cValid.ok, true);
+    assert.equal(cValid.sumsCount, 2);
+
+    // Corrupt one binary -> fails closed
+    writeFileSync(resolve(relDir, "qp-agent-linux-amd64"), Buffer.concat([amd, Buffer.from([1])]));
+    const cCorrupt = deployLib.checkStaticReleaseAssets({ workerRoot: sandboxRoot, jsoncRaw: staticCfg });
+    assert.equal(cCorrupt.ok, false);
+    assert.equal(cCorrupt.mismatched.length, 1);
+  } finally {
+    rmSync(sandboxRoot, { recursive: true, force: true });
+  }
+
+  // 5. runProductionSmokeCheck passes against mock healthy endpoints
+  const mockSmoke = await deployLib.runProductionSmokeCheck({
+    baseUrl: "https://pulse.example.org",
+    redactDomain: true,
+    fetchFn: async (u, init = {}) => {
+      const p = new URL(String(u)).pathname;
+      const m = (init.method || "GET").toUpperCase();
+      if (p === "/") {
+        return new Response("<!doctype html>", {
+          status: 200,
+          headers: {
+            "X-Frame-Options": "DENY",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'self'; script-src 'self'",
+          },
+        });
+      }
+      if (p === "/api/v1/auth/check") {
+        return Response.json(
+          { ok: true, authenticated: false, password_configured: true, default_dev_password: false },
+          { status: 200, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      if (p.startsWith("/api/v1/auth/logout") && m === "POST") {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (p.startsWith("/api/")) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      if (p === "/install-agent.sh" && m === "HEAD") {
+        return new Response(null, { status: 200, headers: { "Cache-Control": "no-store" } });
+      }
+      if (p === "/theme-init.js") {
+        return new Response("/* theme */", { status: 200 });
+      }
+      if (p === "/releases/SHA256SUMS.txt") {
+        return new Response(
+          `${"a".repeat(64)}  qp-agent-linux-amd64\n${"b".repeat(64)}  qp-agent-linux-arm64\n`,
+          { status: 200 }
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  });
+  assert.equal(mockSmoke.ok, true);
+  assert.equal(mockSmoke.results.length, 6);
 });
 
 

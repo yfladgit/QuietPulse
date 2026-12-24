@@ -320,6 +320,8 @@ body {
   align-items: center;
   gap: 0.75rem;
   min-inline-size: 0;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .qp-brand-mark svg {
@@ -375,6 +377,7 @@ body {
 /* Accessible Single-Row Scrollable Tablist */
 .qp-nav-scroller {
   overflow-x: auto;
+  min-inline-size: 0;
   max-inline-size: 100%;
   scrollbar-width: none;
 }
@@ -438,7 +441,8 @@ body {
 
 .qp-topbar-actions {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
   align-items: center;
   gap: 0.45rem;
 }
@@ -3080,8 +3084,26 @@ input.qp-input:focus {
   align-items: end;
 }
 
-/* Mobile viewport layout & fixed bottom navigation (<= 640px) */
-@media (max-width: 640px) {
+/* Intermediate split-pane / tablet width (761px..900px): tighten header spacing so brand, tabs and actions never collide */
+@media (max-width: 900px) and (min-width: 761px) {
+  .qp-topbar-main {
+    padding: 0.45rem 0.9rem;
+    gap: 0.55rem;
+  }
+  .qp-brand {
+    gap: 0.55rem;
+  }
+  .qp-tab {
+    padding: 0.45rem 0.65rem;
+    gap: 0.35rem;
+  }
+  .qp-topbar-actions {
+    gap: 0.35rem;
+  }
+}
+
+/* Compact topbar & fixed bottom navigation (<= 760px, covers ~634px split panes & mobile) */
+@media (max-width: 760px) {
   .qp-topbar-main {
     padding: 0.45rem 0.75rem;
     min-block-size: 3rem;
@@ -3145,6 +3167,13 @@ input.qp-input:focus {
     font-size: 0.62rem;
     padding: 0 0.32rem;
   }
+  .qp-panel-inner {
+    padding-block-end: 5.4rem;
+  }
+}
+
+/* Mobile viewport density layout (<= 640px) */
+@media (max-width: 640px) {
   .qp-panel-inner {
     padding: 0.75rem 0.85rem 5.4rem;
     gap: 0.75rem;

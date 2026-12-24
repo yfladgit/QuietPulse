@@ -4,7 +4,7 @@ import { computed, ref } from "vue";
 const domain = ref("");
 const d1Region = ref<"apac" | "wnam" | "enam" | "weur" | "eeur">("apac");
 const alertPref = ref<"panel-later" | "cf_email" | "im-only" | "resend">("panel-later");
-const binaryMode = ref<"same-origin" | "github-release">("same-origin");
+const binaryMode = ref<"same-origin" | "edge-proxy" | "github-release">("same-origin");
 const copied = ref(false);
 
 const regionLabels: Record<string, string> = {
@@ -25,6 +25,8 @@ const alertLabels: Record<string, string> = {
 const binaryLabels: Record<string, string> = {
   "same-origin":
     "自动从官方 GitHub Release (latest/download) 拉取 amd64/arm64 二进制与 SHA256SUMS.txt，校验哈希后放入 worker/public/releases/ 同源托管（国内 VPS 安装更快，无需装 Go）",
+  "edge-proxy":
+    "在 worker/wrangler.jsonc 的 vars 中配置 AGENT_RELEASE_EDGE_PROXY=\"true\"，免本地 21MB 二进制上传，由 Cloudflare Worker 边缘按需缓存代理官方同版本 Release（0 D1 读写）",
   "github-release":
     "在 worker/wrangler.jsonc 的 vars 中配置 AGENT_RELEASE_BASE_URL=\"https://github.com/yfladgit/QuietPulse/releases/latest/download\" 直连官方 Release（免下载二进制）",
 };
@@ -63,7 +65,7 @@ ${domainLine}
 - 在 worker/ 目录执行 pnpm install，并运行 npx wrangler whoami 检查登录状态；若未登录则运行 npx wrangler login 并提醒我在弹出的浏览器窗口点击授权（若遇网络连不上 CF API 或 GitHub，在 Windows 可检查系统代理并临时设置 $env:HTTPS_PROXY="http://127.0.0.1:<端口>"）。
 
 ### 阶段 3：自动建库、迁移、配置与发版
-1. 从 wrangler.example.jsonc 复制生成 worker/wrangler.jsonc（保持 workers_dev: false），写入我的自定义域名与对应告警 provider（以及按托管偏好配置 AGENT_RELEASE_BASE_URL；若我未选 cf_email 或 deploy 提示 CF 账号尚未开启 Email Routing，请移除 send_email 块并将 ALERT_EMAIL_PROVIDER 设为 none 或 resend）。
+1. 从 wrangler.example.jsonc 复制生成 worker/wrangler.jsonc（保持 workers_dev: false；模板默认已为 ALERT_EMAIL_PROVIDER="none" 且不强制绑定 send_email），写入我的自定义域名、对应告警 provider 与托管选项（仅当选择 cf_email 时才取消注释 send_email 块）。
 2. 检查是否已有同名 D1 数据库，若无则执行 npx wrangler d1 create quietpulse-db --location ${d1Region.value}，自动把输出的 database_id 填入 worker/wrangler.jsonc。
 3. 执行远程与本地全量表结构迁移：pnpm run db:migrate:remote 与 pnpm run db:migrate:local（确认 0001–0008 全部成功）。
 4. 安全写入 Secret：
@@ -72,9 +74,11 @@ ${domainLine}
 5. ${
     binaryMode.value === "same-origin"
       ? "推荐直接运行 `pnpm run upgrade -- --skip-git` 一键完成远程迁移、4 平台预编译二进制拉取校验、全量测试与发布；若手动执行，从 https://github.com/yfladgit/QuietPulse/releases/latest/download/ 下载 Linux（及按需 FreeBSD）二进制与 SHA256SUMS.txt 放入 worker/public/releases/ 并按文件名校验 SHA-256（部分文件校验加 --ignore-missing，全程无需装 Go）。"
-      : "核对 worker/wrangler.jsonc 的 vars 中已正确写入 AGENT_RELEASE_BASE_URL=\"https://github.com/yfladgit/QuietPulse/releases/latest/download\"。"
+      : binaryMode.value === "edge-proxy"
+        ? "核对 worker/wrangler.jsonc 的 vars 中已写入 AGENT_RELEASE_EDGE_PROXY=\"true\"（无需下载本地二进制，Worker 边缘自动缓存对应版本 Release）。"
+        : "核对 worker/wrangler.jsonc 的 vars 中已正确写入 AGENT_RELEASE_BASE_URL=\"https://github.com/yfladgit/QuietPulse/releases/latest/download\"。"
   }
-6. 依次运行 pnpm run build:web、pnpm run typecheck、pnpm test（确保全部通过），然后执行 pnpm run deploy 完成上线。
+6. 依次运行 pnpm run build:web、pnpm run typecheck、pnpm test（确保全部 45 项通过），然后执行 pnpm run deploy 完成上线，最后可运行 pnpm run smoke 自动验收。
 
 ### 阶段 4：线上 6 项实测验收与交付清单
 用 curl 对我的生产域名逐一验证并汇报结果：
@@ -83,7 +87,7 @@ ${domainLine}
 3. 未登录 GET /api/v1/overview 返回 HTTP 401（零 D1 读）
 4. HEAD /install-agent.sh 返回 HTTP 200 且含 Cache-Control: no-store
 5. ${
-    binaryMode.value === "same-origin"
+    binaryMode.value === "same-origin" || binaryMode.value === "edge-proxy"
       ? "GET /releases/SHA256SUMS.txt 返回 HTTP 200 且包含 4 平台（Linux/FreeBSD × amd64/arm64）64 位哈希"
       : "GET /install-agent.sh 中 RELEASE_BASE 指向官方 GitHub Release"
   }
@@ -174,10 +178,11 @@ async function copyPrompt() {
         </div>
 
         <div class="qp-ai-field">
-          <label for="ai-bin">Linux Agent 二进制托管方式</label>
-          <span id="ai-bin-hint" class="qp-ai-hint">两种方式均无需在本机安装 Go 工具链</span>
+          <label for="ai-bin">Agent 二进制托管方式</label>
+          <span id="ai-bin-hint" class="qp-ai-hint">三种方式均无需在本机安装 Go 工具链</span>
           <select id="ai-bin" v-model="binaryMode" aria-describedby="ai-bin-hint">
-            <option value="same-origin">同源托管：AI 拉官方 Release 校验发布（推荐）</option>
+            <option value="same-origin">同源静态托管：拉官方 Release 校验打包（推荐）</option>
+            <option value="edge-proxy">边缘缓存代理：免 21MB 上传、同源按需缓存</option>
             <option value="github-release">直连 GitHub Release（海外 VPS 免下载）</option>
           </select>
         </div>

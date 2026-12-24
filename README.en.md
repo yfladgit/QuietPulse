@@ -37,26 +37,21 @@ A **read-only, zero-inbound-port** private server monitor running on **Cloudflar
 
 ## Quick Start (Cloudflare Free Tier)
 
+### Option 1: Interactive 1-Command Setup Wizard (~2 min)
+
 Prerequisites (used only briefly during build & deploy; no Go toolchain needed): Node.js `>= 22.13` and `pnpm >= 9`.
 
 ```bash
 cd worker
-cp wrangler.example.jsonc wrangler.jsonc
-
-# 1. Authenticate Wrangler & create your free D1 database
-npx wrangler login
-npx wrangler d1 create quietpulse-db --location apac
-# Paste the returned database_id and your custom domain into worker/wrangler.jsonc
-
-# 2. Install tools, apply remote D1 migrations, and set secrets
 pnpm install
-pnpm run db:migrate:remote
-npx wrangler secret put ADMIN_PASSWORD
-npx wrangler secret put SESSION_SECRET
-
-# 3. Fetch & SHA-256 verify prebuilt static agent binaries, run tests, and deploy
-pnpm run upgrade -- --skip-git
+pnpm run setup
 ```
+
+`pnpm run setup` guides you through Cloudflare login, D1 creation, generating `wrangler.jsonc` (without requiring Email Routing), setting `SESSION_SECRET` / `ADMIN_PASSWORD`, applying remote migrations, preparing Agent binaries (`static`, `edge_proxy`, or `github`), running tests, deploying, and running 6-point production smoke checks. To upgrade later, run `pnpm run upgrade`.
+
+### Option 2: Zero-Local-Environment Cloud Deploy (GitHub Actions)
+
+Fork this repository, add `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, and `QP_DOMAIN` to your repository Actions Secrets/Variables, then click **Actions → Deploy QuietPulse to Cloudflare (Manual) → Run workflow** (supports zero-upload `edge_proxy` mode or bundled `static` mode with automatic D1 migrations and post-deploy smoke verification).
 
 ### Enroll Any Linux / Alpine / OpenWrt / FreeBSD Host
 

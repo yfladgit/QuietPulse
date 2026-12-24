@@ -1,6 +1,6 @@
 {
   "name": "quietpulse-worker",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -11,8 +11,11 @@
     "db:migrate:remote": "wrangler d1 migrations apply quietpulse-db --remote",
     "seed:local": "node scripts/seed-local-d1.mjs",
     "test": "node --test test/*.test.mjs",
-    "deploy": "node scripts/build-web.mjs && wrangler deploy",
-    "upgrade": "node scripts/upgrade.mjs"
+    "check:deploy": "node scripts/predeploy-check.mjs",
+    "deploy": "node scripts/build-web.mjs && node scripts/predeploy-check.mjs && wrangler deploy",
+    "setup": "node scripts/setup.mjs",
+    "upgrade": "node scripts/upgrade.mjs",
+    "smoke": "node scripts/smoke-check.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250214.0",

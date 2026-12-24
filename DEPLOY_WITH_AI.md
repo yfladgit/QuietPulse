@@ -29,18 +29,18 @@
 1. 监控面板自定义子域名（需已托管在我的 Cloudflare DNS 下，例如 pulse.yourdomain.com）
 2. Cloudflare D1 数据库区域（默认推荐 apac 亚太，可选 wnam / enam / weur / eeur）
 3. 告警通道偏好（默认推荐：先完成部署，稍后我在面板图形界面加密配置通用 SMTP 邮箱 / 企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy / 自定义 Webhook；也可选 cf_email 免费邮件或纯 IM 关闭邮件）
-4. Agent 二进制托管方式（默认推荐：自动下载官方 GitHub Release latest/download 的静态二进制与 SHA256SUMS.txt 校验后同源托管在 worker/public/releases/，国内 VPS 安装更快；也可选直连官方 GitHub Release）
+4. Agent 二进制托管方式（默认推荐 `static`：自动拉取并校验官方 GitHub Release 4 平台静态二进制打包到 `worker/public/releases/`；也可选 `edge_proxy` 开启 `AGENT_RELEASE_EDGE_PROXY=true` 免 21MB 上传由 Worker 边缘按需缓存代理；或 `github` 直连 GitHub Releases）
 
 ### 阶段 3：自动建库、迁移、配置与发版
 1. 在 worker/ 执行 pnpm install，运行 npx wrangler whoami 检查登录；未登录则执行 npx wrangler login 并提醒我在浏览器点击授权（若本机使用代理导致 wrangler / curl 超时，Windows PowerShell 5.1 请先读取系统代理或设置 `$env:HTTP_PROXY` / `$env:HTTPS_PROXY` 后再执行）。
-2. 复制 wrangler.example.jsonc 为 worker/wrangler.jsonc（保持 workers_dev: false），写入我的自定义域名与对应告警配置（若我选了纯 IM / Resend，或后续 deploy 提示我的 CF 账号尚未开启 Email Routing，请移除 wrangler.jsonc 中的 send_email 块并将 ALERT_EMAIL_PROVIDER 设为 none 或 resend）。
+2. 可直接使用 `pnpm run setup -- --domain <域名> --location <区域> --release-mode <static|edge_proxy|github> --skip-secrets --skip-smoke` 一键建库、生成无 `send_email` 报错的 `worker/wrangler.jsonc`、迁移并拉取校验二进制；若手工配置，则复制 `wrangler.example.jsonc`（默认已是 `ALERT_EMAIL_PROVIDER: "none"` 且不强绑定 `send_email`），填入自定义域名、D1 `database_id` 与对应托管选项（仅当选择 `cf_email` 时才取消注释 `send_email`）。
 3. 检查是否已有同名 D1 数据库，若无则执行 npx wrangler d1 create quietpulse-db --location <所选区域>，自动把输出的 database_id 填入 worker/wrangler.jsonc。
 4. 执行远程与本地全量表结构迁移：pnpm run db:migrate:remote 与 pnpm run db:migrate:local（确认 0001–0008 全部成功）。
 5. 安全写入 Secret：
    - 自动用 Node crypto 生成 256-bit 随机 SESSION_SECRET 并直接管道传入 npx wrangler secret put SESSION_SECRET（不落盘、不打印明文）。
    - 暂停并给我一条可在本机终端盲输执行的 `npx wrangler secret put ADMIN_PASSWORD` 命令（同时提供 Cloudflare 网页端 Settings → Variables and Secrets 替代入口），等我确认「已设置好密码」后继续。
 6. 按我选择的托管方式准备 Agent 二进制（同源托管优先运行 `pnpm run upgrade -- --skip-git` 自动拉取并校验 4 平台静态二进制；若手工拉取，则从 https://github.com/yfladgit/QuietPulse/releases/latest/download/ 下载 qp-agent-linux-amd64、qp-agent-linux-arm64、SHA256SUMS.txt — 如需 FreeBSD 一并下载 freebsd 产物 — 放入 worker/public/releases/ 并按文件名校验 SHA-256，使用 sha256sum 校验部分文件需加 --ignore-missing，全程无需安装 Go）。
-7. 若未使用 upgrade 助手直接发版，则依次运行 pnpm run build:web、pnpm run typecheck、pnpm test（全部 43 项测试全绿后才发布）→ pnpm run deploy。
+7. 若未使用 `setup` / `upgrade` 助手直接发版，则依次运行 `pnpm run build:web`、`pnpm run typecheck`、`pnpm test`（全部 45 项测试全绿后才发布）→ `pnpm run deploy`（内置 `predeploy-check` 防呆）→ `pnpm run smoke` 自动跑完 6 项线上验收。
 
 ### 阶段 4：线上 6 项实测验收与交付卡片
 用 curl 对我的生产域名逐一验证并汇报结果：

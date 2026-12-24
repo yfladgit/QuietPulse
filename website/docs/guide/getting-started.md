@@ -1,6 +1,6 @@
 # 图解从 0 到 1 免费部署指南
 
-> **适用版本**：QuietPulse Worker `v1.5.0`（D1 Migrations `0001`–`0008`） / Go Agent `v1.5.0`
+> **适用版本**：QuietPulse Worker `v1.5.1`（D1 Migrations `0001`–`0008`） / Go Agent `v1.5.1`
 
 ## 先搞懂一件事：为什么不能直接把 GitHub 源码上传到 Cloudflare？
 
@@ -18,8 +18,8 @@
 | 部署方式 | 是否需要本机装 Node.js / pnpm | 适合人群 | 耗时 |
 | :--- | :--- | :--- | :--- |
 | **方式 A：[🤖 AI Agent 一键自动部署](/guide/ai-deploy)（最推荐）** | 交由 AI Agent 自动检测与代劳 | **所有使用 Antigravity / Claude Code / Cursor / Codex 的用户**，零命令行记忆成本 | ~3 分钟 |
-| **方式 B：本机命令行部署（本文下方）** | 是（Node `>= 22.13` + `pnpm >= 9`） | 熟悉终端、不想建私有 Fork 仓库、追求每步可控 | ~5 分钟 |
-| **方式 C：Cloudflare Workers Git 云端构建（文末附录）** | **否（0 本地环境）** | 不想在本机装任何开发工具，愿意建一个私有 Fork 并在 CF 网页端配置 D1 与 Secret | ~6 分钟 |
+| **方式 B：本机命令行一键首装（`pnpm run setup`，本文下方）** | 是（Node `>= 22.13` + `pnpm >= 9`） | 熟悉终端、追求 1 条命令全自动搞定且零私有 Fork | ~2 分钟 |
+| **方式 C：GitHub Actions 零本机云端一键部署（文末附录）** | **否（0 本地环境）** | 不想在本机装 Node.js / pnpm 或受代理困扰，Fork 后在网页点 Run workflow 即可部署与升级 | ~3 分钟 |
 
 ---
 
@@ -34,14 +34,16 @@
 | **Cloudflare 账号** | 免费套餐即可，且至少有 1 个托管在 CF DNS 的域名 | 登录 `dash.cloudflare.com` |
 | **Go 工具链** | **不需要**（直接下载官方 GitHub Release 预编译二进制即可） | — |
 
-克隆仓库并安装构建工具依赖（`wrangler` 与 `esbuild`）：
+克隆仓库并安装构建工具依赖（`wrangler` 与 `esbuild`），然后直接运行 **一键首装向导 `pnpm run setup`**（会自动引导登录、建 D1 库、生成无 Email Routing 报错的配置、设 Secret、跑迁移、测试发版与 6 项线上冒烟）：
 
 ```bash
 git clone https://github.com/yfladgit/QuietPulse.git
 cd QuietPulse/worker
-cp wrangler.example.jsonc wrangler.jsonc
 pnpm install
+pnpm run setup
 ```
+
+如果你更习惯手动分步控制，也可以按下方第 2–6 节逐步操作（先执行 `cp wrangler.example.jsonc wrangler.jsonc`）：
 
 ::: warning 隐私提示
 `worker/wrangler.jsonc` 已被 `.gitignore` 忽略，专门用来保存你个人的 `database_id` 与域名，切勿提交到公开 Git 仓库。
@@ -80,10 +82,10 @@ npx wrangler d1 create quietpulse-db --location apac
 将输出的 `database_id` 填入 `worker/wrangler.jsonc` 的 `d1_databases[0].database_id`，同时核对：
 - `workers_dev`: 保持 `false`（关闭 `*.workers.dev` 默认入口）。
 - `routes[0].pattern`: 改为你的自定义监控子域名（如 `pulse.example.com`，`custom_domain: true`）。
-- `vars.ALERT_EMAIL_PROVIDER`: 推荐 `cf_email`（或 `resend` / `brevo` / `none`；若你的 CF 账号未开启 Email Routing 且仅用企微 / Telegram / Resend，请同时删除 `wrangler.jsonc` 中的 `send_email` 块）。
-- `vars.ALERT_EMAIL_FROM`: 发件邮箱（如 `pulse@example.com`）。
+- `vars.ALERT_EMAIL_PROVIDER`: 模板默认 `none`（规避未开通 Email Routing 导致首装报错，上线后可在面板直配通用 SMTP / IM / Webhook）；若要使用 CF 原生免费邮件则改为 `cf_email` 并取消注释 `send_email` 块。
+- `vars.ALERT_EMAIL_FROM`: 仅在启用邮件发信时填写发件邮箱（如 `pulse@example.com`）。
 
-3. 对远程与本地 D1 执行全部 7 份结构迁移（`0001`–`0007`）：
+3. 对远程与本地 D1 执行全部 8 份结构迁移（`0001`–`0008`）：
 
 ```bash
 pnpm run db:migrate:remote
@@ -113,8 +115,9 @@ Worker 首次部署后，也可直接在 Cloudflare Dashboard → **Workers & Pa
 
 你可以通过以下方式之一向被监控 Linux / OpenWrt / FreeBSD 节点提供 `qp-agent` 静态二进制：
 
-- **推荐方式 1（一键自动化）**：在 `worker/` 目录直接运行 `pnpm run upgrade -- --skip-git`，自动拉取并校验 Linux 与 FreeBSD 全部静态二进制、执行远程 D1 迁移与全量测试并完成上线。（国内 Windows 若开启了系统代理，先在终端设置 `$env:HTTPS_PROXY="http://127.0.0.1:<代理端口>"` 再执行。）
-- **推荐方式 2（手工同源托管，在当前 `worker/` 目录执行）**：直接从官方公开 Release 下载放入 `public/releases/`，发布时自动随 Worker 托管在 `https://<你的域名>/releases/`：
+- **推荐方式 1（一键自动化）**：在 `worker/` 目录直接运行 `pnpm run upgrade -- --skip-git`，自带下载自动重试、代理兼容与原子落盘，校验 Linux 与 FreeBSD 全部静态二进制后自动跑测试、发布并执行线上冒烟。
+- **推荐方式 2（零本地二进制上传 · 边缘按需缓存代理）**：在 `worker/wrangler.jsonc` 的 `vars` 中增加 `"AGENT_RELEASE_EDGE_PROXY": "true"`，Worker 会在静态资产未命中时仅对 5 个白名单文件按需回源对应版本 GitHub Release 并写入 Cloudflare 边缘缓存 24h（0 D1 读写、免上传 21MB）。
+- **方式 3（手工同源托管，在当前 `worker/` 目录执行）**：直接从官方公开 Release 下载放入 `public/releases/`，发布时自动随 Worker 托管在 `https://<你的域名>/releases/`：
   ```bash
   mkdir -p public/releases
   BASE="https://github.com/yfladgit/QuietPulse/releases/latest/download"
@@ -158,22 +161,20 @@ QuietPulse 支持 **8 大通道并行推送**，也可以纯用 IM / Webhook 不
 - **Cloudflare 原生免费邮件 (`cf_email`)**：在 Cloudflare 控制台为发件域名开启 **Email Routing**，在 **目标地址** 添加并验证常用外部邮箱（如 QQ 邮箱 / Gmail），回到面板填好收发地址保存测试即可。
 - **Resend / Brevo**：在 Cloudflare Secret 添加 `RESEND_API_KEY`（或 `BREVO_API_KEY`），面板切到对应发送方式即可。
 - **硬件 Passkey 免密解锁**：登录后在 **设置 → 系统** 的「Passkey 免密登录」输入当前管理员口令并点击 **+ 绑定此设备**，绑定 Touch ID / Face ID / Windows Hello / YubiKey（最多 5 把；移除密钥时同样需要口令二次确认）。
-- **版本检测与后续一键升级**：在面板 **设置 → 系统** 可按需点击 **「检查更新」**（边缘匿名查询、零浏览器外连，也可在 `wrangler.jsonc` 设 `UPDATE_CHECK_ENABLED="false"` 彻底关闭）；需要升级时在 `worker/` 执行 `pnpm run upgrade`，自动完成拉取 tag、远程 D1 增量迁移、静态二进制 SHA-256 校验、39 项全量测试与发布。
+- **版本检测与后续一键升级**：在面板 **设置 → 系统** 可按需点击 **「检查更新」**（边缘匿名查询、零浏览器外连，也可在 `wrangler.jsonc` 设 `UPDATE_CHECK_ENABLED="false"` 彻底关闭）；需要升级时在 `worker/` 执行 `pnpm run upgrade`，自动完成拉取 tag、远程 D1 增量迁移、静态二进制校验、45 项全量测试、发布与线上冒烟（`pnpm run smoke`）。
 
 ---
 
-## 方式 C：不想装本地 Node.js？用 Cloudflare Workers Git 云端构建
+## 方式 C：零本机环境？用 GitHub Actions 云端一键部署与升级
 
-如果你希望完全不装本地 Node.js / pnpm，可以直接让 Cloudflare 的云端构建容器替你跑打包与迁移：
+仓库已内置仅手动触发的 `.github/workflows/deploy-cloudflare.yml`，无需在本机安装 Node.js / pnpm 或配置代理：
 
-1. **创建你的私有仓库副本**（因包含个人 `database_id` 与域名，务必设为 **Private**）：将本仓库导入为你账号下的私有库。
-2. **在 Cloudflare 网页控制台新建 D1 数据库**：登录 `dash.cloudflare.com` → **Storage & Databases → D1 SQL Database → Create**，命名 `quietpulse-db` 并复制生成的 **Database ID**。
-3. **在你的私有仓库创建 `worker/wrangler.jsonc`**（从 `worker/wrangler.example.jsonc` 复制，去掉 `.gitignore` 中 `worker/wrangler.jsonc` 这一行），填入你的 `database_id`、自定义域名，并在 `vars` 添加 `"AGENT_RELEASE_BASE_URL": "https://github.com/yfladgit/QuietPulse/releases/latest/download"`。
-4. **在 Cloudflare 网页控制台连接 Git 自动构建**：进入 **Workers & Pages → Create → Workers → Connect to Git** 选中该私有库，按如下填写：
-   - **Root directory**：`worker`
-   - **Build command**：`pnpm install --frozen-lockfile && pnpm run build:web`
-   - **Deploy command**：`npx wrangler d1 migrations apply quietpulse-db --remote && npx wrangler deploy`
-5. **在网页端补齐两个 Secret**：首次构建完成后，进入该 Worker 的 **Settings → Variables and Secrets → Add**（类型选 **Secret**），添加 `ADMIN_PASSWORD`（你的管理员强口令）与 `SESSION_SECRET`（任意 32 位以上随机十六进制字符串），保存即可访问！
+1. **Fork 本仓库**到你自己的 GitHub 账号下。
+2. **添加仓库密钥与变量**（进入你的 Fork 仓库 → **Settings → Secrets and variables → Actions**）：
+   - **Secrets** 添加：`CLOUDFLARE_API_TOKEN`（需具备 Workers Scripts Edit、D1 Edit、Zone/Routes Edit 权限）与 `CLOUDFLARE_ACCOUNT_ID`（32 位 Account ID）。
+   - **Variables** 添加：`QP_DOMAIN`（你的自定义域名，如 `pulse.example.com`）；若已有 D1 数据库再填 `QP_D1_DATABASE_ID`（留空则首次运行自动创建）。
+3. **点击运行云端部署**：进入 **Actions → Deploy QuietPulse to Cloudflare (Manual) → Run workflow**，托管模式默认推荐 `edge_proxy`（零二进制上传，秒级部署；也可选 `static` 打包 4 平台二进制），等待绿勾即可自动完成远程 D1 迁移、45 项测试、发布与 6 项线上冒烟。
+4. **首次上线后在 Cloudflare 网页端补齐两个 Secret**：打开 `dash.cloudflare.com` → **Workers & Pages → quietpulse → Settings → Variables and Secrets**，添加 `ADMIN_PASSWORD` 与 `SESSION_SECRET`（32 位以上随机十六进制）即可登录。以后上游发新版只需点一次 **Sync fork → Run workflow** 即可零停机升级！
 
 ---
 
