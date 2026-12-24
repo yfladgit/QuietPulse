@@ -994,18 +994,7 @@
               <p id="passkey-card-desc" class="qp-muted-xs" style="margin: 0 0 0.75rem;">
                 使用 Cloudflare 原生 Web Crypto (ES256 P-256 / Ed25519) 校验指纹、Face ID、Windows Hello 或 YubiKey，免输口令秒开面板。
               </p>
-              <div class="qp-passkey-controls">
-                <div class="qp-field qp-passkey-field">
-                  <label for="passkey-label-input" id="passkey-label-lbl" class="qp-muted-xs">设备名称</label>
-                  <input
-                    type="text"
-                    id="passkey-label-input"
-                    name="passkey_label"
-                    class="qp-input"
-                    placeholder="设备备注（如 MacBook Touch ID / iPhone）"
-                    maxlength="40"
-                  />
-                </div>
+              <form id="passkey-form" class="qp-passkey-controls" method="POST" aria-labelledby="passkey-card-title" novalidate>
                 <div class="qp-field qp-passkey-field">
                   <label for="passkey-password-input" id="passkey-pwd-lbl" class="qp-muted-xs">当前管理员口令（绑定 / 移除时验证）</label>
                   <input
@@ -1015,12 +1004,31 @@
                     class="qp-input"
                     placeholder="输入当前管理员口令以确认操作"
                     autocomplete="current-password"
+                    aria-invalid="false"
                   />
                 </div>
-                <button type="button" id="btn-register-passkey" class="qp-btn qp-btn-primary qp-btn-sm">
+                <div class="qp-field qp-passkey-field">
+                  <label for="passkey-label-input" id="passkey-label-lbl" class="qp-muted-xs">设备名称</label>
+                  <input
+                    type="text"
+                    id="passkey-label-input"
+                    name="passkey_label"
+                    class="qp-input"
+                    placeholder="设备备注（如 MacBook Touch ID / iPhone）"
+                    maxlength="40"
+                    autocomplete="off"
+                    autocorrect="off"
+                    spellcheck="false"
+                    enterkeyhint="done"
+                    data-1p-ignore
+                    data-lpignore="true"
+                    data-bwignore
+                  />
+                </div>
+                <button type="submit" id="btn-register-passkey" class="qp-btn qp-btn-primary qp-btn-sm">
                   + 绑定当前设备 Passkey
                 </button>
-              </div>
+              </form>
               <div id="passkeys-list" class="qp-manage-nodes"></div>
               <div id="passkey-msg" class="qp-status-note" role="status" aria-live="polite" style="margin-block-start: 0.6rem;" hidden></div>
             </div>

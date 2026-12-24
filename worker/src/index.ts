@@ -189,6 +189,15 @@ export default {
         if (pathname === "/api/v1/auth/passkeys/register-verify" && method === "POST") {
           return withSecurityHeaders(await handlePasskeyRegisterVerify(req, env), true);
         }
+        const delPasskeyPostMatch = /^\/api\/v1\/auth\/passkeys\/([A-Za-z0-9_-]+)\/delete$/.exec(
+          pathname
+        );
+        if (delPasskeyPostMatch && method === "POST") {
+          return withSecurityHeaders(
+            await handlePasskeyDelete(delPasskeyPostMatch[1], req, env),
+            true
+          );
+        }
         const delPasskeyMatch = /^\/api\/v1\/auth\/passkeys\/([A-Za-z0-9_-]+)$/.exec(pathname);
         if (delPasskeyMatch && method === "DELETE") {
           return withSecurityHeaders(await handlePasskeyDelete(delPasskeyMatch[1], req, env), true);

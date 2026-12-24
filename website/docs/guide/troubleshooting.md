@@ -48,8 +48,8 @@ sudo ls -la /etc/quietpulse/agent.env
 ### ⑩ 详情弹窗缺少 CPU 型号、Steal %、OOM / TCP 或显示旧版 Agent
 在目标主机执行通用无感升级命令：`curl -fsSL https://<YOUR_DOMAIN>/install-agent.sh | sudo sh -s -- --upgrade-only`，1 分钟内字段全部补齐。
 
-### ⑪ 30 天 / 90 天历史图表为空或本地调试 Passkey 失败
-- 新上线不足 1 小时时 `metrics_hourly` 尚未整点归档，但 `v1.4.0` 已自动拼接当前小时实时分钟尾段；也可在面板 **「设置 → 系统」** 点击 **「立即巡检」** 立即触发聚合。
+### ⑪ 7 天 / 30 天 / 90 天历史图表异常或本地调试 Passkey 失败
+- 7 天 / 30 天 / 90 天图表采用 `metrics_hourly` 小时归档 + 实时未归档分钟尾段自动拼接（新部署未跑过整点归档也会自动回退读取 `metrics_raw`，断网跨小时补传即时刷新归档）；也可在面板 **「设置 → 系统」** 点击 **「立即巡检」** 手动触发聚合。
 - 本地调试 WebAuthn Passkey 时请用 `http://localhost:8788` 而非 `http://127.0.0.1:8788`（浏览器规范禁止对纯 IP 使用 WebAuthn RP ID）。
 
 ### ⑫ Windows PowerShell 5.1 常见操作坑
@@ -120,11 +120,11 @@ FROM events ORDER BY ts DESC LIMIT 20;
 | `/api/v1/enroll` | `POST` | `Bearer <qpe_单次码>` | 单次自动注册建档（原子销毁） |
 | `/api/v1/auth/check` | `GET` | 公开（零 D1 读） | 登录态与密码配置状态检查 |
 | `/api/v1/auth/login` / `logout` | `POST` | 管理员口令 / 公开 | 签发或清除 `HttpOnly; SameSite=Strict` 会话 |
-| `/api/v1/auth/passkey/login-options` / `login-verify` | `POST` | 同源 + 内存限流 | WebAuthn Passkey 免密登录挑战签发与验签 |
-| `/api/v1/auth/passkeys` (`register-*` / `/:id`) | `GET` / `POST` / `DELETE` | 会话 Cookie | 管理、注册与移除硬件 Passkey（最多 5 把） |
+| `/api/v1/auth/passkey/login-options` / `login-verify` | `POST` | 同源 + 内存限流 + 全局 100 挑战上限 | WebAuthn Passkey 免密登录挑战签发与验签 |
+| `/api/v1/auth/passkeys` (`register-*` / `/:id/delete`) | `GET` / `POST` / `DELETE` | 会话 Cookie + 口令二次确认（增删） | 管理、注册与移除硬件 Passkey（最多 5 把） |
 | `/api/v1/overview` | `GET` | 会话 Cookie | 全节点热快照、版本与 D1 配额预算 |
 | `/api/v1/servers` / `/:id` | `POST` / `PUT` / `DELETE` | 会话 Cookie | 节点增删改、校准流量与时区设置 |
-| `/api/v1/servers/:id/history` | `GET` | 会话 Cookie | 读取 `24h / 7d / 30d / 90d` 历史聚合曲线 |
+| `/api/v1/servers/:id/history` | `GET` | 会话 Cookie | 读取 `24h`（raw 5m）或 `7d / 30d / 90d`（hourly + live 尾段，含 Isolate 缓存）历史曲线 |
 | `/api/v1/servers/:id/mute` | `POST` | 会话 Cookie | 设置或取消节点维护静音窗口（`1h / 6h / 24h`） |
 | `/api/v1/servers/:id/rotate-token` | `POST` | 会话 Cookie | 立即轮换单机独立 Token |
 | `/api/v1/servers/reorder` | `POST` | 会话 Cookie | 持久化卡片排序 |

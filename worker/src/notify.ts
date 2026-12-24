@@ -1,4 +1,4 @@
-import { decryptVaultSecret } from "./auth";
+import { decryptVaultSecret, readBoundedPrefixText } from "./auth";
 import type { Env, EventSeverity } from "./types";
 
 export interface AlertMessage {
@@ -1398,13 +1398,14 @@ async function sendPrimaryEmailAlert(
         }),
       });
       if (!resp.ok) {
-        const errTxt = redactSecrets(await resp.text(), [apiKey]);
+        const errTxt = redactSecrets(await readBoundedPrefixText(resp, 16 * 1024), [apiKey]);
         return {
           sent: false,
           channel: "resend",
           error: `HTTP ${resp.status}: ${errTxt.slice(0, 160)}`,
         };
       }
+      await resp.body?.cancel().catch(() => undefined);
       return { sent: true, channel: "resend" };
     }
 
@@ -1428,13 +1429,14 @@ async function sendPrimaryEmailAlert(
         }),
       });
       if (!resp.ok) {
-        const errTxt = redactSecrets(await resp.text(), [apiKey]);
+        const errTxt = redactSecrets(await readBoundedPrefixText(resp, 16 * 1024), [apiKey]);
         return {
           sent: false,
           channel: "brevo",
           error: `HTTP ${resp.status}: ${errTxt.slice(0, 160)}`,
         };
       }
+      await resp.body?.cancel().catch(() => undefined);
       return { sent: true, channel: "brevo" };
     }
 
@@ -1499,7 +1501,7 @@ async function sendWeComAlert(
         },
       }),
     });
-    const raw = await resp.text();
+    const raw = await readBoundedPrefixText(resp, 16 * 1024);
     if (!resp.ok) {
       const safeRaw = redactSecrets(raw, [webhookUrl, webhookKey]);
       return {
@@ -1569,7 +1571,7 @@ async function sendTelegramAlert(
         disable_web_page_preview: true,
       }),
     });
-    const raw = await resp.text();
+    const raw = await readBoundedPrefixText(resp, 16 * 1024);
     if (!resp.ok) {
       let desc = redactSecrets(raw, [endpointUrl, token]).slice(0, 140);
       try {
@@ -1640,7 +1642,7 @@ async function sendBarkAlert(
         level,
       }),
     });
-    const raw = await resp.text();
+    const raw = await readBoundedPrefixText(resp, 16 * 1024);
     if (!resp.ok) {
       return {
         sent: false,
@@ -1737,7 +1739,7 @@ async function sendFeishuAlert(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const raw = await resp.text();
+    const raw = await readBoundedPrefixText(resp, 16 * 1024);
     if (!resp.ok) {
       return {
         sent: false,
@@ -1825,7 +1827,7 @@ async function sendDingTalkAlert(
         },
       }),
     });
-    const raw = await resp.text();
+    const raw = await readBoundedPrefixText(resp, 16 * 1024);
     if (!resp.ok) {
       return {
         sent: false,
@@ -1907,13 +1909,14 @@ async function sendDiscordAlert(
       }),
     });
     if (!resp.ok) {
-      const raw = await resp.text();
+      const raw = await readBoundedPrefixText(resp, 16 * 1024);
       return {
         sent: false,
         channel: "discord",
         error: `HTTP ${resp.status}: ${redactSecrets(raw, [val.value, hookToken]).slice(0, 140)}`,
       };
     }
+    await resp.body?.cancel().catch(() => undefined);
     return { sent: true, channel: "discord" };
   } catch (err) {
     return {
@@ -1970,13 +1973,14 @@ async function sendNtfyAlert(
       }),
     });
     if (!resp.ok) {
-      const raw = await resp.text();
+      const raw = await readBoundedPrefixText(resp, 16 * 1024);
       return {
         sent: false,
         channel: "ntfy",
         error: `HTTP ${resp.status}: ${redactSecrets(raw, [val.value, topic, cred.secondarySecret]).slice(0, 140)}`,
       };
     }
+    await resp.body?.cancel().catch(() => undefined);
     return { sent: true, channel: "ntfy" };
   } catch (err) {
     return {

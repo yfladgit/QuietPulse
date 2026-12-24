@@ -7,11 +7,13 @@ import {
   normalizeTzOffsetMin,
   toShanghaiParts,
 } from "./billing";
+import { invalidateAllHistoryCache } from "./history-cache";
 import { dispatchAlert, loadRuntimeNotifySettings, type NotifyResult, type RuntimeNotifySettings } from "./notify";
+import { buildPruneExpiredPasskeyChallengesStmt } from "./passkey";
 import type { Env, ServerRow } from "./types";
 import { checkUpstreamRelease, isUpdateCheckEnabled } from "./updates";
 
-const RAW_RETENTION_SEC = 8 * 86400; // 8 days of 1m raw samples (covers full 7d chart)
+const RAW_RETENTION_SEC = 8 * 86400; // 8 days of 1m raw samples (covers 24h chart & 7d late-backfill/cycle recompute)
 const HOURLY_RETENTION_SEC = 180 * 86400; // 180 days of 1h aggregates (exceeds 1-3 month requirement)
 const EVENTS_RETENTION_SEC = 365 * 86400; // 1 year of event logs
 const ROLLUP_SERVER_CHUNK_SIZE = 50; // Keeps IN (...) + 2 time bounds safely under D1 100 bind param limit
@@ -589,6 +591,7 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
     );
 
     await env.DB.batch(rollupStmts);
+    invalidateAllHistoryCache();
     hourlyRolledUp = true;
   }
 
@@ -713,21 +716,14 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
       }
     }
 
-    // Prune expired single-use enrollment tokens & abandoned Passkey challenges left in kv_meta
-    const [enrollRows, pkChalRows] = await Promise.all([
-      env.DB.prepare("SELECT key, value FROM kv_meta WHERE key >= 'enroll:' AND key < 'enroll;'").all<{
-        key: string;
-        value: string;
-      }>(),
-      env.DB.prepare(
-        "SELECT key, value FROM kv_meta WHERE key >= 'pkchal:' AND key < 'pkchal;' LIMIT 200"
-      ).all<{
-        key: string;
-        value: string;
-      }>(),
-    ]);
-    const expiredMetaStmts: D1PreparedStatement[] = [];
-    for (const row of [...enrollRows.results, ...pkChalRows.results]) {
+    // Prune expired single-use enrollment tokens & ALL abandoned Passkey challenges in kv_meta
+    const enrollRows = await env.DB.prepare(
+      "SELECT key, value FROM kv_meta WHERE key >= 'enroll:' AND key < 'enroll;'"
+    ).all<{ key: string; value: string }>();
+    const expiredMetaStmts: D1PreparedStatement[] = [
+      buildPruneExpiredPasskeyChallengesStmt(env, nowSec),
+    ];
+    for (const row of enrollRows.results) {
       try {
         const rec = JSON.parse(row.value) as { expires_at?: number };
         if (!rec.expires_at || rec.expires_at <= nowSec) {

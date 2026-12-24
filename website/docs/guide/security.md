@@ -29,9 +29,9 @@ QuietPulse 专为私有及对网络指纹高度敏感的 Linux VPS 机群打造�
 ### ⑥ 边缘鉴权、包体上限与配额隔离
 - **生产 Fail-Closed**：公网域名下若未设置 `ADMIN_PASSWORD` Secret，登录接口直接返回 `HTTP 503`。
 - **零未鉴权 D1 消耗**：未携带合法 HMAC-SHA256 签名 `HttpOnly; SameSite=Strict` Cookie 的 `/api/*` 请求在触达 D1 前即返回 `HTTP 401`。
-- **内存态防爆破与挑战限流**：口令登录失败限流与 Passkey 登录挑战签发限流均运行于 Worker Isolate 内存（支持 `IPv4:port`、`[IPv6]:port` 与 IPv6 `/64` 归一化），零 D1 写放大。
-- **原生 WebAuthn / Passkey 硬件免密解锁**：基于 Cloudflare Web Crypto API 零依赖实现 ES256 (P-256) 与 Ed25519 公钥校验，注册/登录挑战经 D1 `DELETE ... RETURNING` 原子一次性消费，支持 `signCount` 克隆检测并强制同源 `Origin` 校验。
-- **严格包体上限与 CSRF 防护**：所有上报、接入、管理与备份导入接口均强制 `readBoundedJson`（`32 KiB`–`256 KiB`，超限返回 `413`）；写操作强制校验同源 `Origin` 与 `Sec-Fetch-Site`；前端静态资源携带严格 `script-src 'self'` CSP 与 `X-Frame-Options: DENY`。
+- **内存态防爆破与全局挑战上限**：口令登录失败限流、敏感操作二次口令限流（独立桶隔离）与 Passkey 登录挑战签发限流均运行于 Worker Isolate 内存（支持 `IPv4:port`、`[IPv6]:port` 与 IPv6 `/64` 归一化），并叠加 D1 原子全局活跃挑战上限（`login <= 100` / `register <= 16`），防止分布式刷库耗尽 D1 额度。
+- **原生 WebAuthn / Passkey 硬件免密解锁**：基于 Cloudflare Web Crypto API 零依赖实现 ES256 (P-256) 与 Ed25519 公钥校验，注册/登录挑战经 D1 `DELETE ... RETURNING` 原子一次性消费，支持 `signCount` 克隆检测、强制同源 `Origin` 校验、绑定/移除 Passkey 时二次校验当前管理员口令，并通过 WebAuthn Signal API 同步系统密码管理器。
+- **流式包体上限与 CSRF 防护**：所有上报、接入、管理与备份导入接口均强制流式 `readBoundedJson`（`16 KiB`–`256 KiB`，边读边计数超限立即中断流并返回 `413`）；写操作强制校验同源 `Origin` 与 `Sec-Fetch-Site`；前端静态资源携带严格 `script-src 'self'` CSP 与 `X-Frame-Options: DENY`。
 - **隐私优先的版本检查（只读、零越权）**：面板「设置 → 系统」中的「检查更新」与默认关闭的周报版本提醒仅通过 Cloudflare Worker 边缘匿名访问 GitHub Releases 稳定版接口（不携带域名/节点数、不放宽浏览器 `connect-src 'self'`、10 分钟 Isolate 内存缓存零 D1 消耗、绝不自动执行升级），并支持通过 `UPDATE_CHECK_ENABLED=false` 彻底关闭。
 
 ---

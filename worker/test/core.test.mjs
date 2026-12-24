@@ -30,6 +30,7 @@ await build({
   ],
   outdir: tmp,
   bundle: true,
+  splitting: true,
   format: "esm",
   platform: "node",
   target: ["node22"],
@@ -77,6 +78,9 @@ function createTestD1(queryLog = null) {
       _sql: sql,
       _params: params,
       bind(...args) {
+        if (args.length > 100) {
+          throw new Error(`D1_ERROR: too many SQL variables (${args.length} > 100)`);
+        }
         return makeStatement(sql, args);
       },
       async first(col) {
@@ -115,7 +119,8 @@ function createTestD1(queryLog = null) {
       db.exec("BEGIN");
       try {
         for (const s of stmts) {
-          if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(s._sql)) {
+          const stripped = s._sql.replace(/^\s*(?:--[^\n]*\n|\/\*[\s\S]*?\*\/\s*)*/g, "");
+          if (/^\s*(SELECT|WITH|PRAGMA)\b/i.test(stripped) || /\bRETURNING\b/i.test(stripped)) {
             out.push(await s.all());
           } else {
             out.push(await s.run());
@@ -4346,6 +4351,522 @@ test("Tier 1 polish: 7d hourly+live history & Isolate cache, readJsonObject 413 
   assert.equal(pkListJson.ok, true);
   assert.equal(pkListJson.rp_id, "pulse.example.com");
   assert.ok(/^[A-Za-z0-9_-]+$/.test(pkListJson.user_id) && pkListJson.user_id.length % 4 !== 1);
+});
+
+test("Red-team review fixes: atomic pkchal cap >200 expired rows, POST passkey delete + isolated rate limit, 7d fresh/backfill/top-of-hour watermark, and stream UTF-8 boundaries", async () => {
+  auth.resetLoginRateLimiterForTest();
+  api.resetHistoryCacheForTest();
+  updates.resetUpdateCheckCache();
+
+  const queryLog = [];
+  const db = createTestD1(queryLog);
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: "RedTeamPassword!2026",
+    SESSION_SECRET: "redteam-session-secret-0123456789abcdef0123456789",
+    ALERT_EMAIL_PROVIDER: "console",
+  };
+
+  // 1. Atomic Passkey challenge cap: 220 expired rows + 100 active login rows MUST NOT bypass 100 cap
+  const pkNow = Math.floor(Date.now() / 1000);
+  await db
+    .prepare("INSERT OR REPLACE INTO kv_meta (key, value, updated_at) VALUES ('auth_passkeys', ?, ?)")
+    .bind(
+      JSON.stringify([
+        {
+          id: "dGVzdC1jcmVkLWRlbGV0ZS0wMQ",
+          public_key: "dummy",
+          alg: -7,
+          sign_count: 0,
+          label: "YubiKey RedTeam",
+          created_at: pkNow,
+          last_used_at: pkNow,
+        },
+      ]),
+      pkNow
+    )
+    .run();
+
+  const mixedStmts = [];
+  for (let i = 0; i < 220; i++) {
+    mixedStmts.push(
+      db
+        .prepare("INSERT INTO kv_meta (key, value, updated_at) VALUES (?, ?, ?)")
+        .bind(
+          `pkchal:0000exp${String(i).padStart(4, "0")}`,
+          JSON.stringify({
+            challenge: `exp-${i}`,
+            rp_id: "pulse.example.com",
+            origin: "https://pulse.example.com",
+            purpose: "login",
+            expires_at: pkNow - 30,
+          }),
+          pkNow - 240
+        )
+    );
+  }
+  for (let i = 0; i < passkey.MAX_ACTIVE_LOGIN_CHALLENGES; i++) {
+    mixedStmts.push(
+      db
+        .prepare("INSERT INTO kv_meta (key, value, updated_at) VALUES (?, ?, ?)")
+        .bind(
+          `pkchal:ffffact${String(i).padStart(4, "0")}`,
+          JSON.stringify({
+            challenge: `act-${i}`,
+            rp_id: "pulse.example.com",
+            origin: "https://pulse.example.com",
+            purpose: "login",
+            expires_at: pkNow + 180,
+          }),
+          pkNow
+        )
+    );
+  }
+  await db.batch(mixedStmts);
+
+  const blockedCap = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkey/login-options", {
+      method: "POST",
+      headers: {
+        "CF-Connecting-IP": "198.51.100.77",
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    }),
+    env
+  );
+  assert.equal(blockedCap.status, 429);
+  // All 220 expired rows must have been atomically purged in ONE pass, leaving only the 100 active rows
+  const remainingChalCnt = await db
+    .prepare("SELECT COUNT(*) AS c FROM kv_meta WHERE key >= 'pkchal:' AND key < 'pkchal;'")
+    .first("c");
+  assert.equal(remainingChalCnt, passkey.MAX_ACTIVE_LOGIN_CHALLENGES);
+
+  // Admin registration remains isolated and unstarved even when login cap is saturated
+  const regOptAllowed = await passkey.createRegistrationOptions(
+    new Request("https://pulse.example.com/api/v1/auth/passkeys/register-options", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com" },
+    }),
+    env,
+    "Admin Key"
+  );
+  assert.equal(regOptAllowed.ok, true);
+
+  // 2. POST /api/v1/auth/passkeys/:id/delete + INVALID_PASSWORD code + isolated rate limiter + audit event + localhost dev fallback
+  const { cookie } = await auth.createSessionCookie(env, true);
+  const sessionCookie = cookie.split(";")[0];
+
+  // Expired/missing session returns 401 WITHOUT code="INVALID_PASSWORD"
+  const unauthDel = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkeys/dGVzdC1jcmVkLWRlbGV0ZS0wMQ/delete", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: JSON.stringify({ current_password: env.ADMIN_PASSWORD }),
+    }),
+    env
+  );
+  assert.equal(unauthDel.status, 401);
+  const unauthDelJson = await unauthDel.json();
+  assert.equal(unauthDelJson.code, undefined);
+
+  // 5 wrong confirmation passwords lock sensitive actions on that IP WITHOUT locking normal /api/v1/auth/login
+  const sharedIp = "198.51.100.88";
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const wrongResp = await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/auth/passkeys/dGVzdC1jcmVkLWRlbGV0ZS0wMQ/delete", {
+        method: "POST",
+        headers: {
+          "CF-Connecting-IP": sharedIp,
+          Cookie: sessionCookie,
+          Origin: "https://pulse.example.com",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ current_password: "wrong-password" }),
+      }),
+      env
+    );
+    if (attempt < 4) {
+      assert.equal(wrongResp.status, 401);
+      const wj = await wrongResp.json();
+      assert.equal(wj.code, "INVALID_PASSWORD");
+    } else {
+      assert.equal(wrongResp.status, 429);
+    }
+  }
+
+  // Normal password login from the SAME IP MUST NOT be locked by sensitive-action failures
+  const normalLoginResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/login", {
+      method: "POST",
+      headers: {
+        "CF-Connecting-IP": sharedIp,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ password: env.ADMIN_PASSWORD }),
+    }),
+    env
+  );
+  assert.equal(normalLoginResp.status, 200);
+
+  // Valid POST /delete from clean IP removes Passkey and writes security audit event
+  const okPostDel = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/passkeys/dGVzdC1jcmVkLWRlbGV0ZS0wMQ/delete", {
+      method: "POST",
+      headers: {
+        "CF-Connecting-IP": "198.51.100.89",
+        Cookie: sessionCookie,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ current_password: env.ADMIN_PASSWORD }),
+    }),
+    env
+  );
+  assert.equal(okPostDel.status, 200);
+  const okPostDelJson = await okPostDel.json();
+  assert.equal(okPostDelJson.deleted, true);
+  assert.equal(okPostDelJson.passkeys.length, 0);
+  const delAuditEvent = await db
+    .prepare("SELECT title, detail FROM events WHERE title LIKE '%移除 WebAuthn Passkey%' ORDER BY id DESC LIMIT 1")
+    .first();
+  assert.ok(delAuditEvent && delAuditEvent.detail.includes("YubiKey RedTeam"));
+
+  // Localhost dev fallback works when ADMIN_PASSWORD is unset
+  const devEnv = { DB: db, ALERT_EMAIL_PROVIDER: "console" };
+  const devCookie = (await auth.createSessionCookie(devEnv, false, true)).cookie.split(";")[0];
+  const devRegResp = await workerEntry.fetch(
+    new Request("http://localhost:8788/api/v1/auth/passkeys/register-options", {
+      method: "POST",
+      headers: {
+        "CF-Connecting-IP": "127.0.0.1",
+        Cookie: devCookie,
+        Origin: "http://localhost:8788",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ label: "Local Dev", current_password: "quietpulse-dev-admin" }),
+    }),
+    devEnv
+  );
+  assert.equal(devRegResp.status, 200);
+
+  // 3. 7d history dynamic watermark: fresh deploy (empty metrics_hourly), top-of-hour gap, and cross-hour backfill
+  const nodeCreated = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({ name: "Watermark-Node", region_code: "CN", is_domestic: true }),
+      }),
+      env
+    )
+  ).json();
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const curHour = Math.floor(nowSec / 3600) * 3600;
+
+  // 3a. Fresh deploy (0 rows in metrics_hourly, 4 hours in metrics_raw) -> 7d MUST show all 4 hours!
+  for (const offset of [-3 * 3600 + 60, -2 * 3600 + 60, -3600 + 60, 60]) {
+    await db
+      .prepare(
+        `INSERT INTO metrics_raw (server_id, ts, cpu_pct, load_1, mem_pct, swap_pct, disk_pct, rx_rate_bps, tx_rate_bps, rx_delta_bytes, tx_delta_bytes)
+         VALUES (?, ?, 22.0, 0.3, 40.0, 0, 30.0, 1000, 2000, 5000, 6000)`
+      )
+      .bind(nodeCreated.id, curHour + offset)
+      .run();
+  }
+  api.resetHistoryCacheForTest();
+  const fresh7d = await (
+    await api.handleServerHistory(
+      nodeCreated.id,
+      new URL(`https://pulse.example.com/api/v1/servers/${nodeCreated.id}/history?range=7d`),
+      env
+    )
+  ).json();
+  assert.equal(fresh7d.points.length, 4);
+
+  // 3b. Top-of-hour Cron race: metrics_hourly has H-2, missing H-1; metrics_raw has H-1 and H -> 7d returns H-2, H-1, H with ZERO gap/overlap
+  await db.prepare("DELETE FROM metrics_raw WHERE server_id = ?").bind(nodeCreated.id).run();
+  await db
+    .prepare(
+      `INSERT INTO metrics_hourly (server_id, hour_ts, samples, cpu_avg, cpu_max, mem_avg, mem_max, disk_max, rx_rate_max, tx_rate_max, rx_bytes, tx_bytes)
+       VALUES (?, ?, 60, 15.0, 25.0, 35.0, 40.0, 30.0, 1000, 1000, 10000, 10000)`
+    )
+    .bind(nodeCreated.id, curHour - 2 * 3600)
+    .run();
+  for (const offset of [-3600 + 120, 120]) {
+    await db
+      .prepare(
+        `INSERT INTO metrics_raw (server_id, ts, cpu_pct, load_1, mem_pct, swap_pct, disk_pct, rx_rate_bps, tx_rate_bps, rx_delta_bytes, tx_delta_bytes)
+         VALUES (?, ?, 30.0, 0.5, 45.0, 0, 31.0, 2000, 2000, 8000, 8000)`
+      )
+      .bind(nodeCreated.id, curHour + offset)
+      .run();
+  }
+  // ?nocache=1 forces fresh D1 read (MISS)
+  const raceResp = await api.handleServerHistory(
+    nodeCreated.id,
+    new URL(`https://pulse.example.com/api/v1/servers/${nodeCreated.id}/history?range=7d&nocache=1`),
+    env
+  );
+  assert.equal(raceResp.headers.get("X-History-Cache"), "MISS");
+  const race7d = await raceResp.json();
+  assert.deepEqual(
+    race7d.points.map((p) => p.bucket_ts),
+    [curHour - 2 * 3600, curHour - 3600, curHour]
+  );
+
+  // 3c. Cross-hour offline backfill via handleAgentReport immediately updates metrics_hourly AND invalidates history cache
+  const backfillNode = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({ name: "Backfill-7d-Node", region_code: "CN", is_domestic: true }),
+      }),
+      env
+    )
+  ).json();
+  // Seed an older completed hourly bucket so maxHourly = curHour - 3600 (simulating post-HH:00 rollup)
+  await db
+    .prepare(
+      `INSERT INTO metrics_hourly (server_id, hour_ts, samples, cpu_avg, cpu_max, mem_avg, mem_max, disk_max, rx_rate_max, tx_rate_max, rx_bytes, tx_bytes)
+       VALUES (?, ?, 1, 10.0, 10.0, 20.0, 20.0, 25.0, 500, 500, 1000, 1000)`
+    )
+    .bind(backfillNode.id, curHour - 3600)
+    .run();
+  // Prime cache before backfill
+  const preBackfill = await api.handleServerHistory(
+    backfillNode.id,
+    new URL(`https://pulse.example.com/api/v1/servers/${backfillNode.id}/history?range=7d`),
+    env
+  );
+  assert.equal((await preBackfill.json()).points.length, 1);
+
+  // Agent replays 2.5h outage across H-3, H-2, and current hour H
+  const reportResp = await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${backfillNode.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        samples: [
+          {
+            ts: curHour - 3 * 3600 + 300,
+            boot_id: "boot-bf-1",
+            uptime_sec: 1000,
+            cpu_pct: 41.0,
+            load_1: 0.4,
+            mem_used_bytes: 512 * 1024 * 1024,
+            mem_total_bytes: 1024 * 1024 * 1024,
+            disk_used_bytes: 5 * 1024 ** 3,
+            disk_total_bytes: 20 * 1024 ** 3,
+            rx_total_bytes: 100_000,
+            tx_total_bytes: 100_000,
+            nic: "eth0",
+          },
+          {
+            ts: curHour - 2 * 3600 + 300,
+            boot_id: "boot-bf-1",
+            uptime_sec: 4600,
+            cpu_pct: 42.0,
+            load_1: 0.5,
+            mem_used_bytes: 512 * 1024 * 1024,
+            mem_total_bytes: 1024 * 1024 * 1024,
+            disk_used_bytes: 5 * 1024 ** 3,
+            disk_total_bytes: 20 * 1024 ** 3,
+            rx_total_bytes: 200_000,
+            tx_total_bytes: 200_000,
+            nic: "eth0",
+          },
+          {
+            ts: nowSec - 10,
+            boot_id: "boot-bf-1",
+            uptime_sec: 12000,
+            cpu_pct: 43.0,
+            load_1: 0.6,
+            mem_used_bytes: 512 * 1024 * 1024,
+            mem_total_bytes: 1024 * 1024 * 1024,
+            disk_used_bytes: 5 * 1024 ** 3,
+            disk_total_bytes: 20 * 1024 ** 3,
+            rx_total_bytes: 300_000,
+            tx_total_bytes: 300_000,
+            nic: "eth0",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  assert.equal(reportResp.status, 200);
+
+  // Immediately visible in 7d (cache invalidated -> MISS, all 4 hourly buckets present!)
+  const postBackfillResp = await api.handleServerHistory(
+    backfillNode.id,
+    new URL(`https://pulse.example.com/api/v1/servers/${backfillNode.id}/history?range=7d`),
+    env
+  );
+  assert.equal(postBackfillResp.headers.get("X-History-Cache"), "MISS");
+  const postBackfill = await postBackfillResp.json();
+  assert.deepEqual(
+    postBackfill.points.map((p) => p.bucket_ts),
+    [curHour - 3 * 3600, curHour - 2 * 3600, curHour - 3600, curHour]
+  );
+
+  // 4. Streaming & UTF-8 boundary tests
+  // 4a. Exact maxBytes accepted, maxBytes + 1 rejected, forged small/negative/NaN Content-Length rejected
+  const exactJson = JSON.stringify({ k: "a".repeat(24) }); // 32 bytes
+  assert.equal(new TextEncoder().encode(exactJson).byteLength, 32);
+  const exactOk = await auth.readBoundedJson(
+    new Request("https://pulse.example.com/test", { method: "POST", body: exactJson }),
+    32
+  );
+  assert.equal(exactOk.ok, true);
+  const oneOver = await auth.readBoundedJson(
+    new Request("https://pulse.example.com/test", {
+      method: "POST",
+      headers: { "Content-Length": "-5" },
+      body: exactJson,
+    }),
+    31
+  );
+  assert.equal(oneOver.ok, false);
+  assert.equal(oneOver.status, 413);
+
+  // reader.cancel() throwing during oversized stream still cleanly returns 413
+  const throwingCancelStream = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(64).fill(0x61));
+    },
+    cancel() {
+      throw new Error("simulated cancel error");
+    },
+  });
+  const cancelErrRes = await auth.readBoundedJson(
+    new Request("https://pulse.example.com/test", {
+      method: "POST",
+      headers: { "Content-Length": "10" },
+      body: throwingCancelStream,
+      duplex: "half",
+    }),
+    32
+  );
+  assert.equal(cancelErrRes.ok, false);
+  assert.equal(cancelErrRes.status, 413);
+
+  // 4b. readBoundedPrefixText cutting mid-3-byte Chinese UTF-8 char produces ZERO U+FFFD & <= maxBytes
+  const padBytes = new Uint8Array(63).fill(0x20);
+  const zhBytes = new TextEncoder().encode("静默"); // 6 bytes
+  const cutPayload = new Uint8Array(padBytes.length + zhBytes.length);
+  cutPayload.set(padBytes, 0);
+  cutPayload.set(zhBytes, padBytes.length);
+  const cutText = await updates.readBoundedPrefixText(
+    new Response(
+      new ReadableStream({
+        start(c) {
+          c.enqueue(cutPayload);
+          c.close();
+        },
+      })
+    ),
+    64
+  );
+  assert.equal(cutText.includes("\uFFFD"), false);
+  assert.ok(new TextEncoder().encode(cutText).byteLength <= 64);
+
+  // 4c. checkUpstreamRelease cancels unread 302 headResp.body cleanly
+  let headBodyCancelled = false;
+  const headStream = new ReadableStream({
+    start(c) {
+      c.enqueue(new TextEncoder().encode("<html>redirect</html>"));
+    },
+    cancel() {
+      headBodyCancelled = true;
+    },
+  });
+  const updRes = await updates.checkUpstreamRelease(env, {
+    force: true,
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/releases/latest")) {
+        return new Response(headStream, {
+          status: 302,
+          headers: { Location: "https://github.com/yfladgit/QuietPulse/releases/tag/v1.4.3" },
+        });
+      }
+      return new Response("<feed></feed>", { status: 200 });
+    },
+  });
+  assert.equal(updRes.ok, true);
+  assert.equal(headBodyCancelled, true);
+
+  // 4d. Test D1 adapter enforces Cloudflare D1's 100 bind-parameter limit & supports batch(RETURNING)
+  assert.throws(() => {
+    db.prepare("SELECT 1").bind(...Array.from({ length: 101 }, (_, i) => i));
+  }, /too many SQL variables/i);
+  await db
+    .prepare("INSERT OR REPLACE INTO kv_meta (key, value, updated_at) VALUES ('ret_test', 'ok', 1)")
+    .run();
+  const [retRes] = await db.batch([
+    db.prepare("DELETE FROM kv_meta WHERE key = 'ret_test' RETURNING value"),
+  ]);
+  assert.equal(retRes.results.length, 1);
+  assert.equal(retRes.results[0].value, "ok");
+
+  // 4e. EXPLAIN QUERY PLAN verifies zero table SCAN on new atomic pkchal & dynamic watermark history SQL
+  const wmPlan = db.raw
+    .prepare(
+      `EXPLAIN QUERY PLAN
+       WITH wm AS (
+         SELECT COALESCE(MIN(2000, (SELECT MAX(hour_ts) + 3600 FROM metrics_hourly WHERE server_id = 's1' AND hour_ts >= 1000 AND hour_ts < 2000)), 1000) AS split_ts
+       )
+       SELECT hour_ts FROM metrics_hourly WHERE server_id = 's1' AND hour_ts >= 1000 AND hour_ts < (SELECT split_ts FROM wm)
+       UNION ALL
+       SELECT (ts / 3600) * 3600 AS hour_ts FROM metrics_raw WHERE server_id = 's1' AND ts >= (SELECT split_ts FROM wm) GROUP BY (ts / 3600) * 3600`
+    )
+    .all();
+  assert.ok(wmPlan.some((r) => r.detail.includes("SEARCH metrics_hourly USING PRIMARY KEY")));
+  assert.ok(wmPlan.some((r) => r.detail.includes("SEARCH metrics_raw USING PRIMARY KEY")));
+  assert.ok(!wmPlan.some((r) => /^SCAN metrics_(hourly|raw)\b/.test(r.detail)));
+
+  const pkDelPlan = db.raw
+    .prepare(
+      "EXPLAIN QUERY PLAN DELETE FROM kv_meta WHERE key >= 'pkchal:' AND key < 'pkchal;' AND updated_at <= 1000"
+    )
+    .all();
+  assert.ok(pkDelPlan.some((r) => r.detail.includes("SEARCH kv_meta USING INDEX sqlite_autoindex_kv_meta_1")));
+
+  // 4f. History Isolate cache respects 128-entry cap & overwrites existing keys cleanly without unbounded growth
+  api.resetHistoryCacheForTest();
+  for (let i = 0; i < 135; i++) {
+    const sid = `cap-node-${i}`;
+    await api.handleServerHistory(
+      sid,
+      new URL(`https://pulse.example.com/api/v1/servers/${sid}/history?range=7d`),
+      env
+    );
+  }
+  // Oldest evicted (MISS), newest still cached (HIT)
+  const oldestEvicted = await api.handleServerHistory(
+    "cap-node-0",
+    new URL("https://pulse.example.com/api/v1/servers/cap-node-0/history?range=7d"),
+    env
+  );
+  assert.equal(oldestEvicted.headers.get("X-History-Cache"), "MISS");
+  const newestStillHit = await api.handleServerHistory(
+    "cap-node-134",
+    new URL("https://pulse.example.com/api/v1/servers/cap-node-134/history?range=7d"),
+    {
+      ...env,
+      DB: {
+        prepare() {
+          throw new Error("Expected HIT for newest cached server");
+        },
+      },
+    }
+  );
+  assert.equal(newestStillHit.headers.get("X-History-Cache"), "HIT");
 });
 
 

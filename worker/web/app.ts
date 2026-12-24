@@ -1049,7 +1049,7 @@ function renderChartLoadError(message: string): void {
   $("chart-net-readout").textContent = message;
 }
 
-async function loadDetailHistory(): Promise<void> {
+async function loadDetailHistory(nocache = false): Promise<void> {
   const reqSeq = ++historyReqSeq;
   if (historyAbortCtrl) {
     historyAbortCtrl.abort();
@@ -1061,8 +1061,9 @@ async function loadDetailHistory(): Promise<void> {
   $("chart-net-box").innerHTML = `<div class="qp-muted-xs">${tr("加载中…", "Loading…")}</div>`;
 
   try {
+    const qs = nocache ? `range=${detailRange}&nocache=1` : `range=${detailRange}`;
     const resp = await fetch(
-      `/api/v1/servers/${encodeURIComponent(detailServerId)}/history?range=${detailRange}`,
+      `/api/v1/servers/${encodeURIComponent(detailServerId)}/history?${qs}`,
       { signal: ctrl.signal }
     );
     if (reqSeq !== historyReqSeq) return;
@@ -1397,6 +1398,15 @@ function renderPasskeysList(): void {
     .join("");
 }
 
+function setPasskeyPasswordInvalid(input: HTMLInputElement, invalid: boolean): void {
+  input.setAttribute("aria-invalid", invalid ? "true" : "false");
+  if (invalid) {
+    input.setAttribute("aria-describedby", "passkey-msg");
+  } else {
+    input.removeAttribute("aria-describedby");
+  }
+}
+
 function isValidUnpaddedBase64Url(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -1411,6 +1421,7 @@ async function syncAcceptedPasskeys(
   userId: string | undefined,
   list: PasskeyPublicItem[]
 ): Promise<void> {
+  if (isDemoMode() || !window.isSecureContext) return;
   const pkc = window.PublicKeyCredential as unknown as
     | {
         signalAllAcceptedCredentials?: (opts: {
@@ -2587,6 +2598,7 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   freshPlainTokens.clear();
   freshEnrollToken = null;
   pendingEnrollTokens = [];
+  passkeysCache = [];
   serversCache = [];
   cachedBindings = null;
   scriptServerId = "";
@@ -2602,6 +2614,7 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   $("enroll-cmd-box").hidden = true;
   $("enroll-pending-wrap").hidden = true;
   $("enroll-pending-list").innerHTML = "";
+  $("passkeys-list").innerHTML = "";
   $("cards-grid").innerHTML = "";
   $("finops-strip").innerHTML = "";
   $("finops-strip").hidden = true;
@@ -2609,6 +2622,8 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   $("manage-nodes-list").innerHTML = "";
   $("events-tbody").innerHTML = "";
   [
+    "passkey-password-input",
+    "passkey-label-input",
     "cfg-wecom-url",
     "cfg-tg-token",
     "cfg-bark-url",
@@ -2625,6 +2640,7 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   ].forEach((id) => {
     ($(id) as HTMLInputElement).value = "";
   });
+  setPasskeyPasswordInvalid($("passkey-password-input") as HTMLInputElement, false);
   [
     "cfg-wecom-url",
     "cfg-tg-token",
@@ -2637,6 +2653,7 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
     "cfg-ntfy-url",
     "cfg-ntfy-token",
   ].forEach(resetSecretVisibility);
+  setPasskeyMsg("", "ok");
   setNotifyMsg("", "ok");
   setBackupMsg("", "ok");
 
@@ -2953,7 +2970,7 @@ function wireDelegatedContainers(): void {
       return;
     }
     if (target.closest("[data-retry-history]")) {
-      void loadDetailHistory();
+      void loadDetailHistory(true);
       return;
     }
     const upgradeBtn = target.closest<HTMLElement>("[data-copy-upgrade]");
@@ -2965,7 +2982,7 @@ function wireDelegatedContainers(): void {
   // Passkeys list delete button delegation (requires current admin password confirmation in production)
   const pkPwdInput = $("passkey-password-input") as HTMLInputElement;
   pkPwdInput.addEventListener("input", () => {
-    pkPwdInput.removeAttribute("aria-invalid");
+    setPasskeyPasswordInvalid(pkPwdInput, false);
   });
 
   $("passkeys-list").addEventListener("click", async (e) => {
@@ -2975,7 +2992,7 @@ function wireDelegatedContainers(): void {
     if (!credId) return;
     const currentPassword = pkPwdInput.value;
     if (!isDemoMode() && !currentPassword) {
-      pkPwdInput.setAttribute("aria-invalid", "true");
+      setPasskeyPasswordInvalid(pkPwdInput, true);
       setPasskeyMsg(
         tr("请先在上方输入当前管理员口令，再点击移除 Passkey", "Enter your current admin password above before removing a Passkey"),
         "warn"
@@ -2988,29 +3005,39 @@ function wireDelegatedContainers(): void {
     }
     btn.disabled = true;
     try {
-      const resp = await fetch(`/api/v1/auth/passkeys/${encodeURIComponent(credId)}`, {
-        method: "DELETE",
+      const resp = await fetch(`/api/v1/auth/passkeys/${encodeURIComponent(credId)}/delete`, {
+        method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ current_password: currentPassword }),
       });
       const data = (await resp.json().catch(() => ({ ok: false }))) as {
         ok?: boolean;
+        code?: string;
         rp_id?: string;
         user_id?: string;
         passkeys?: PasskeyPublicItem[];
         error?: string;
       };
+      if (resp.status === 401 && data.code !== "INVALID_PASSWORD") {
+        showAuthScreen();
+        return;
+      }
       if (resp.ok && data.ok) {
         pkPwdInput.value = "";
-        pkPwdInput.removeAttribute("aria-invalid");
+        setPasskeyPasswordInvalid(pkPwdInput, false);
         setPasskeyMsg(tr("✓ 已移除 Passkey", "✓ Passkey removed"), "ok");
         passkeysCache = data.passkeys || [];
+        try {
+          if (passkeysCache.length > 0) localStorage.setItem(PASSKEY_HINT_STORAGE_KEY, "1");
+          else localStorage.removeItem(PASSKEY_HINT_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
         renderPasskeysList();
         void syncAcceptedPasskeys(data.rp_id, data.user_id, passkeysCache);
-        await loadAndRenderPasskeys();
       } else {
-        if (resp.status === 401) {
-          pkPwdInput.setAttribute("aria-invalid", "true");
+        if (resp.status === 401 && data.code === "INVALID_PASSWORD") {
+          setPasskeyPasswordInvalid(pkPwdInput, true);
           pkPwdInput.focus();
         }
         setPasskeyMsg(`⚠ ${data.error || tr("移除 Passkey 失败", "Failed to remove Passkey")}`, "error");
@@ -4251,13 +4278,14 @@ async function bootstrap(): Promise<void> {
   });
 
   // Register new WebAuthn Passkey in System & Security subtab
-  $("btn-register-passkey").addEventListener("click", async () => {
+  $("passkey-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
     const btn = $("btn-register-passkey") as HTMLButtonElement;
     if (btn.disabled || !isWebAuthnSupported()) return;
     const pwdInput = $("passkey-password-input") as HTMLInputElement;
     const currentPassword = pwdInput.value;
     if (!isDemoMode() && !currentPassword) {
-      pwdInput.setAttribute("aria-invalid", "true");
+      setPasskeyPasswordInvalid(pwdInput, true);
       setPasskeyMsg(
         tr("请先输入当前管理员口令再绑定新 Passkey", "Enter your current admin password before adding a Passkey"),
         "warn"
@@ -4276,6 +4304,7 @@ async function bootstrap(): Promise<void> {
       });
       const optData = (await optResp.json().catch(() => ({ ok: false }))) as {
         ok: boolean;
+        code?: string;
         challenge_id?: string;
         options?: {
           challenge: string;
@@ -4289,9 +4318,13 @@ async function bootstrap(): Promise<void> {
         };
         error?: string;
       };
+      if (optResp.status === 401 && optData.code !== "INVALID_PASSWORD") {
+        showAuthScreen();
+        return;
+      }
       if (!optResp.ok || !optData.ok || !optData.options || !optData.challenge_id) {
-        if (optResp.status === 401) {
-          pwdInput.setAttribute("aria-invalid", "true");
+        if (optResp.status === 401 && optData.code === "INVALID_PASSWORD") {
+          setPasskeyPasswordInvalid(pwdInput, true);
           pwdInput.focus();
         }
         setPasskeyMsg(`⚠ ${optData.error || tr("获取注册挑战失败", "Failed to start registration")}`, "error");
@@ -4333,6 +4366,10 @@ async function bootstrap(): Promise<void> {
           label,
         }),
       });
+      if (verifyResp.status === 401) {
+        showAuthScreen();
+        return;
+      }
       const verifyData = (await verifyResp.json().catch(() => ({ ok: false }))) as {
         ok: boolean;
         rp_id?: string;
@@ -4346,7 +4383,7 @@ async function bootstrap(): Promise<void> {
       }
       ($("passkey-label-input") as HTMLInputElement).value = "";
       pwdInput.value = "";
-      pwdInput.removeAttribute("aria-invalid");
+      setPasskeyPasswordInvalid(pwdInput, false);
       passkeysCache = verifyData.passkeys || [];
       try {
         localStorage.setItem(PASSKEY_HINT_STORAGE_KEY, "1");
@@ -4519,7 +4556,8 @@ async function bootstrap(): Promise<void> {
       e.persisted &&
       !$("app-shell").hidden &&
       !autoRefreshPaused &&
-      !isRefreshingOverview
+      !isRefreshingOverview &&
+      Date.now() - lastOverviewFetchedAtMs >= 5_000
     ) {
       void refreshOverview();
     }

@@ -803,20 +803,20 @@
     let granularity = "5m (自 1m 原始表实时聚合)";
 
     if (range === "7d") {
-      stepSec = 1800;
-      count = 336;
-      source = "metrics_raw";
-      granularity = "30m (自 7 天 1m 明细聚合)";
+      stepSec = 3600;
+      count = 168;
+      source = "metrics_hourly+live";
+      granularity = "1h (小时归档 + 实时分钟尾段)";
     } else if (range === "30d") {
-      stepSec = 7200;
-      count = 360;
-      source = "metrics_hourly";
-      granularity = "2h (自小时归档表)";
+      stepSec = 3600;
+      count = 720;
+      source = "metrics_hourly+live";
+      granularity = "1h (小时归档 + 实时分钟尾段)";
     } else if (range === "90d") {
       stepSec = 21600;
       count = 360;
-      source = "metrics_hourly";
-      granularity = "6h (自 90 天小时归档表)";
+      source = "metrics_hourly+live";
+      granularity = "6h (小时归档 + 实时分钟尾段加权)";
     }
 
     const endTs = Math.floor(tNow / stepSec) * stepSec;
@@ -916,8 +916,14 @@
     }
 
     if (path === "/api/v1/auth/passkey/login-options" && method === "POST") {
+      const en = isEnUiActive();
       return jsonResponse(
-        { ok: false, error: "演示模式可直接输入任意口令（如 demo）体验解锁；真实部署支持原生 WebAuthn 指纹/Face ID" },
+        {
+          ok: false,
+          error: en
+            ? "Demo mode requires no password — click Enter Simulated Dashboard. Real deployments support native WebAuthn Touch ID / Face ID."
+            : "演示模式无需输入口令即可直接进入；真实部署支持原生 WebAuthn 指纹 / Face ID 免密解锁",
+        },
         400
       );
     }
@@ -1191,16 +1197,23 @@
       return jsonResponse({ ok: true, passkeys: state.passkeys || [] });
     }
 
+    const delPkPostMatch = /^\/api\/v1\/auth\/passkeys\/([^/]+)\/delete$/.exec(path);
     const delPkMatch = /^\/api\/v1\/auth\/passkeys\/([^/]+)$/.exec(path);
-    if (delPkMatch && method === "DELETE") {
-      const id = decodeURIComponent(delPkMatch[1]);
+    if ((delPkPostMatch && method === "POST") || (delPkMatch && method === "DELETE")) {
+      const id = decodeURIComponent((delPkPostMatch || delPkMatch)[1]);
       state.passkeys = (state.passkeys || []).filter((p) => p.id !== id);
       return jsonResponse({ ok: true, deleted: true, passkeys: state.passkeys });
     }
 
     if (path === "/api/v1/auth/passkeys/register-options" && method === "POST") {
+      const en = isEnUiActive();
       return jsonResponse(
-        { ok: false, error: "静态演示环境不触发真实系统生物识别密钥写入；正式部署到 Cloudflare 后即可绑定 Touch ID / Windows Hello" },
+        {
+          ok: false,
+          error: en
+            ? "Static demo mode does not write real OS biometric keys; deploy to Cloudflare to bind Touch ID / Face ID / Windows Hello."
+            : "静态演示环境不触发真实系统生物识别密钥写入；正式部署到 Cloudflare 后即可绑定 Touch ID / Windows Hello",
+        },
         400
       );
     }
@@ -1687,6 +1700,11 @@
       authPwdInput.removeAttribute("required");
       const fieldWrap = authPwdInput.closest(".qp-field");
       if (fieldWrap) fieldWrap.setAttribute("hidden", "");
+    }
+    const pkPwdInput = document.getElementById("passkey-password-input");
+    if (pkPwdInput) {
+      const pkPwdWrap = pkPwdInput.closest(".qp-passkey-field");
+      if (pkPwdWrap) pkPwdWrap.setAttribute("hidden", "");
     }
     if (authPasskeyBtn) authPasskeyBtn.setAttribute("hidden", "");
     if (authCard && !authCard.querySelector(".qp-demo-auth-note")) {

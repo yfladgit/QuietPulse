@@ -36,8 +36,8 @@
    ├── 1 分钟 Cron (* * * * *) ──► 仅扫 servers 热表判离线 / 每小时归档 / 每日清理+续费提醒
    ├── Cloudflare D1 (quietpulse-db)
    │     ├── servers        (热快照表：在线状态、CPU/内存/Swap/磁盘、月流量、硬件规格)
-   │     ├── metrics_raw    (1m 原始采样，保留 8 天，支撑 24h/7d 图表)
-   │     ├── metrics_hourly (1h 聚合归档，保留 180 天，支撑 30d/90d 图表)
+   │     ├── metrics_raw    (1m 原始采样，保留 8 天，支撑 24h 图表与实时尾段/回溯重算)
+   │     ├── metrics_hourly (1h 聚合归档，保留 180 天，配合实时尾段支撑 7d/30d/90d 图表)
    │     ├── events         (告警与系统事件流，保留 365 天)
    │     └── kv_meta        (告警配置、Cron 游标、单次接入码 SHA-256 哈希)
    └── 告警推送 (notify.ts) ──► Cloudflare 原生 SEND_EMAIL / Resend / Brevo + 企业微信 Webhook / Telegram Bot 并行推送
@@ -71,7 +71,7 @@
 | `worker/scripts/build-web.mjs` | 使用 esbuild 将 `worker/web/*` 构建并复制到 `worker/public/`（含 PWA 图标生成） |
 | `worker/scripts/upgrade.mjs` | 一键跨平台版本升级助手（`pnpm run upgrade`：拉取 Tag、远程 D1 迁移、校验预编译二进制、全量测试并部署） |
 | `worker/public/releases/` | 同源托管的静态 Agent 二进制（Linux/FreeBSD × `amd64`/`arm64` 与 `SHA256SUMS.txt`，已被 `.gitignore` 忽略） |
-| `worker/test/core.test.mjs` | 36 项核心单测与 `node:sqlite` 集成测试（加载全部 7 份迁移 SQL，含 Passkey/更新检测/i18n/POSIX 脚本/DOM 完整性校验） |
+| `worker/test/core.test.mjs` | 39 项核心单测与 `node:sqlite` 集成测试（加载全部 7 份迁移 SQL，含 Passkey/流式限流/查询计划/更新检测/i18n/POSIX 脚本/DOM 完整性校验） |
 | `agent/cmd/qp-agent/main.go` | Go Agent 主程序（无 Keep-Alive 短连接、停机信号排空补采、多优选 IP 故障切换与 DNS 回退、120–180 点内存缓冲） |
 | `agent/internal/collector/collector.go` | Linux/FreeBSD 只读采集器（sysfs 虚拟网卡过滤、`CPU Steal %`、OOM Kill、双栈 TCP、多挂载点磁盘与硬件规格） |
 | `agent/deploy/qp-agent.service` | 参考 systemd 最小权限沙箱服务单元文件 |
@@ -286,7 +286,7 @@ QuietPulse 默认通过你的 Worker 同源托管 **4 平台静态二进制（`l
 
 #### 方式 0（最简推荐，免安装 Go）：一键拉取并校验官方预编译二进制
 
-- **全自动（推荐，同时完成构建、36 项单测与部署）**：
+- **全自动（推荐，同时完成构建、39 项单测与部署）**：
 ```powershell
 Set-Location "<PROJECT_DIR>\worker"
 pnpm run upgrade -- --skip-git
@@ -518,7 +518,7 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --uninstal
 
 > **防踩坑提示**：改过 `worker/web/*` 后务必用 `pnpm run deploy`（会自动先跑 `build:web` 同步 `worker/public/`），不要直接裸跑 `npx wrangler deploy`。
 
-- **日常跟随上游新版本一键升级（推荐）**：自动拉取最新代码、下载并校验 4 平台 Agent 二进制、执行 D1 增量迁移、运行全量 36 项自测并部署 Worker（仅改本地代码时可加 `-- --skip-git`）：
+- **日常跟随上游新版本一键升级（推荐）**：自动拉取最新代码、下载并校验 4 平台 Agent 二进制、执行 D1 增量迁移、运行全量 39 项自测并部署 Worker（仅改本地代码时可加 `-- --skip-git`）：
 
 ```powershell
 Set-Location "<PROJECT_DIR>\worker"
@@ -687,7 +687,7 @@ sudo ls -la /etc/quietpulse/agent.env
 - **原因**：该主机运行的是早期 `v1.0` 二进制（只读请求头识别出 `v1.0`，尚未上报 `cpu_model`、`virt_type`、`load_15`）。
 - **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.4.3`，1 分钟内字段全部补齐。
 
-### 5.11 30 天 / 90 天历史图表为空，或怀疑 Cron 未执行
+### 5.11 7 天 / 30 天 / 90 天历史图表异常，或怀疑 Cron 未执行
 
 - **排查**：
   1. 新上线不足 1 小时时 `metrics_hourly` 为空属正常（整点后由 Cron 从 `metrics_raw` 聚合并写入 `kv_meta.last_hourly_rollup`）。
@@ -724,15 +724,15 @@ sudo ls -la /etc/quietpulse/agent.env
 | `/api/v1/auth/login` | `POST` | 管理员口令（生产 fail-closed） | 签发 `HttpOnly; SameSite=Strict` 会话 Cookie |
 | `/api/v1/auth/logout` | `POST` | 同源 `Origin` | 清除会话 Cookie |
 | `/api/v1/auth/check` | `GET` | 公开（零 D1 读） | 返回登录态与密码配置状态 |
-| `/api/v1/auth/passkey/login-options` | `POST` | 严格同源 + 内存限流 | 签发一次性 WebAuthn / Passkey 免密登录挑战 |
+| `/api/v1/auth/passkey/login-options` | `POST` | 严格同源 + 内存限流 + 全局 100 活跃挑战上限 | 签发一次性 WebAuthn / Passkey 免密登录挑战 |
 | `/api/v1/auth/passkey/login-verify` | `POST` | 严格同源 | 校验 Passkey 签名与 `signCount` 并签发会话 Cookie |
-| `/api/v1/auth/passkeys` | `GET` | 会话 Cookie | 列出已绑定的硬件 Passkey（最多 5 把） |
-| `/api/v1/auth/passkeys/register-options` / `register-verify` | `POST` | 会话 Cookie | 签发 Passkey 注册挑战并校验落库 |
-| `/api/v1/auth/passkeys/:id` | `DELETE` | 会话 Cookie | 解绑移除指定 Passkey |
+| `/api/v1/auth/passkeys` | `GET` | 会话 Cookie | 列出已绑定的硬件 Passkey（最多 5 把）及 Signal API 元数据 |
+| `/api/v1/auth/passkeys/register-options` / `register-verify` | `POST` | 会话 Cookie + 当前管理员口令二次确认 | 签发 Passkey 注册挑战（独立 16 上限）并校验落库 |
+| `/api/v1/auth/passkeys/:id/delete`（兼容 `DELETE .../:id`） | `POST` / `DELETE` | 会话 Cookie + 当前管理员口令二次确认 | 解绑移除指定 Passkey 并记录安全审计事件 |
 | `/api/v1/overview` | `GET` | 会话 Cookie | 总览数据、全部节点快照、最近事件与 D1 预算 |
 | `/api/v1/servers` | `POST` | 会话 Cookie | 手动创建节点并签发独立 Token |
 | `/api/v1/servers/:id` | `PUT` / `DELETE` | 会话 Cookie | 编辑节点参数/校准流量/时区 / 删除节点及历史 |
-| `/api/v1/servers/:id/history?range=24h\|7d\|30d\|90d` | `GET` | 会话 Cookie | 读取 `metrics_raw`（24h/7d）或 `metrics_hourly` + 当前小时尾段（30d/90d） |
+| `/api/v1/servers/:id/history?range=24h\|7d\|30d\|90d` | `GET` | 会话 Cookie | 读取 `metrics_raw`（24h）或 `metrics_hourly` + 实时未归档尾段（7d/30d/90d），含 Isolate 短期缓存 |
 | `/api/v1/servers/:id/mute` | `POST` | 会话 Cookie | 设置或取消节点维护静音窗口（`1h / 6h / 24h`） |
 | `/api/v1/servers/:id/rotate-token` | `POST` | 会话 Cookie | 轮换单机独立 Token |
 | `/api/v1/servers/reorder` | `POST` | 会话 Cookie | 持久化卡片自定义排序 |

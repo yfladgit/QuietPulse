@@ -40,7 +40,7 @@
    - 自动用 Node crypto 生成 256-bit 随机 SESSION_SECRET 并直接管道传入 npx wrangler secret put SESSION_SECRET（不落盘、不打印明文）。
    - 暂停并给我一条可在本机终端盲输执行的 `npx wrangler secret put ADMIN_PASSWORD` 命令（同时提供 Cloudflare 网页端 Settings → Variables and Secrets 替代入口），等我确认「已设置好密码」后继续。
 6. 按我选择的托管方式准备 Agent 二进制（同源托管优先运行 `pnpm run upgrade -- --skip-git` 自动拉取并校验 4 平台静态二进制；若手工拉取，则从 https://github.com/yfladgit/QuietPulse/releases/latest/download/ 下载 qp-agent-linux-amd64、qp-agent-linux-arm64、SHA256SUMS.txt — 如需 FreeBSD 一并下载 freebsd 产物 — 放入 worker/public/releases/ 并按文件名校验 SHA-256，使用 sha256sum 校验部分文件需加 --ignore-missing，全程无需安装 Go）。
-7. 若未使用 upgrade 助手直接发版，则依次运行 pnpm run build:web、pnpm run typecheck、pnpm test（全部 36 项测试全绿后才发布）→ pnpm run deploy。
+7. 若未使用 upgrade 助手直接发版，则依次运行 pnpm run build:web、pnpm run typecheck、pnpm test（全部 39 项测试全绿后才发布）→ pnpm run deploy。
 
 ### 阶段 4：线上 6 项实测验收与交付卡片
 用 curl 对我的生产域名逐一验证并汇报结果：

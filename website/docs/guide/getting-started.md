@@ -157,8 +157,8 @@ QuietPulse 支持 **8 大通道并行推送**，也可以纯用 IM / Webhook 不
 - **企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy（免命令行，面板直配）**：登录面板 → **设置 → 通知**，开启通道后直接填写 Webhook URL / Token / 加签密钥并点右侧 **保存**（服务端用基于 `SESSION_SECRET` 派生的 **AES-256-GCM** 加密存入 D1，只写不回显；支持中/英双语模板与每周一健康周报）。
 - **Cloudflare 原生免费邮件 (`cf_email`)**：在 Cloudflare 控制台为发件域名开启 **Email Routing**，在 **目标地址** 添加并验证常用外部邮箱（如 QQ 邮箱 / Gmail），回到面板填好收发地址保存测试即可。
 - **Resend / Brevo**：在 Cloudflare Secret 添加 `RESEND_API_KEY`（或 `BREVO_API_KEY`），面板切到对应发送方式即可。
-- **硬件 Passkey 免密解锁**：登录后在 **设置 → 系统** 的「Passkey 免密登录」点击 **+ 绑定此设备**，绑定 Touch ID / Face ID / Windows Hello / YubiKey（最多 5 把）。
-- **版本检测与后续一键升级**：在面板 **设置 → 系统** 可按需点击 **「检查更新」**（边缘匿名查询、零浏览器外连，也可在 `wrangler.jsonc` 设 `UPDATE_CHECK_ENABLED="false"` 彻底关闭）；需要升级时在 `worker/` 执行 `pnpm run upgrade`，自动完成拉取 tag、远程 D1 增量迁移、静态二进制 SHA-256 校验、36 项全量测试与发布。
+- **硬件 Passkey 免密解锁**：登录后在 **设置 → 系统** 的「Passkey 免密登录」输入当前管理员口令并点击 **+ 绑定此设备**，绑定 Touch ID / Face ID / Windows Hello / YubiKey（最多 5 把；移除密钥时同样需要口令二次确认）。
+- **版本检测与后续一键升级**：在面板 **设置 → 系统** 可按需点击 **「检查更新」**（边缘匿名查询、零浏览器外连，也可在 `wrangler.jsonc` 设 `UPDATE_CHECK_ENABLED="false"` 彻底关闭）；需要升级时在 `worker/` 执行 `pnpm run upgrade`，自动完成拉取 tag、远程 D1 增量迁移、静态二进制 SHA-256 校验、39 项全量测试与发布。
 
 ---
 

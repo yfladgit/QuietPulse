@@ -22,6 +22,7 @@ interface PasskeyOptionQuotaRecord {
 }
 
 const loginAttempts = new Map<string, LoginAttemptRecord>();
+const sensitiveActionAttempts = new Map<string, LoginAttemptRecord>();
 const passkeyOptionQuotas = new Map<string, PasskeyOptionQuotaRecord>();
 
 const encoder = new TextEncoder();
@@ -181,6 +182,64 @@ export async function readBoundedJson(
   }
 }
 
+export async function readBoundedPrefixText(
+  resp: Response,
+  maxBytes = 64 * 1024
+): Promise<string> {
+  if (maxBytes <= 0) {
+    await resp.body?.cancel().catch(() => undefined);
+    return "";
+  }
+  if (resp.body && typeof resp.body.getReader === "function") {
+    const reader = resp.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let truncated = false;
+    try {
+      while (totalBytes < maxBytes) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = maxBytes - totalBytes;
+        if (value.byteLength >= remaining) {
+          chunks.push(value.subarray(0, remaining));
+          totalBytes += remaining;
+          truncated = true;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        chunks.push(value);
+        totalBytes += value.byteLength;
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore if already closed/cancelled
+      }
+    }
+    if (chunks.length === 0) return "";
+    let buf: Uint8Array;
+    if (chunks.length === 1) {
+      buf = chunks[0];
+    } else {
+      buf = new Uint8Array(totalBytes);
+      let offset = 0;
+      for (const chunk of chunks) {
+        buf.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+    }
+    // When truncated at maxBytes, decode with { stream: true } on a fresh decoder so any
+    // split trailing multi-byte UTF-8 sequence is cleanly dropped instead of emitting U+FFFD.
+    return truncated ? new TextDecoder().decode(buf, { stream: true }) : new TextDecoder().decode(buf);
+  }
+  const text = await resp.text();
+  const bytes = encoder.encode(text);
+  if (bytes.byteLength <= maxBytes) return text;
+  return new TextDecoder().decode(bytes.subarray(0, maxBytes), { stream: true });
+}
+
 export function getClientIp(req: Request): string {
   const cfIp = (req.headers.get("CF-Connecting-IP") || "").trim();
   if (cfIp) return normalizeRateLimitIp(cfIp);
@@ -189,34 +248,35 @@ export function getClientIp(req: Request): string {
   return "local";
 }
 
-function pruneLoginAttempts(nowMs: number): void {
-  if (loginAttempts.size < MAX_TRACKED_LOGIN_IPS / 2) return;
-  for (const [k, rec] of loginAttempts) {
+function pruneAttemptMap(map: Map<string, LoginAttemptRecord>, nowMs: number): void {
+  if (map.size < MAX_TRACKED_LOGIN_IPS / 2) return;
+  for (const [k, rec] of map) {
     if (rec.lockedUntil <= nowMs && nowMs - rec.windowStart > LOGIN_WINDOW_MS) {
-      loginAttempts.delete(k);
+      map.delete(k);
     }
   }
-  if (loginAttempts.size >= MAX_TRACKED_LOGIN_IPS) {
+  if (map.size >= MAX_TRACKED_LOGIN_IPS) {
     // Prefer evicting non-locked entries first so IP flooding cannot evict actively locked attackers
-    for (const [k, rec] of loginAttempts) {
-      if (loginAttempts.size < MAX_TRACKED_LOGIN_IPS) break;
+    for (const [k, rec] of map) {
+      if (map.size < MAX_TRACKED_LOGIN_IPS) break;
       if (rec.lockedUntil <= nowMs) {
-        loginAttempts.delete(k);
+        map.delete(k);
       }
     }
   }
-  while (loginAttempts.size >= MAX_TRACKED_LOGIN_IPS) {
-    const oldestKey = loginAttempts.keys().next().value;
+  while (map.size >= MAX_TRACKED_LOGIN_IPS) {
+    const oldestKey = map.keys().next().value;
     if (oldestKey === undefined) break;
-    loginAttempts.delete(oldestKey);
+    map.delete(oldestKey);
   }
 }
 
-export function checkLoginRateLimit(
+function checkAttemptRateLimit(
+  map: Map<string, LoginAttemptRecord>,
   ip: string,
-  nowMs = Date.now()
+  nowMs: number
 ): { allowed: boolean; retryAfterSec: number } {
-  const rec = loginAttempts.get(ip);
+  const rec = map.get(ip);
   if (!rec) return { allowed: true, retryAfterSec: 0 };
   if (rec.lockedUntil > nowMs) {
     return {
@@ -225,31 +285,32 @@ export function checkLoginRateLimit(
     };
   }
   if (nowMs - rec.windowStart > LOGIN_WINDOW_MS) {
-    loginAttempts.delete(ip);
+    map.delete(ip);
   }
   return { allowed: true, retryAfterSec: 0 };
 }
 
-export function recordLoginFailure(
+function recordAttemptFailure(
+  map: Map<string, LoginAttemptRecord>,
   ip: string,
-  nowMs = Date.now()
+  nowMs: number
 ): { locked: boolean; retryAfterSec: number; remainingAttempts: number } {
-  pruneLoginAttempts(nowMs);
-  let rec = loginAttempts.get(ip);
+  pruneAttemptMap(map, nowMs);
+  let rec = map.get(ip);
   if (!rec || (rec.lockedUntil <= nowMs && nowMs - rec.windowStart > LOGIN_WINDOW_MS)) {
     rec = { failures: 0, windowStart: nowMs, lockedUntil: 0 };
   }
   rec.failures += 1;
   if (rec.failures >= LOGIN_MAX_FAILURES) {
     rec.lockedUntil = nowMs + LOGIN_LOCK_MS;
-    loginAttempts.set(ip, rec);
+    map.set(ip, rec);
     return {
       locked: true,
       retryAfterSec: Math.ceil(LOGIN_LOCK_MS / 1000),
       remainingAttempts: 0,
     };
   }
-  loginAttempts.set(ip, rec);
+  map.set(ip, rec);
   return {
     locked: false,
     retryAfterSec: 0,
@@ -257,8 +318,40 @@ export function recordLoginFailure(
   };
 }
 
+export function checkLoginRateLimit(
+  ip: string,
+  nowMs = Date.now()
+): { allowed: boolean; retryAfterSec: number } {
+  return checkAttemptRateLimit(loginAttempts, ip, nowMs);
+}
+
+export function recordLoginFailure(
+  ip: string,
+  nowMs = Date.now()
+): { locked: boolean; retryAfterSec: number; remainingAttempts: number } {
+  return recordAttemptFailure(loginAttempts, ip, nowMs);
+}
+
 export function clearLoginFailures(ip: string): void {
   loginAttempts.delete(ip);
+}
+
+export function checkSensitiveActionRateLimit(
+  ip: string,
+  nowMs = Date.now()
+): { allowed: boolean; retryAfterSec: number } {
+  return checkAttemptRateLimit(sensitiveActionAttempts, ip, nowMs);
+}
+
+export function recordSensitiveActionFailure(
+  ip: string,
+  nowMs = Date.now()
+): { locked: boolean; retryAfterSec: number; remainingAttempts: number } {
+  return recordAttemptFailure(sensitiveActionAttempts, ip, nowMs);
+}
+
+export function clearSensitiveActionFailures(ip: string): void {
+  sensitiveActionAttempts.delete(ip);
 }
 
 export function consumePasskeyChallengeQuota(
@@ -296,6 +389,7 @@ export function consumePasskeyChallengeQuota(
 
 export function resetLoginRateLimiterForTest(): void {
   loginAttempts.clear();
+  sensitiveActionAttempts.clear();
   passkeyOptionQuotas.clear();
 }
 

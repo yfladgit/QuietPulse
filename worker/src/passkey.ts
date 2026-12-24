@@ -31,11 +31,10 @@ interface PendingChallengeRecord {
 
 const PASSKEYS_META_KEY = "auth_passkeys";
 const CHALLENGE_PREFIX = "pkchal:";
-const CHALLENGE_TTL_SEC = 180; // 3 minutes
+export const PASSKEY_CHALLENGE_TTL_SEC = 180; // 3 minutes
 const MAX_PASSKEYS = 5;
 export const MAX_ACTIVE_LOGIN_CHALLENGES = 100;
 export const MAX_ACTIVE_REGISTER_CHALLENGES = 16;
-const CHALLENGE_SCAN_LIMIT = 200;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -131,36 +130,17 @@ async function saveStoredPasskeys(env: Env, list: StoredPasskeyCredential[], now
     .run();
 }
 
-async function pruneAndCountActiveChallenges(
-  env: Env,
-  nowSec: number
-): Promise<{ activeLogin: number; activeRegister: number }> {
-  const rows = await env.DB.prepare(
-    "SELECT key, value FROM kv_meta WHERE key >= 'pkchal:' AND key < 'pkchal;' LIMIT ?"
-  )
-    .bind(CHALLENGE_SCAN_LIMIT)
-    .all<{ key: string; value: string }>();
-  const del: D1PreparedStatement[] = [];
-  let activeLogin = 0;
-  let activeRegister = 0;
-  for (const r of rows.results) {
-    try {
-      const parsed = JSON.parse(r.value) as PendingChallengeRecord;
-      if (!parsed.expires_at || parsed.expires_at <= nowSec) {
-        del.push(env.DB.prepare("DELETE FROM kv_meta WHERE key = ?").bind(r.key));
-      } else if (parsed.purpose === "register") {
-        activeRegister += 1;
-      } else {
-        activeLogin += 1;
-      }
-    } catch {
-      del.push(env.DB.prepare("DELETE FROM kv_meta WHERE key = ?").bind(r.key));
-    }
-  }
-  if (del.length > 0) {
-    await env.DB.batch(del);
-  }
-  return { activeLogin, activeRegister };
+export function buildPruneExpiredPasskeyChallengesStmt(env: Env, nowSec: number): D1PreparedStatement {
+  // Single PK-range DELETE clears ALL expired/corrupt pkchal:* rows in one pass (no LIMIT 200 gap).
+  return env.DB.prepare(
+    `DELETE FROM kv_meta
+     WHERE key >= 'pkchal:' AND key < 'pkchal;'
+       AND (
+         updated_at <= ?
+         OR NOT json_valid(value)
+         OR COALESCE(CAST(json_extract(value, '$.expires_at') AS INTEGER), 0) <= ?
+       )`
+  ).bind(nowSec - PASSKEY_CHALLENGE_TTL_SEC, nowSec);
 }
 
 async function issueChallenge(
@@ -174,23 +154,6 @@ async function issueChallenge(
   | { ok: false; status: 429; error: string }
 > {
   const nowSec = Math.floor(Date.now() / 1000);
-  const { activeLogin, activeRegister } = await pruneAndCountActiveChallenges(env, nowSec);
-
-  if (purpose === "login" && activeLogin >= MAX_ACTIVE_LOGIN_CHALLENGES) {
-    return {
-      ok: false,
-      status: 429,
-      error: "当前 Passkey 登录请求过多，请稍后再试",
-    };
-  }
-  if (purpose === "register" && activeRegister >= MAX_ACTIVE_REGISTER_CHALLENGES) {
-    return {
-      ok: false,
-      status: 429,
-      error: "待完成的 Passkey 注册请求过多，请稍后再试",
-    };
-  }
-
   const rawChal = new Uint8Array(32);
   crypto.getRandomValues(rawChal);
   const challengeB64 = toBase64Url(rawChal);
@@ -202,11 +165,37 @@ async function issueChallenge(
     origin,
     purpose,
     label,
-    expires_at: nowSec + CHALLENGE_TTL_SEC,
+    expires_at: nowSec + PASSKEY_CHALLENGE_TTL_SEC,
   };
-  await env.DB.prepare("INSERT OR REPLACE INTO kv_meta (key, value, updated_at) VALUES (?, ?, ?)")
-    .bind(`${CHALLENGE_PREFIX}${challengeId}`, JSON.stringify(rec), nowSec)
-    .run();
+  const maxActive =
+    purpose === "register" ? MAX_ACTIVE_REGISTER_CHALLENGES : MAX_ACTIVE_LOGIN_CHALLENGES;
+
+  // Execute full expired purge + conditional capped INSERT inside ONE atomic D1 batch transaction
+  // so concurrent distributed bursts across edge Isolates cannot bypass global challenge caps.
+  const [, insertRes] = await env.DB.batch([
+    buildPruneExpiredPasskeyChallengesStmt(env, nowSec),
+    env.DB.prepare(
+      `INSERT INTO kv_meta (key, value, updated_at)
+       SELECT ?, ?, ?
+       WHERE (
+         SELECT COUNT(*)
+         FROM kv_meta
+         WHERE key >= 'pkchal:' AND key < 'pkchal;'
+           AND COALESCE(json_extract(value, '$.purpose'), 'login') = ?
+       ) < ?`
+    ).bind(`${CHALLENGE_PREFIX}${challengeId}`, JSON.stringify(rec), nowSec, purpose, maxActive),
+  ]);
+
+  if ((insertRes?.meta?.changes ?? 0) < 1) {
+    return {
+      ok: false,
+      status: 429,
+      error:
+        purpose === "register"
+          ? "待完成的 Passkey 注册请求过多，请稍后再试"
+          : "当前 Passkey 登录请求过多，请稍后再试",
+    };
+  }
 
   return { ok: true, challengeId, challengeB64 };
 }
@@ -828,10 +817,15 @@ export async function verifyLoginAssertion(
 export async function deleteStoredPasskey(
   env: Env,
   credentialId: string
-): Promise<{ ok: boolean; passkeys: PublicPasskeyItem[] }> {
+): Promise<{ ok: boolean; removed?: PublicPasskeyItem; passkeys: PublicPasskeyItem[] }> {
   const existing = await loadStoredPasskeys(env);
+  const removedRaw = existing.find((c) => c.id === credentialId);
   const next = existing.filter((c) => c.id !== credentialId);
   const nowSec = Math.floor(Date.now() / 1000);
   await saveStoredPasskeys(env, next, nowSec);
-  return { ok: next.length !== existing.length, passkeys: toPublicPasskeyList(next) };
+  return {
+    ok: next.length !== existing.length,
+    removed: removedRaw ? toPublicPasskeyList([removedRaw])[0] : undefined,
+    passkeys: toPublicPasskeyList(next),
+  };
 }

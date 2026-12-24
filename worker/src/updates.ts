@@ -1,5 +1,8 @@
+import { readBoundedPrefixText } from "./auth";
 import { WORKER_VERSION } from "./billing";
 import type { Env } from "./types";
+
+export { readBoundedPrefixText };
 
 export const DEFAULT_UPSTREAM_REPO = "yfladgit/QuietPulse";
 export const PROJECT_DOCS_URL = "https://yfladgit.github.io/QuietPulse/";
@@ -231,50 +234,6 @@ export interface CheckUpstreamOptions {
  *   authoritative latest non-draft, non-prerelease tag with zero API rate-limit quota, and
  *   `releases.atom` supplies publish date & release notes without requiring any GitHub token.
  */
-export async function readBoundedPrefixText(
-  resp: Response,
-  maxBytes = 64 * 1024
-): Promise<string> {
-  if (resp.body && typeof resp.body.getReader === "function") {
-    const reader = resp.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let totalBytes = 0;
-    try {
-      while (totalBytes < maxBytes) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-        const remaining = maxBytes - totalBytes;
-        if (value.byteLength >= remaining) {
-          chunks.push(value.subarray(0, remaining));
-          totalBytes += remaining;
-          await reader.cancel().catch(() => undefined);
-          break;
-        }
-        chunks.push(value);
-        totalBytes += value.byteLength;
-      }
-    } finally {
-      try {
-        reader.releaseLock();
-      } catch {
-        // ignore if already closed/cancelled
-      }
-    }
-    if (chunks.length === 0) return "";
-    if (chunks.length === 1) return new TextDecoder().decode(chunks[0]);
-    const merged = new Uint8Array(totalBytes);
-    let offset = 0;
-    for (const chunk of chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    return new TextDecoder().decode(merged);
-  }
-  const text = await resp.text();
-  return text.slice(0, maxBytes);
-}
-
 export async function checkUpstreamRelease(
   env: Env,
   opts: CheckUpstreamOptions = {}
@@ -330,7 +289,11 @@ export async function checkUpstreamRelease(
       signal: controller.signal,
     });
 
-    if (headResp.status < 300 || headResp.status >= 400) {
+    const headStatus = headResp.status;
+    const loc = headResp.headers.get("location") || "";
+    await headResp.body?.cancel().catch(() => undefined);
+
+    if (headStatus < 300 || headStatus >= 400) {
       return {
         ok: false,
         enabled: true,
@@ -348,11 +311,10 @@ export async function checkUpstreamRelease(
         summary_lines: [],
         checked_at: nowSec,
         cached: false,
-        error: `GitHub Releases 返回 HTTP ${headResp.status}`,
+        error: `GitHub Releases 返回 HTTP ${headStatus}`,
       };
     }
 
-    const loc = headResp.headers.get("location") || "";
     const tagName = extractLatestTagFromLocation(loc, meta.repo);
     if (!tagName || !isStableSemverTag(tagName)) {
       return {

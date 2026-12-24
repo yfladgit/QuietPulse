@@ -1,4 +1,5 @@
 import { extractBearerToken, readBoundedJson, sha256Hex } from "./auth";
+import { invalidateServerHistoryCache } from "./history-cache";
 import {
   bytesPerTrafficGB,
   computeBillableBytes,
@@ -498,6 +499,44 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     );
   }
 
+  // If this report backfills samples into completed past hours (e.g. domestic outage recovery or
+  // multi-hour buffered replay), immediately refresh those completed hourly buckets in the SAME
+  // transaction so 7d/30d/90d charts reflect backfilled data with zero 59-minute lag (0 cost on normal heartbeats).
+  const currentHourFloor = Math.floor(nowSec / 3600) * 3600;
+  let minRawTs = Infinity;
+  for (const r of rawRows) {
+    if (r.ts < minRawTs) minRawTs = r.ts;
+  }
+  const hasCompletedHourBackfill = minRawTs < currentHourFloor;
+  if (hasCompletedHourBackfill) {
+    const minHourFloor = Math.max(
+      currentHourFloor - 8 * 86400,
+      Math.floor(minRawTs / 3600) * 3600
+    );
+    statements.push(
+      env.DB.prepare(
+        `INSERT OR REPLACE INTO metrics_hourly
+         (server_id, hour_ts, samples, cpu_avg, cpu_max, mem_avg, mem_max, disk_max, rx_rate_max, tx_rate_max, rx_bytes, tx_bytes)
+         SELECT
+           server_id,
+           (ts / 3600) * 3600 AS hour_ts,
+           COUNT(*) AS samples,
+           ROUND(AVG(cpu_pct), 1) AS cpu_avg,
+           ROUND(MAX(cpu_pct), 1) AS cpu_max,
+           ROUND(AVG(mem_pct), 1) AS mem_avg,
+           ROUND(MAX(mem_pct), 1) AS mem_max,
+           ROUND(MAX(disk_pct), 1) AS disk_max,
+           MAX(rx_rate_bps) AS rx_rate_max,
+           MAX(tx_rate_bps) AS tx_rate_max,
+           SUM(rx_delta_bytes) AS rx_bytes,
+           SUM(tx_delta_bytes) AS tx_bytes
+         FROM metrics_raw
+         WHERE server_id = ? AND ts >= ? AND ts < ?
+         GROUP BY server_id, (ts / 3600) * 3600`
+      ).bind(server.id, minHourFloor, currentHourFloor)
+    );
+  }
+
   // Evaluate monthly traffic quota thresholds (80% and 95%)
   // Defer advancing `traffic_alert_level` until dispatchAlert confirms delivery (or disabled),
   // preventing transient provider errors from permanently silencing alerts for the entire cycle.
@@ -925,6 +964,9 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   }
 
   await env.DB.batch(statements);
+  if (hasCompletedHourBackfill || server.last_seen_at === 0 || wasOffline) {
+    invalidateServerHistoryCache(server.id);
+  }
 
   // Edge-triggered external notifications (Recovery & Monthly Quota Thresholds)
   if (wasOffline) {

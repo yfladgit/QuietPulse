@@ -1,6 +1,8 @@
 import {
   checkLoginRateLimit,
+  checkSensitiveActionRateLimit,
   clearLoginFailures,
+  clearSensitiveActionFailures,
   clearSessionCookie,
   consumePasskeyChallengeQuota,
   createSessionCookie,
@@ -13,6 +15,7 @@ import {
   randomHex,
   readBoundedJson,
   recordLoginFailure,
+  recordSensitiveActionFailure,
   sha256Hex,
   verifyAdminPassword,
 } from "./auth";
@@ -66,69 +69,20 @@ import {
   verifyAndStoreRegistration,
   verifyLoginAssertion,
 } from "./passkey";
+import {
+  HISTORY_CACHE_EMPTY_TTL_MS,
+  HISTORY_CACHE_TTL_MS,
+  getCachedHistoryPayload,
+  invalidateServerHistoryCache,
+  resetHistoryCacheForTest,
+  setCachedHistoryPayload,
+  type HistoryRange,
+} from "./history-cache";
 import type { BillingMode, DiskMountItem, Env, ServerRow, SparkPoint } from "./types";
 
+export { invalidateServerHistoryCache, resetHistoryCacheForTest };
+
 const VALID_BILLING_MODES = new Set<BillingMode>(["bidirectional", "tx_only", "max_dir"]);
-
-type HistoryRange = "24h" | "7d" | "30d" | "90d";
-
-interface HistoryCacheEntry {
-  expiresAtMs: number;
-  payload: Record<string, unknown>;
-}
-
-const HISTORY_CACHE_MAX_ENTRIES = 128;
-const HISTORY_CACHE_TTL_MS: Record<HistoryRange, number> = {
-  "24h": 60_000,
-  "7d": 5 * 60_000,
-  "30d": 5 * 60_000,
-  "90d": 5 * 60_000,
-};
-const historyIsolateCache = new Map<string, HistoryCacheEntry>();
-
-export function resetHistoryCacheForTest(): void {
-  historyIsolateCache.clear();
-}
-
-export function invalidateServerHistoryCache(serverId: string): void {
-  const prefix = `${serverId}:`;
-  for (const key of historyIsolateCache.keys()) {
-    if (key.startsWith(prefix)) {
-      historyIsolateCache.delete(key);
-    }
-  }
-}
-
-function getCachedHistoryPayload(key: string, nowMs: number): Record<string, unknown> | null {
-  const hit = historyIsolateCache.get(key);
-  if (!hit) return null;
-  if (nowMs >= hit.expiresAtMs) {
-    historyIsolateCache.delete(key);
-    return null;
-  }
-  return hit.payload;
-}
-
-function setCachedHistoryPayload(
-  key: string,
-  payload: Record<string, unknown>,
-  ttlMs: number,
-  nowMs: number
-): void {
-  if (historyIsolateCache.size >= HISTORY_CACHE_MAX_ENTRIES) {
-    for (const [k, v] of historyIsolateCache) {
-      if (nowMs >= v.expiresAtMs) {
-        historyIsolateCache.delete(k);
-      }
-    }
-    while (historyIsolateCache.size >= HISTORY_CACHE_MAX_ENTRIES) {
-      const oldest = historyIsolateCache.keys().next().value;
-      if (oldest === undefined) break;
-      historyIsolateCache.delete(oldest);
-    }
-  }
-  historyIsolateCache.set(key, { expiresAtMs: nowMs + ttlMs, payload });
-}
 
 async function readJsonObject(
   req: Request,
@@ -152,11 +106,11 @@ async function verifySensitiveActionPassword(
   rawPassword: unknown
 ): Promise<Response | null> {
   const clientIp = getClientIp(req);
-  const limitCheck = checkLoginRateLimit(clientIp);
+  const limitCheck = checkSensitiveActionRateLimit(clientIp);
   if (!limitCheck.allowed) {
     const waitMin = Math.max(1, Math.ceil(limitCheck.retryAfterSec / 60));
     return Response.json(
-      { ok: false, error: `验证失败次数过多，请 ${waitMin} 分钟后再试` },
+      { ok: false, code: "RATE_LIMITED", error: `验证失败次数过多，请 ${waitMin} 分钟后再试` },
       { status: 429, headers: { "Retry-After": String(limitCheck.retryAfterSec) } }
     );
   }
@@ -170,26 +124,34 @@ async function verifySensitiveActionPassword(
   const candidate = typeof rawPassword === "string" ? rawPassword : "";
   if (!candidate) {
     return Response.json(
-      { ok: false, error: "请输入当前管理员口令以确认该敏感操作" },
+      { ok: false, code: "INVALID_PASSWORD", error: "请输入当前管理员口令以确认该敏感操作" },
       { status: 401 }
     );
   }
   const valid = await verifyAdminPassword(env, candidate, isLocal);
   if (!valid) {
-    const failState = recordLoginFailure(clientIp);
+    const failState = recordSensitiveActionFailure(clientIp);
     if (failState.locked) {
       const waitMin = Math.max(1, Math.ceil(failState.retryAfterSec / 60));
       return Response.json(
-        { ok: false, error: `口令连续错误过多，当前 IP 已临时锁定 ${waitMin} 分钟` },
+        {
+          ok: false,
+          code: "RATE_LIMITED",
+          error: `口令连续错误过多，敏感操作已临时锁定 ${waitMin} 分钟`,
+        },
         { status: 429, headers: { "Retry-After": String(failState.retryAfterSec) } }
       );
     }
     return Response.json(
-      { ok: false, error: `当前管理员口令不正确（还可尝试 ${failState.remainingAttempts} 次）` },
+      {
+        ok: false,
+        code: "INVALID_PASSWORD",
+        error: `当前管理员口令不正确（还可尝试 ${failState.remainingAttempts} 次）`,
+      },
       { status: 401 }
     );
   }
-  clearLoginFailures(clientIp);
+  clearSensitiveActionFailures(clientIp);
   return null;
 }
 
@@ -588,6 +550,18 @@ export async function handlePasskeyDelete(
     deleteStoredPasskey(env, credentialId),
     buildPasskeyRpMeta(req),
   ]);
+  if (res.ok) {
+    const nowSec = Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      `INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel)
+       VALUES (?, 'system', 'QuietPulse 安全', 'system', 'info', '已移除 WebAuthn Passkey 免密密钥', ?, 0, '')`
+    )
+      .bind(
+        nowSec,
+        `已通过管理员口令确认并移除硬件通行密钥「${res.removed?.label || "Passkey"}」(${res.removed?.hint || credentialId.slice(0, 10)})。`
+      )
+      .run();
+  }
   return Response.json({
     ok: true,
     deleted: res.ok,
@@ -714,17 +688,24 @@ export async function handleServerHistory(
       points: results,
     };
   } else {
-    // 7d / 30d / 90d -> query `metrics_hourly` PLUS live un-rolled-up current hour from `metrics_raw`
-    // Cuts 7d D1 rows_read by ~45x-60x (~168 hourly rows + <=60 live rows vs ~10,080 raw rows)
-    // while keeping zero 59-minute blind spot and exact sample-weighted averaging.
+    // 7d / 30d / 90d -> query `metrics_hourly` PLUS live un-rolled-up tail from `metrics_raw`.
+    // Uses a 1-row PK seek watermark (`MAX(hour_ts) + 3600`) so:
+    //  - Normal steady state reads ~168 hourly rows + <=60 live rows (45x-60x fewer D1 reads vs raw 7d)
+    //  - Fresh deploys / local dev before first hourly rollup & top-of-hour Cron windows fall back seamlessly
+    //    to `metrics_raw` with zero gap and zero timestamp overlap.
     const days = range === "7d" ? 7 : range === "90d" ? 90 : 30;
-    const since = nowSec - days * 86400;
+    const since = Math.floor((nowSec - days * 86400) / 3600) * 3600;
     const bucketSec = days === 90 ? 6 * 3600 : 3600;
     const currentHourFloor = Math.floor(nowSec / 3600) * 3600;
-    const liveRawSince = Math.max(since, currentHourFloor);
 
     const { results } = await env.DB.prepare(
-      `SELECT
+      `WITH wm AS (
+         SELECT COALESCE(
+           MIN(?, (SELECT MAX(hour_ts) + 3600 FROM metrics_hourly WHERE server_id = ? AND hour_ts >= ? AND hour_ts < ?)),
+           ?
+         ) AS split_ts
+       )
+       SELECT
          CAST(hour_ts / ? AS INTEGER) * ? AS bucket_ts,
          ROUND(SUM(cpu_avg * samples) / MAX(1, SUM(samples)), 1) AS cpu_avg,
          ROUND(MAX(cpu_max), 1) AS cpu_max,
@@ -737,7 +718,7 @@ export async function handleServerHistory(
        FROM (
          SELECT hour_ts, samples, cpu_avg, cpu_max, mem_avg, disk_max, rx_rate_max, tx_rate_max, rx_bytes, tx_bytes
          FROM metrics_hourly
-         WHERE server_id = ? AND hour_ts >= ? AND hour_ts < ?
+         WHERE server_id = ? AND hour_ts >= ? AND hour_ts < (SELECT split_ts FROM wm)
          UNION ALL
          SELECT
            (ts / 3600) * 3600 AS hour_ts,
@@ -751,20 +732,23 @@ export async function handleServerHistory(
            SUM(rx_delta_bytes) AS rx_bytes,
            SUM(tx_delta_bytes) AS tx_bytes
          FROM metrics_raw
-         WHERE server_id = ? AND ts >= ?
+         WHERE server_id = ? AND ts >= (SELECT split_ts FROM wm)
          GROUP BY (ts / 3600) * 3600
        )
        GROUP BY CAST(hour_ts / ? AS INTEGER) * ?
        ORDER BY bucket_ts ASC`
     )
       .bind(
+        currentHourFloor,
+        serverId,
+        since,
+        currentHourFloor,
+        since,
         bucketSec,
         bucketSec,
         serverId,
         since,
-        currentHourFloor,
         serverId,
-        liveRawSince,
         bucketSec,
         bucketSec
       )
@@ -779,7 +763,9 @@ export async function handleServerHistory(
     };
   }
 
-  setCachedHistoryPayload(cacheKey, payload, HISTORY_CACHE_TTL_MS[range], nowMs);
+  const pts = Array.isArray(payload.points) ? payload.points : [];
+  const ttlMs = pts.length === 0 ? HISTORY_CACHE_EMPTY_TTL_MS : HISTORY_CACHE_TTL_MS[range];
+  setCachedHistoryPayload(cacheKey, payload, ttlMs, nowMs);
   return Response.json(payload, { headers: { "X-History-Cache": "MISS" } });
 }
 
@@ -1280,14 +1266,11 @@ export async function handleRotateToken(serverId: string, env: Env): Promise<Res
 }
 
 export async function handleReorderServers(req: Request, env: Env): Promise<Response> {
-  const parsed = await readBoundedJson(req, 64 * 1024);
-  if (!parsed.ok) {
-    return Response.json({ ok: false, error: parsed.error }, { status: parsed.status });
+  const bodyRes = await readJsonObject(req, 64 * 1024);
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
   }
-  if (!parsed.data || typeof parsed.data !== "object" || Array.isArray(parsed.data)) {
-    return Response.json({ ok: false, error: "请求格式错误" }, { status: 400 });
-  }
-  const body = parsed.data as { ids?: unknown };
+  const body = bodyRes.data as { ids?: unknown };
 
   if (!Array.isArray(body.ids) || body.ids.length === 0) {
     return Response.json({ ok: false, error: "排序列表不能为空" }, { status: 400 });

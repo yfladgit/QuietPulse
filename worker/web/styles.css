@@ -2332,6 +2332,7 @@ html.qp-dragging * {
 
 .qp-passkey-controls .qp-btn {
   white-space: nowrap;
+  min-block-size: 2.35rem;
 }
 
 @media (max-width: 680px) {
@@ -3570,8 +3571,10 @@ input.qp-input:focus {
   background: rgba(244, 63, 94, 0.12);
 }
 
-.qp-field input:is(:user-invalid) {
+.qp-field input:is(:user-invalid, [aria-invalid="true"]),
+input.qp-input[aria-invalid="true"] {
   border-color: var(--c-rose);
+  box-shadow: 0 0 0 2px rgba(244, 63, 94, 0.16);
 }
 
 .qp-guardrail-card h3 {
