@@ -4792,7 +4792,7 @@ test("Red-team review fixes: atomic pkchal cap >200 expired rows, POST passkey d
       if (String(url).endsWith("/releases/latest")) {
         return new Response(headStream, {
           status: 302,
-          headers: { Location: "https://github.com/yfladgit/QuietPulse/releases/tag/v1.4.3" },
+          headers: { Location: "https://github.com/yfladgit/QuietPulse/releases/tag/v1.4.4" },
         });
       }
       return new Response("<feed></feed>", { status: 200 });

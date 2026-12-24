@@ -25,8 +25,8 @@ body:
     id: version
     attributes:
       label: "版本号 (Worker / Agent Version)"
-      placeholder: "例如：v1.4.3"
-      value: "v1.4.3"
+      placeholder: "例如：v1.4.4"
+      value: "v1.4.4"
     validations:
       required: true
 

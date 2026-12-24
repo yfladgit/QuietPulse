@@ -44,7 +44,7 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --upgrade-
 
 ## 4. 全平台自适应（systemd / LXC / Alpine / OpenWrt / FreeBSD）
 
-`v1.4.3` 纯 POSIX `/bin/sh` 安装脚本自动检测操作系统、init 管理器与内核权限，彻底告别容器与精简固件报错：
+`v1.4.4` 纯 POSIX `/bin/sh` 安装脚本自动检测操作系统、init 管理器与内核权限，彻底告别容器与精简固件报错：
 
 - **systemd 完整沙箱（KVM / 物理机）**：检测到 `CAP_SYS_ADMIN` 时启用完整只读隔离（`ProtectSystem=strict`、`PrivateDevices=yes`、`CapabilityBoundingSet=`、`MemoryMax=32M`、`CPUQuota=5%`）。
 - **非特权 LXC / Podman 容器**：读取 `/proc/self/status` `CapEff` 自动识别无 `CAP_SYS_ADMIN`，降级为兼容安全单元（规避 `226/NAMESPACE` 与 `217/USER` 失败），仍保留 `User=qpagent`、`NoNewPrivileges=yes` 与 `MemoryMax=32M` 限制。
