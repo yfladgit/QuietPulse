@@ -204,7 +204,7 @@ export async function fetchBufferWithRetry(
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
       const resp = await fetchFn(url, {
-        headers: { "User-Agent": "QuietPulse-Deploy/1.5.2" },
+        headers: { "User-Agent": "QuietPulse-Deploy/1.5.3" },
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (resp.ok) {

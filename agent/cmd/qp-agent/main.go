@@ -23,7 +23,7 @@ import (
 	"quietpulse/agent/internal/collector"
 )
 
-var agentVersion = "1.5.2"
+var agentVersion = "1.5.3"
 
 type reportPayload struct {
 	OSInfo       string                  `json:"os_info,omitempty"`
