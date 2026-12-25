@@ -22,30 +22,31 @@ type DiskMountStat struct {
 
 // SamplePoint matches Worker's AgentSamplePoint JSON schema.
 type SamplePoint struct {
-	Ts             int64           `json:"ts"`
-	BootID         string          `json:"boot_id"`
-	UptimeSec      uint64          `json:"uptime_sec"`
-	CPUPct         float64         `json:"cpu_pct"`
-	CPUStealPct    float64         `json:"cpu_steal_pct,omitempty"`
-	Load1          float64         `json:"load_1"`
-	Load5          float64         `json:"load_5"`
-	Load15         float64         `json:"load_15"`
-	MemUsedBytes   uint64          `json:"mem_used_bytes"`
-	MemTotalBytes  uint64          `json:"mem_total_bytes"`
-	SwapUsedBytes  uint64          `json:"swap_used_bytes"`
-	SwapTotalBytes uint64          `json:"swap_total_bytes"`
-	DiskUsedBytes  uint64          `json:"disk_used_bytes"`
-	DiskTotalBytes uint64          `json:"disk_total_bytes"`
-	DiskMounts     []DiskMountStat `json:"disk_mounts,omitempty"`
-	RxTotalBytes   uint64          `json:"rx_total_bytes"`
-	TxTotalBytes   uint64          `json:"tx_total_bytes"`
-	RxRateBps      uint64          `json:"rx_rate_bps"`
-	TxRateBps      uint64          `json:"tx_rate_bps"`
-	NIC            string          `json:"nic"`
-	OOMKills       *uint64         `json:"oom_kills,omitempty"`
-	TCPInuse       *uint64         `json:"tcp_inuse,omitempty"`
-	TCPTw          *uint64         `json:"tcp_tw,omitempty"`
-	TCPOrphan      *uint64         `json:"tcp_orphan,omitempty"`
+	Ts               int64           `json:"ts"`
+	BootID           string          `json:"boot_id"`
+	UptimeSec        uint64          `json:"uptime_sec"`
+	CPUPct           float64         `json:"cpu_pct"`
+	CPUStealPct      float64         `json:"cpu_steal_pct,omitempty"`
+	Load1            float64         `json:"load_1"`
+	Load5            float64         `json:"load_5"`
+	Load15           float64         `json:"load_15"`
+	MemUsedBytes     uint64          `json:"mem_used_bytes"`
+	MemTotalBytes    uint64          `json:"mem_total_bytes"`
+	SwapUsedBytes    uint64          `json:"swap_used_bytes"`
+	SwapTotalBytes   uint64          `json:"swap_total_bytes"`
+	DiskUsedBytes    uint64          `json:"disk_used_bytes"`
+	DiskTotalBytes   uint64          `json:"disk_total_bytes"`
+	DiskMounts       []DiskMountStat `json:"disk_mounts,omitempty"`
+	RxTotalBytes     uint64          `json:"rx_total_bytes"`
+	NICCountersValid bool            `json:"nic_counters_valid"`
+	TxTotalBytes     uint64          `json:"tx_total_bytes"`
+	RxRateBps        uint64          `json:"rx_rate_bps"`
+	TxRateBps        uint64          `json:"tx_rate_bps"`
+	NIC              string          `json:"nic"`
+	OOMKills         *uint64         `json:"oom_kills,omitempty"`
+	TCPInuse         *uint64         `json:"tcp_inuse,omitempty"`
+	TCPTw            *uint64         `json:"tcp_tw,omitempty"`
+	TCPOrphan        *uint64         `json:"tcp_orphan,omitempty"`
 }
 
 type HostMeta struct {
@@ -76,6 +77,7 @@ type Collector struct {
 	prevRx         uint64
 	prevTx         uint64
 	prevNetTime    time.Time
+	prevNIC        string
 }
 
 var ignoredNicPrefixes = []string{
@@ -538,12 +540,12 @@ func (c *Collector) Collect() SamplePoint {
 	if bootID == "" && uptimeSec == 0 {
 		bootID, uptimeSec = readOSBootAndUptimeFallback()
 	}
-	rxTotal, txTotal, nicNames := c.readNetTotals()
+	rxTotal, txTotal, nicNames, nicValid := c.readNetTotals()
 	oomKills := readOOMKillsWithScope(c.cgroupCPU, c.cgroupScope)
 	tcpInuse, tcpTw, tcpOrphan := readTCPSockstat()
 
 	var rxRate, txRate uint64
-	if !c.prevNetTime.IsZero() {
+	if nicValid && nicNames == c.prevNIC && !c.prevNetTime.IsZero() {
 		dt := now.Sub(c.prevNetTime).Seconds()
 		if dt >= 0.5 {
 			if rxTotal >= c.prevRx {
@@ -554,35 +556,39 @@ func (c *Collector) Collect() SamplePoint {
 			}
 		}
 	}
-	c.prevRx = rxTotal
-	c.prevTx = txTotal
-	c.prevNetTime = now
+	if nicValid {
+		c.prevRx = rxTotal
+		c.prevTx = txTotal
+		c.prevNetTime = now
+		c.prevNIC = nicNames
+	}
 
 	return SamplePoint{
-		Ts:             now.Unix(),
-		BootID:         bootID,
-		UptimeSec:      uptimeSec,
-		CPUPct:         cpuPct,
-		CPUStealPct:    cpuStealPct,
-		Load1:          load1,
-		Load5:          load5,
-		Load15:         load15,
-		MemUsedBytes:   memUsed,
-		MemTotalBytes:  memTotal,
-		SwapUsedBytes:  swapUsed,
-		SwapTotalBytes: swapTotal,
-		DiskUsedBytes:  diskUsed,
-		DiskTotalBytes: diskTotal,
-		DiskMounts:     diskMounts,
-		RxTotalBytes:   rxTotal,
-		TxTotalBytes:   txTotal,
-		RxRateBps:      rxRate,
-		TxRateBps:      txRate,
-		NIC:            nicNames,
-		OOMKills:       oomKills,
-		TCPInuse:       tcpInuse,
-		TCPTw:          tcpTw,
-		TCPOrphan:      tcpOrphan,
+		Ts:               now.Unix(),
+		BootID:           bootID,
+		UptimeSec:        uptimeSec,
+		CPUPct:           cpuPct,
+		CPUStealPct:      cpuStealPct,
+		Load1:            load1,
+		Load5:            load5,
+		Load15:           load15,
+		MemUsedBytes:     memUsed,
+		MemTotalBytes:    memTotal,
+		SwapUsedBytes:    swapUsed,
+		SwapTotalBytes:   swapTotal,
+		DiskUsedBytes:    diskUsed,
+		DiskTotalBytes:   diskTotal,
+		DiskMounts:       diskMounts,
+		RxTotalBytes:     rxTotal,
+		NICCountersValid: nicValid,
+		TxTotalBytes:     txTotal,
+		RxRateBps:        rxRate,
+		TxRateBps:        txRate,
+		NIC:              nicNames,
+		OOMKills:         oomKills,
+		TCPInuse:         tcpInuse,
+		TCPTw:            tcpTw,
+		TCPOrphan:        tcpOrphan,
 	}
 }
 
@@ -1264,7 +1270,7 @@ func unescapeProcMountPath(raw string) string {
 			raw[i+1] >= '0' && raw[i+1] <= '3' &&
 			raw[i+2] >= '0' && raw[i+2] <= '7' &&
 			raw[i+3] >= '0' && raw[i+3] <= '7' {
-			v := (raw[i+1]-'0')*64 + (raw[i+2]-'0')*8 + (raw[i+3]-'0')
+			v := (raw[i+1]-'0')*64 + (raw[i+2]-'0')*8 + (raw[i+3] - '0')
 			b.WriteByte(v)
 			i += 3
 			continue
@@ -1678,16 +1684,21 @@ func shouldIncludeNIC(name string, allowed map[string]bool) bool {
 	return true
 }
 
-func (c *Collector) readNetTotals() (rxSum uint64, txSum uint64, matched string) {
+func (c *Collector) readNetTotals() (rxSum uint64, txSum uint64, matched string, valid bool) {
 	f, err := os.Open("/proc/net/dev")
 	if err != nil {
-		return readOSNetTotalsFallback(c.allowedNics)
+		rx, tx, names := readOSNetTotalsFallback(c.allowedNics)
+		return rx, tx, names, names != ""
 	}
 	defer f.Close()
 	return parseNetDev(f, c.allowedNics)
 }
 
-func parseNetDev(r io.Reader, allowed map[string]bool) (rxSum uint64, txSum uint64, matched string) {
+// A larger JSON number cannot be represented exactly by the Worker. Mark
+// only the NIC reading invalid so the rest of the batch can still be sent.
+const maxNetworkCounter = 1<<53 - 1
+
+func parseNetDev(r io.Reader, allowed map[string]bool) (rxSum uint64, txSum uint64, matched string, valid bool) {
 	var names []string
 	sc := bufio.NewScanner(r)
 	lineNo := 0
@@ -1707,15 +1718,21 @@ func parseNetDev(r io.Reader, allowed map[string]bool) (rxSum uint64, txSum uint
 		}
 		fields := strings.Fields(line[colonIdx+1:])
 		if len(fields) < 9 {
-			continue
+			return 0, 0, "", false
 		}
-		rx, _ := strconv.ParseUint(fields[0], 10, 64)
-		tx, _ := strconv.ParseUint(fields[8], 10, 64)
+		rx, rxErr := strconv.ParseUint(fields[0], 10, 64)
+		tx, txErr := strconv.ParseUint(fields[8], 10, 64)
+		if rxErr != nil || txErr != nil || rx > maxNetworkCounter-rxSum || tx > maxNetworkCounter-txSum {
+			return 0, 0, "", false
+		}
 		rxSum += rx
 		txSum += tx
 		names = append(names, iface)
 	}
-	return rxSum, txSum, strings.Join(names, ",")
+	if sc.Err() != nil || len(names) == 0 {
+		return 0, 0, "", false
+	}
+	return rxSum, txSum, strings.Join(names, ","), true
 }
 
 // parseFreeBSDIfList decodes FreeBSD 64-bit NET_RT_IFLIST routing messages (`RTM_IFINFO` + `sockaddr_dl`).
@@ -1728,7 +1745,7 @@ func parseFreeBSDIfList(buf []byte, allowed map[string]bool) (rxSum uint64, txSu
 	for pos+4 <= len(buf) {
 		msgLen := int(binary.LittleEndian.Uint16(buf[pos : pos+2]))
 		if msgLen < 16 || pos+msgLen > len(buf) {
-			break
+			return 0, 0, ""
 		}
 		msgType := buf[pos+3]
 		if msgType == rtmIfInfo && msgLen >= 152 {
@@ -1754,6 +1771,9 @@ func parseFreeBSDIfList(buf []byte, allowed map[string]bool) (rxSum uint64, txSu
 					if nlen > 0 && 8+nlen <= len(sdl) {
 						ifName := strings.TrimSpace(string(sdl[8 : 8+nlen]))
 						if ifName != "" && !seen[ifName] && shouldIncludeBSDNIC(ifName, allowed) {
+							if ibytes > maxNetworkCounter-rxSum || obytes > maxNetworkCounter-txSum {
+								return 0, 0, ""
+							}
 							seen[ifName] = true
 							rxSum += ibytes
 							txSum += obytes
@@ -1764,6 +1784,9 @@ func parseFreeBSDIfList(buf []byte, allowed map[string]bool) (rxSum uint64, txSu
 			}
 		}
 		pos += msgLen
+	}
+	if pos != len(buf) {
+		return 0, 0, ""
 	}
 	return rxSum, txSum, strings.Join(names, ",")
 }

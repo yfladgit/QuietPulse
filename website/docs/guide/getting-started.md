@@ -1,13 +1,13 @@
 # 图解从 0 到 1 免费部署指南
 
-> **适用版本**：QuietPulse Worker `v1.5.1`（D1 Migrations `0001`–`0008`） / Go Agent `v1.5.1`
+> **适用版本**：QuietPulse Worker `v1.5.2`（D1 Migrations `0001`–`0009`） / Go Agent `v1.5.2`
 
 ## 先搞懂一件事：为什么不能直接把 GitHub 源码上传到 Cloudflare？
 
 很多刚接触 Cloudflare Workers 的朋友都会疑惑：**「我把 GitHub 代码克隆下来或者传到 Cloudflare 不就行了吗？为什么教程里要提 Node.js 和 pnpm？」**
 
 用一句话讲透：
-- **GitHub 仓库里装的是「设计图纸与原材料」**：包括 TypeScript 源码（`worker/src/*.ts`、`worker/web/*.ts`）和 8 份 D1 建表 SQL（`migrations/0001–0008.sql`）——浏览器和 Cloudflare 边缘节点并不能直接执行未编译的 `.ts` 文件，也不会自己帮你建数据库表。
+- **GitHub 仓库里装的是「设计图纸与原材料」**：包括 TypeScript 源码（`worker/src/*.ts`、`worker/web/*.ts`）和 9 份 D1 建表 SQL（`migrations/0001–0009.sql`）——浏览器和 Cloudflare 边缘节点并不能直接执行未编译的 `.ts` 文件，也不会自己帮你建数据库表。
 - **Node.js + pnpm + Wrangler 只是「一次性施工工具」**：它们负责把前端打成 `app.js`、在你的 Cloudflare 账号里自动建 D1 表、加密写入管理员密码 Secret、并把成品推送到全球边缘节点。
 - **部署完成后，你可以直接关掉电脑**：运行期 **0 本地依赖**，QuietPulse 会 7×24 运行在 Cloudflare 免费套餐上；只有将来升级版本时才需要再运行一次推送。
 
@@ -63,7 +63,7 @@ pnpm run dev
 
 另开终端注入本地演示数据：`pnpm run seed:local`，浏览器打开 `http://127.0.0.1:8788`（本地调试默认口令 `quietpulse-dev-admin`，公网域名下自动禁用并 fail-closed 返回 `503`；若需在本地调试 WebAuthn Passkey，请改用 `http://localhost:8788` 访问）。
 
-### 3. 登录 Cloudflare、创建 D1 数据库并执行 8 份迁移
+### 3. 登录 Cloudflare、创建 D1 数据库并执行 9 份迁移
 
 1. 授权 Wrangler 登录 Cloudflare（会弹出浏览器点击 **Allow**）：
 
@@ -85,7 +85,7 @@ npx wrangler d1 create quietpulse-db --location apac
 - `vars.ALERT_EMAIL_PROVIDER`: 模板默认 `none`（规避未开通 Email Routing 导致首装报错，上线后可在面板直配通用 SMTP / IM / Webhook）；若要使用 CF 原生免费邮件则改为 `cf_email` 并取消注释 `send_email` 块。
 - `vars.ALERT_EMAIL_FROM`: 仅在启用邮件发信时填写发件邮箱（如 `pulse@example.com`）。
 
-3. 对远程与本地 D1 执行全部 8 份结构迁移（`0001`–`0008`）：
+3. 对远程与本地 D1 执行全部 9 份结构迁移（`0001`–`0009`）：
 
 ```bash
 pnpm run db:migrate:remote
@@ -134,6 +134,8 @@ Worker 首次部署后，也可直接在 Cloudflare Dashboard → **Workers & Pa
 
 ### 6. 发布上线与 6 项强制验收
 
+已有环境升级到 `v1.5.2` 时，请先确认 D1 已应用 `0009`，再部署 Worker。完成下方验收后，先选一台节点升级 Agent，确认面板显示新版本和正常心跳，再升级其余节点。
+
 继续在 `worker/` 目录通过 `pnpm run deploy`（自动执行 `build:web` 打包前端）发布：
 
 ```bash
@@ -161,7 +163,7 @@ QuietPulse 支持 **8 大通道并行推送**，也可以纯用 IM / Webhook 不
 - **Cloudflare 原生免费邮件 (`cf_email`)**：在 Cloudflare 控制台为发件域名开启 **Email Routing**，在 **目标地址** 添加并验证常用外部邮箱（如 QQ 邮箱 / Gmail），回到面板填好收发地址保存测试即可。
 - **Resend / Brevo**：在 Cloudflare Secret 添加 `RESEND_API_KEY`（或 `BREVO_API_KEY`），面板切到对应发送方式即可。
 - **硬件 Passkey 免密解锁**：登录后在 **设置 → 系统** 的「Passkey 免密登录」输入当前管理员口令并点击 **+ 绑定此设备**，绑定 Touch ID / Face ID / Windows Hello / YubiKey（最多 5 把；移除密钥时同样需要口令二次确认）。
-- **版本检测与后续一键升级**：在面板 **设置 → 系统** 可按需点击 **「检查更新」**（边缘匿名查询、零浏览器外连，也可在 `wrangler.jsonc` 设 `UPDATE_CHECK_ENABLED="false"` 彻底关闭）；需要升级时在 `worker/` 执行 `pnpm run upgrade`，自动完成拉取 tag、远程 D1 增量迁移、静态二进制校验、45 项全量测试、发布与线上冒烟（`pnpm run smoke`）。
+- **版本检测与后续一键升级**：在面板 **设置 → 系统** 可按需点击 **「检查更新」**（边缘匿名查询、零浏览器外连，也可在 `wrangler.jsonc` 设 `UPDATE_CHECK_ENABLED="false"` 彻底关闭）；需要升级时在 `worker/` 执行 `pnpm run upgrade`，自动完成拉取 tag、远程 D1 增量迁移、静态二进制校验、全量测试、发布与线上冒烟（`pnpm run smoke`）。
 
 ---
 
@@ -173,7 +175,7 @@ QuietPulse 支持 **8 大通道并行推送**，也可以纯用 IM / Webhook 不
 2. **添加仓库密钥与变量**（进入你的 Fork 仓库 → **Settings → Secrets and variables → Actions**）：
    - **Secrets** 添加：`CLOUDFLARE_API_TOKEN`（需具备 Workers Scripts Edit、D1 Edit、Zone/Routes Edit 权限）与 `CLOUDFLARE_ACCOUNT_ID`（32 位 Account ID）。
    - **Variables** 添加：`QP_DOMAIN`（你的自定义域名，如 `pulse.example.com`）；若已有 D1 数据库再填 `QP_D1_DATABASE_ID`（留空则首次运行自动创建）。
-3. **点击运行云端部署**：进入 **Actions → Deploy QuietPulse to Cloudflare (Manual) → Run workflow**，托管模式默认推荐 `edge_proxy`（零二进制上传，秒级部署；也可选 `static` 打包 4 平台二进制），等待绿勾即可自动完成远程 D1 迁移、45 项测试、发布与 6 项线上冒烟。
+3. **点击运行云端部署**：进入 **Actions → Deploy QuietPulse to Cloudflare (Manual) → Run workflow**，托管模式默认推荐 `edge_proxy`（零二进制上传，秒级部署；也可选 `static` 打包 4 平台二进制），等待绿勾即可自动完成远程 D1 迁移、全量测试、发布与 6 项线上冒烟。
 4. **首次上线后在 Cloudflare 网页端补齐两个 Secret**：打开 `dash.cloudflare.com` → **Workers & Pages → quietpulse → Settings → Variables and Secrets**，添加 `ADMIN_PASSWORD` 与 `SESSION_SECRET`（32 位以上随机十六进制）即可登录。以后上游发新版只需点一次 **Sync fork → Run workflow** 即可零停机升级！
 
 ---

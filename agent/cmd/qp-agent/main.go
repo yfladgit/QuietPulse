@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -22,7 +23,7 @@ import (
 	"quietpulse/agent/internal/collector"
 )
 
-var agentVersion = "1.5.1"
+var agentVersion = "1.5.2"
 
 type reportPayload struct {
 	OSInfo       string                  `json:"os_info,omitempty"`
@@ -32,7 +33,100 @@ type reportPayload struct {
 	CPUModel     string                  `json:"cpu_model,omitempty"`
 	VirtType     string                  `json:"virt_type,omitempty"`
 	AgentVersion string                  `json:"agent_version,omitempty"`
+	RequestAck   bool                    `json:"request_ack"`
+	SentAt       int64                   `json:"sent_at"`
 	Samples      []collector.SamplePoint `json:"samples"`
+}
+
+const (
+	maxReportBytes   = 256 * 1024
+	maxReportSamples = 180
+)
+
+type reportAck struct {
+	OK           bool `json:"ok"`
+	Acknowledged int  `json:"acknowledged"`
+}
+
+var errLegacyPartial = errors.New("legacy report count does not identify a confirmed prefix")
+
+func decodeReportAck(body []byte, sent int) (reportAck, error) {
+	var raw struct {
+		OK           bool            `json:"ok"`
+		Acknowledged json.RawMessage `json:"acknowledged"`
+		Accepted     *int            `json:"accepted"`
+		Deduped      json.RawMessage `json:"deduped"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return reportAck{}, err
+	}
+	ack := reportAck{OK: raw.OK}
+	if !raw.OK {
+		return ack, nil
+	}
+	if raw.Acknowledged != nil {
+		if err := json.Unmarshal(raw.Acknowledged, &ack.Acknowledged); err != nil {
+			return reportAck{}, err
+		}
+	} else if raw.Accepted != nil {
+		var deduped int
+		if raw.Deduped != nil {
+			if string(raw.Deduped) == "null" || json.Unmarshal(raw.Deduped, &deduped) != nil {
+				return reportAck{}, errors.New("invalid legacy duplicate count")
+			}
+		}
+		switch {
+		case *raw.Accepted == sent && deduped == 0, *raw.Accepted == 0 && deduped == sent:
+			ack.Acknowledged = sent
+		case *raw.Accepted > 0 && *raw.Accepted < sent:
+			return reportAck{}, errLegacyPartial
+		}
+	}
+	if ack.Acknowledged < 1 || ack.Acknowledged > sent {
+		return reportAck{}, fmt.Errorf("missing or invalid confirmed prefix for %d samples", sent)
+	}
+	return ack, nil
+}
+
+func drainReports(payload reportPayload, send func([]byte, int) (reportAck, error)) (int, error) {
+	samples := payload.Samples
+	confirmed := 0
+	for confirmed < len(samples) {
+		low, high := 1, min(maxReportSamples, len(samples)-confirmed)
+		var body []byte
+		var count int
+		for low <= high {
+			mid := (low + high) / 2
+			payload.Samples = samples[confirmed : confirmed+mid]
+			encoded, err := json.Marshal(payload)
+			if err != nil {
+				return confirmed, err
+			}
+			if len(encoded) > maxReportBytes {
+				high = mid - 1
+			} else {
+				body, count = encoded, mid
+				low = mid + 1
+			}
+		}
+		if count == 0 {
+			return confirmed, fmt.Errorf("one sample exceeds the %d-byte request limit", maxReportBytes)
+		}
+		ack, err := send(body, count)
+		if errors.Is(err, errLegacyPartial) {
+			// A lost reply followed by a new sample can yield a mixed legacy count
+			// on every tick. Retry this exact batch once before accepting more data.
+			ack, err = send(body, count)
+		}
+		if err != nil {
+			return confirmed, err
+		}
+		if !ack.OK || ack.Acknowledged < 1 || ack.Acknowledged > count {
+			return confirmed, fmt.Errorf("invalid acknowledgement for %d samples: %d", count, ack.Acknowledged)
+		}
+		confirmed += ack.Acknowledged
+	}
+	return confirmed, nil
 }
 
 func envOrDefault(key, fallback string) string {
@@ -213,6 +307,13 @@ func reanchorRingTimestamps(ring []collector.SamplePoint, captureTimes []time.Ti
 	if len(ring) == 0 || len(ring) != len(captureTimes) {
 		return
 	}
+	// A timestamp-only point may already have committed before a lost ACK.
+	// Keep the original ordering and timestamps together until it is confirmed.
+	for i := range ring {
+		if ring[i].BootID == "" || ring[i].UptimeSec == 0 {
+			return
+		}
+	}
 	anchoredNow := now.Add(offset)
 	for i := range ring {
 		age := now.Sub(captureTimes[i])
@@ -351,8 +452,8 @@ func main() {
 	maxBuf := *bufferPoints
 	if maxBuf < 10 {
 		maxBuf = 10
-	} else if maxBuf > 180 {
-		maxBuf = 180
+	} else if maxBuf > maxReportSamples {
+		maxBuf = maxReportSamples
 	}
 
 	family := normalizeIPFamily(*ipFamily)
@@ -394,6 +495,8 @@ func main() {
 		if len(ring) == 0 {
 			return true
 		}
+		now := time.Now()
+		reanchorRingTimestamps(ring, ringCapture, now, clockCal.Offset())
 		payload := reportPayload{
 			OSInfo:       meta.OSInfo,
 			KernelInfo:   meta.KernelInfo,
@@ -402,47 +505,60 @@ func main() {
 			CPUModel:     meta.CPUModel,
 			VirtType:     meta.VirtType,
 			AgentVersion: agentVersion,
+			RequestAck:   true,
+			SentAt:       clockCal.NowUnix(now),
 			Samples:      ring,
 		}
-		bodyBytes, err := json.Marshal(payload)
-		if err != nil {
-			return false
-		}
+		confirmed, err := drainReports(payload, func(bodyBytes []byte, sent int) (reportAck, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSpace(*endpoint), bytes.NewReader(bodyBytes))
+			if err != nil {
+				return reportAck{}, err
+			}
+			req.Close = true
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(*token))
+			req.Header.Set("User-Agent", "QuietPulse-Agent/"+agentVersion)
+			if hasCFAccess {
+				req.Header.Set("CF-Access-Client-Id", accessID)
+				req.Header.Set("CF-Access-Client-Secret", accessSecret)
+			}
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSpace(*endpoint), bytes.NewReader(bodyBytes))
-		if err != nil {
-			log.Printf("[qp-agent] invalid endpoint: %v", err)
-			return false
-		}
-		req.Close = true
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(*token))
-		req.Header.Set("User-Agent", "QuietPulse-Agent/"+agentVersion)
-		if hasCFAccess {
-			req.Header.Set("CF-Access-Client-Id", accessID)
-			req.Header.Set("CF-Access-Client-Secret", accessSecret)
-		}
-
-		t0 := time.Now()
-		resp, err := client.Do(req)
-		t1 := time.Now()
-		if err != nil {
-			log.Printf("[qp-agent] report deferred (%d buffered): %v", len(ring), err)
-			return false
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			t0 := time.Now()
+			resp, err := client.Do(req)
+			t1 := time.Now()
+			if err != nil {
+				return reportAck{}, err
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return reportAck{}, fmt.Errorf("server returned HTTP %d", resp.StatusCode)
+			}
 			if updated, delta := clockCal.ObserveResponse(resp.StatusCode, resp.Header.Get("Date"), t0, t1); updated && absDuration(delta) >= clockDeadband {
 				log.Printf("[qp-agent] clock calibrated via HTTP Date header (offset=%s)", clockCal.Offset().Round(time.Second))
 			}
-			ring = ring[:0]
-			ringCapture = ringCapture[:0]
-			return true
+			response, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+			if err != nil {
+				return reportAck{}, err
+			}
+			if len(response) > 4096 {
+				return reportAck{}, fmt.Errorf("report acknowledgement exceeds size limit")
+			}
+			ack, err := decodeReportAck(response, sent)
+			if err != nil {
+				return reportAck{}, fmt.Errorf("invalid report acknowledgement: %w", err)
+			}
+			return ack, nil
+		})
+		copy(ring, ring[confirmed:])
+		clear(ring[len(ring)-confirmed:])
+		ring = ring[:len(ring)-confirmed]
+		copy(ringCapture, ringCapture[confirmed:])
+		ringCapture = ringCapture[:len(ringCapture)-confirmed]
+		if err != nil {
+			log.Printf("[qp-agent] report deferred (%d samples retained): %v", len(ring), err)
+			return false
 		}
-		log.Printf("[qp-agent] server returned HTTP %d (%d samples retained in ring buffer)", resp.StatusCode, len(ring))
-		return false
+		return true
 	}
 
 	// Sample immediately on boot and anchor ticker BEFORE network I/O so slow initial dials never phase-shift sampling cadence

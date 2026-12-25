@@ -28,10 +28,12 @@ sudo ls -la /etc/quietpulse/agent.env
 
 ### ⑤ 月流量统计翻倍或异常暴涨
 在节点详情弹窗查看 **「网卡」**：
-1. 若运行旧版 Agent 混入了自定义网桥/WAF/WireGuard 接口，执行 `--upgrade-only` 升至 `v1.5.1` 自动通过 Linux sysfs 排除。
+1. 若运行旧版 Agent 混入了自定义网桥/WAF/WireGuard 接口，执行 `--upgrade-only` 升至 `v1.5.2` 自动通过 Linux sysfs 排除。
 2. 若主机有双物理网卡只想采公网口，在 `/etc/quietpulse/agent.env` 设置 `QP_IFACE=eth0` 后重启，并在面板编辑弹窗 **「高级设置 → 校准已用流量」** 对齐一次。
 
 ### ⑥ 修改重置日或校准已用流量后数值异常
+如果面板提示历史不足，系统已保留现有累计。请按云商当期账单，在「编辑节点 → 高级设置 → 校准已用流量」填入已用量。年度周期的起点可能早于小时数据的 180 天保留期。
+
 核对节点 `billing_mode`（如腾讯云轻量应选 `tx_only` 而非 `bidirectional`）、`traffic_unit_base`（`1000` GB vs `1024` GiB）与 `billing_tz_offset_min`（账单时区）。
 
 ### ⑦ 自动接入后国内服务器城市名显示为北京/上海总部

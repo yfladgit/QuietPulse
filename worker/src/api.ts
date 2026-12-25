@@ -20,6 +20,7 @@ import {
   verifyAdminPassword,
 } from "./auth";
 import {
+  HOURLY_RETENTION_SEC,
   WORKER_VERSION,
   bytesPerTrafficGB,
   computeBillableBytes,
@@ -891,6 +892,16 @@ interface UpsertServerBody {
   manual_used_gb?: number;
 }
 
+function parseManualTraffic(raw: unknown) {
+  return parseValidatedNumber(raw, -1, 0, 1_000_000, "校准已用流量");
+}
+
+function calibratedTraffic(usedGb: number, unitBase: number, mode: BillingMode) {
+  const bytes = Math.floor(usedGb * bytesPerTrafficGB(unitBase));
+  const rx = mode === "bidirectional" ? Math.floor(bytes / 2) : 0;
+  return { rx, tx: bytes - rx };
+}
+
 export async function handleCreateServer(req: Request, env: Env): Promise<Response> {
   const bodyRes = await readJsonObject(req);
   if (!bodyRes.ok) {
@@ -1015,6 +1026,11 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
   );
   if (!tzRes.ok) return Response.json({ ok: false, error: tzRes.error }, { status: 400 });
   const trafficUnitBase = normalizeTrafficUnitBase(body.traffic_unit_base);
+  const manual = parseManualTraffic(body.manual_used_gb);
+  if (!manual.ok) return Response.json({ ok: false, error: manual.error }, { status: 400 });
+  const { rx, tx } = calibratedTraffic(Math.max(0, manual.value), trafficUnitBase, billingMode);
+  const quotaPct = manual.value / quotaRes.value * 100;
+  const alertLevel = quotaPct >= 95 ? 95 : quotaPct >= 80 ? 80 : 0;
   const excludeFromTotal = body.exclude_from_total ? 1 : 0;
 
   const nowSec = Math.floor(Date.now() / 1000);
@@ -1037,9 +1053,10 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
       sort_order, primary_nic, billing_mode, billing_reset_day,
       billing_cycle_type, billing_cycle_days, billing_anchor_date,
       monthly_quota_gb, traffic_unit_base, billing_tz_offset_min, exclude_from_total,
-      current_cycle_key, expiry_date, price_label, auto_renew, auto_renew_months,
+      current_cycle_key, cycle_rx_bytes, cycle_tx_bytes, traffic_alert_level,
+      expiry_date, price_label, auto_renew, auto_renew_months,
       offline_threshold_sec, report_interval_sec, notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       finalId,
@@ -1061,6 +1078,9 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
       tzRes.value,
       excludeFromTotal,
       cycleKey,
+      rx,
+      tx,
+      alertLevel,
       expiryDate,
       (typeof body.price_label === "string" ? body.price_label : "").trim().slice(0, 48),
       autoRenew,
@@ -1241,23 +1261,8 @@ export async function handleUpdateServer(
     return Response.json({ ok: false, error: "到期日格式无效，应为 YYYY-MM-DD" }, { status: 400 });
   }
 
-  let manualUsedGb: number | null = null;
-  if (
-    body.manual_used_gb !== undefined &&
-    body.manual_used_gb !== null &&
-    (body.manual_used_gb as unknown) !== ""
-  ) {
-    const manualRes = parseValidatedNumber(
-      body.manual_used_gb,
-      0,
-      0,
-      1_000_000,
-      "校准已用流量",
-      false
-    );
-    if (!manualRes.ok) return Response.json({ ok: false, error: manualRes.error }, { status: 400 });
-    manualUsedGb = manualRes.value;
-  }
+  const manual = parseManualTraffic(body.manual_used_gb);
+  if (!manual.ok) return Response.json({ ok: false, error: manual.error }, { status: 400 });
 
   const existingTzOffset = normalizeTzOffsetMin(existing.billing_tz_offset_min);
   const tzRes = parseValidatedNumber(
@@ -1298,38 +1303,38 @@ export async function handleUpdateServer(
     nextCycleType !== existingCycleType ||
     nextCycleDays !== existingCycleDays ||
     nextAnchorDate !== existingAnchorDate;
-  const manualCalibrated = manualUsedGb !== null;
+  const manualCalibrated = manual.value >= 0;
 
   // Sync current_cycle_key whenever reset day / timezone changes or traffic is manually calibrated
   // so the next minute's Cron/Ingest won't mistake the new cycle key for a cycle rollover and wipe traffic to 0.
   const currentCycleKey =
-    resetDayChanged || manualCalibrated || !existing.current_cycle_key
-      ? expectedCycleKey
-      : existing.current_cycle_key;
+    resetDayChanged || manualCalibrated ? expectedCycleKey : null;
 
   let cycleRx = existing.cycle_rx_bytes;
   let cycleTx = existing.cycle_tx_bytes;
   let trafficAlertLevel = existing.traffic_alert_level;
   const unitGbBytes = bytesPerTrafficGB(nextUnitBase);
+  let replaceTotals = manualCalibrated;
+  let recalibrationRequired = false;
 
-  if (manualCalibrated && manualUsedGb !== null) {
-    const targetBytes = Math.max(0, Math.floor(manualUsedGb * unitGbBytes));
-    if (nextBillingMode === "bidirectional") {
-      cycleRx = Math.floor(targetBytes / 2);
-      cycleTx = targetBytes - cycleRx;
-    } else {
-      // For both tx_only and max_dir, zero cycleRx so downward calibration and detail readouts stay accurate
-      cycleRx = 0;
-      cycleTx = targetBytes;
-    }
-  } else if (resetDayChanged && existing.last_seen_at > 0) {
-    // Reconstruct exact cycle RX/TX bytes from recorded historical deltas when reset day or timezone changes!
+  if (manualCalibrated) {
+    ({ rx: cycleRx, tx: cycleTx } = calibratedTraffic(manual.value, nextUnitBase, nextBillingMode));
+  } else if (resetDayChanged && (existing.last_seen_at > 0 || cycleRx > 0 || cycleTx > 0)) {
     const cycleStartSec = computeCycleStartEpochSec(expectedCycleKey, nextTzOffset);
-    if (cycleStartSec !== null) {
+    const firstRetainedHour = Math.ceil((nowSec - HOURLY_RETENTION_SEC) / 3600) * 3600;
+    const previousStartSec = computeCycleStartEpochSec(existing.current_cycle_key, existingTzOffset);
+    // History contains measured deltas only, never the user's initial calibration.
+    // If the effective start didn't move, the live totals are already correct.
+    if (cycleStartSec === null || cycleStartSec < firstRetainedHour) {
+      recalibrationRequired = true;
+    } else if (cycleStartSec !== previousStartSec) {
       const recon = await reconstructCycleBytesFromHistory(env, serverId, cycleStartSec, nowSec);
-      if (recon.hasHistory) {
+      if (recon.canReconstruct) {
         cycleRx = recon.rxBytes;
         cycleTx = recon.txBytes;
+        replaceTotals = true;
+      } else {
+        recalibrationRequired = true;
       }
     }
   }
@@ -1337,6 +1342,8 @@ export async function handleUpdateServer(
   // Keep traffic alert threshold aligned with the updated quota / unit base / billing mode / calibrated traffic
   const updatedBillable = computeBillableBytes(cycleRx, cycleTx, nextBillingMode);
   const updatedPct = (updatedBillable / Math.max(1, nextQuotaGb * unitGbBytes)) * 100;
+  const updateAlert = replaceTotals || nextQuotaGb !== existing.monthly_quota_gb ||
+    nextBillingMode !== existing.billing_mode || nextUnitBase !== normalizeTrafficUnitBase(existing.traffic_unit_base);
   if (manualCalibrated) {
     trafficAlertLevel = updatedPct >= 95 ? 95 : updatedPct >= 80 ? 80 : 0;
   } else if (updatedPct < 80) {
@@ -1353,7 +1360,9 @@ export async function handleUpdateServer(
           .slice(0, 8) || existing.region_code
       : existing.region_code;
 
-  await env.DB.prepare(
+  // Every save writes billing settings. A concurrent rule change invalidates
+  // that snapshot, while a heartbeat conflicts only with billing edits.
+  const saved = await env.DB.prepare(
     `UPDATE servers SET
       name = ?,
       region_code = ?,
@@ -1370,10 +1379,10 @@ export async function handleUpdateServer(
       traffic_unit_base = ?,
       billing_tz_offset_min = ?,
       exclude_from_total = ?,
-      current_cycle_key = ?,
-      cycle_rx_bytes = ?,
-      cycle_tx_bytes = ?,
-      traffic_alert_level = ?,
+      current_cycle_key = COALESCE(?, NULLIF(current_cycle_key, ''), ?),
+      cycle_rx_bytes = COALESCE(?, cycle_rx_bytes),
+      cycle_tx_bytes = COALESCE(?, cycle_tx_bytes),
+      traffic_alert_level = COALESCE(?, traffic_alert_level),
       expiry_date = ?,
       expiry_alert_level = CASE WHEN ? = 1 THEN 0 ELSE expiry_alert_level END,
       price_label = ?,
@@ -1383,7 +1392,13 @@ export async function handleUpdateServer(
       report_interval_sec = ?,
       notes = ?,
       updated_at = ?
-     WHERE id = ?`
+     WHERE id = ? AND billing_reset_day = ? AND billing_tz_offset_min = ?
+       AND billing_cycle_type = ? AND billing_cycle_days = ? AND billing_anchor_date = ?
+       AND billing_mode = ? AND monthly_quota_gb = ? AND traffic_unit_base = ?
+       AND (? = 0 OR (
+         report_revision = ? AND current_cycle_key = ? AND cycle_rx_bytes = ? AND cycle_tx_bytes = ?
+         AND traffic_alert_level = ?
+       ))`
   )
     .bind(
       nextName,
@@ -1404,9 +1419,10 @@ export async function handleUpdateServer(
       nextTzOffset,
       nextExcludeFromTotal,
       currentCycleKey,
-      cycleRx,
-      cycleTx,
-      trafficAlertLevel,
+      expectedCycleKey,
+      replaceTotals ? cycleRx : null,
+      replaceTotals ? cycleTx : null,
+      updateAlert ? trafficAlertLevel : null,
       expiryDate,
       expiryChanged ? 1 : 0,
       (typeof body.price_label === "string" ? body.price_label : existing.price_label)
@@ -1418,11 +1434,28 @@ export async function handleUpdateServer(
       intervalRes.value,
       (typeof body.notes === "string" ? body.notes : existing.notes).trim().slice(0, 200),
       nowSec,
-      serverId
+      serverId,
+      existing.billing_reset_day,
+      existing.billing_tz_offset_min,
+      existing.billing_cycle_type,
+      existing.billing_cycle_days,
+      existing.billing_anchor_date,
+      existing.billing_mode,
+      existing.monthly_quota_gb,
+      existing.traffic_unit_base,
+      resetDayChanged || updateAlert ? 1 : 0,
+      existing.report_revision,
+      existing.current_cycle_key,
+      existing.cycle_rx_bytes,
+      existing.cycle_tx_bytes,
+      existing.traffic_alert_level
     )
     .run();
 
-  return Response.json({ ok: true, id: serverId });
+  if (!saved.meta.changes) {
+    return Response.json({ ok: false, error: "节点或流量数据已变更，请刷新后重试" }, { status: 409 });
+  }
+  return Response.json({ ok: true, id: serverId, ...(recalibrationRequired && { recalibration_required: true }) });
 }
 
 export async function handleRotateToken(serverId: string, env: Env): Promise<Response> {
@@ -1501,7 +1534,7 @@ async function reconstructCycleBytesFromHistory(
   serverId: string,
   cycleStartSec: number,
   nowSec: number
-): Promise<{ hasHistory: boolean; rxBytes: number; txBytes: number }> {
+): Promise<{ canReconstruct: boolean; rxBytes: number; txBytes: number }> {
   const rawWindowCutoff = nowSec - 7 * 86400;
   if (cycleStartSec >= rawWindowCutoff) {
     const row = await env.DB.prepare(
@@ -1516,7 +1549,7 @@ async function reconstructCycleBytesFromHistory(
       .first<{ cnt: number; rx: number; tx: number }>();
     const cnt = Number(row?.cnt || 0);
     return {
-      hasHistory: cnt > 0,
+      canReconstruct: cnt > 0,
       rxBytes: Math.max(0, Math.floor(Number(row?.rx || 0))),
       txBytes: Math.max(0, Math.floor(Number(row?.tx || 0))),
     };
@@ -1528,13 +1561,14 @@ async function reconstructCycleBytesFromHistory(
     env.DB.prepare(
       `SELECT
          COUNT(*) AS cnt,
+         MAX(hour_ts < ? AND (rx_bytes > 0 OR tx_bytes > 0)) AS partial_hour,
          COALESCE(SUM(rx_bytes), 0) AS rx,
          COALESCE(SUM(tx_bytes), 0) AS tx
        FROM metrics_hourly
        WHERE server_id = ? AND hour_ts >= ? AND hour_ts < ?`
     )
-      .bind(serverId, startHourFloor, splitHour)
-      .first<{ cnt: number; rx: number; tx: number }>(),
+      .bind(cycleStartSec, serverId, startHourFloor, splitHour)
+      .first<{ cnt: number; partial_hour: number | null; rx: number; tx: number }>(),
     env.DB.prepare(
       `SELECT
          COUNT(*) AS cnt,
@@ -1549,7 +1583,8 @@ async function reconstructCycleBytesFromHistory(
 
   const totalCnt = Number(hRow?.cnt || 0) + Number(rRow?.cnt || 0);
   return {
-    hasHistory: totalCnt > 0,
+    // An archived UTC hour can straddle midnight in the billing timezone.
+    canReconstruct: totalCnt > 0 && !hRow?.partial_hour,
     rxBytes: Math.max(0, Math.floor(Number(hRow?.rx || 0) + Number(rRow?.rx || 0))),
     txBytes: Math.max(0, Math.floor(Number(hRow?.tx || 0) + Number(rRow?.tx || 0))),
   };
@@ -2444,13 +2479,19 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
   if (payload.servers !== undefined && !Array.isArray(payload.servers)) {
     return Response.json({ ok: false, error: "备份中的 servers 字段必须是数组" }, { status: 400 });
   }
-  const incomingServers = Array.isArray(payload.servers) ? payload.servers.slice(0, 200) : [];
+  const incomingServers = Array.isArray(payload.servers) ? payload.servers : [];
+  if (incomingServers.length > 200) {
+    return Response.json({ ok: false, error: "一次最多导入 200 个节点，请拆分备份后重试" }, { status: 413 });
+  }
 
-  const existingRes = await env.DB.prepare("SELECT id, current_cycle_key FROM servers").all<{
-    id: string;
-    current_cycle_key: string;
-  }>();
-  const existingIds = new Set(existingRes.results.map((r) => r.id));
+  const existingRes = await env.DB.prepare(
+    `SELECT id, created_at, billing_reset_day, billing_tz_offset_min, billing_cycle_type,
+            billing_cycle_days, billing_anchor_date FROM servers`
+  ).all<Pick<ServerRow, "id" | "created_at" | "billing_reset_day" | "billing_tz_offset_min" |
+    "billing_cycle_type" | "billing_cycle_days" | "billing_anchor_date">>();
+  const existingNodes = new Map(existingRes.results.map((r) => [r.id, r]));
+  const importedIds = new Set<string>();
+  const recalibrationIds: string[] = [];
 
   const nowSec = Math.floor(Date.now() / 1000);
   const stmts: D1PreparedStatement[] = [];
@@ -2459,12 +2500,26 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
 
   for (let i = 0; i < incomingServers.length; i++) {
     const raw = incomingServers[i];
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const invalidNode = (reason: string) => Response.json(
+      { ok: false, error: `备份中第 ${i + 1} 个节点${reason}` }, { status: 400 }
+    );
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return invalidNode("格式无效");
     const item = raw as UpsertServerBody;
     const name = typeof item.name === "string" ? item.name.trim().slice(0, 64) : "";
-    if (!name) continue;
+    if (!name) return invalidNode("缺少名称");
 
-    const id = slugifyId((typeof item.id === "string" ? item.id : "") || name);
+    // Exported IDs may include a collision suffix beyond the 32-character slug.
+    const backupId = item.id ?? "";
+    if (typeof backupId !== "string" || (backupId && !/^[a-z0-9][a-z0-9-]{0,63}$/.test(backupId))) {
+      return invalidNode("的 ID 无效");
+    }
+    const id = backupId || slugifyId(name);
+    if (!backupId && existingNodes.has(id)) return invalidNode("缺少 ID，名称与已有节点冲突");
+    if (importedIds.has(id)) {
+      return Response.json({ ok: false, error: "备份中存在重复的节点 ID：" + id }, { status: 400 });
+    }
+    importedIds.add(id);
+    const existing = existingNodes.get(id);
     const billingMode = (
       typeof item.billing_mode === "string" && VALID_BILLING_MODES.has(item.billing_mode.trim() as BillingMode)
         ? item.billing_mode.trim()
@@ -2478,7 +2533,7 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
     const sortRes = parseValidatedNumber(item.sort_order, i * 10, -100000, 100000, "排序", true);
     const tzRes = parseValidatedNumber(item.billing_tz_offset_min, 480, -720, 840, "时区", true);
     if (!resetRes.ok || !quotaRes.ok || !thRes.ok || !intRes.ok || !sortRes.ok || !tzRes.ok) {
-      continue;
+      return invalidNode("的数值配置无效");
     }
     const expiryDate =
       typeof item.expiry_date === "string" && isValidExpiryDate(item.expiry_date.trim())
@@ -2508,10 +2563,16 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
       cycleType,
       cycleDays,
       anchorDate,
-      fallbackCreatedAtSec: nowSec,
+      fallbackCreatedAtSec: existing?.created_at ?? nowSec,
     });
 
-    if (existingIds.has(id)) {
+    if (existing) {
+      // A changed rule invalidates the cycle computed above. The NOT NULL
+      // constraint on current_cycle_key then aborts the whole import batch.
+      const cycleChanged = existing.billing_reset_day !== resetRes.value ||
+        existing.billing_tz_offset_min !== tzRes.value || existing.billing_cycle_type !== cycleType ||
+        existing.billing_cycle_days !== cycleDays || existing.billing_anchor_date !== anchorDate;
+      if (cycleChanged) recalibrationIds.push(id);
       stmts.push(
         env.DB.prepare(
           `UPDATE servers SET
@@ -2519,6 +2580,10 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
             primary_nic = ?, billing_mode = ?, billing_reset_day = ?,
             billing_cycle_type = ?, billing_cycle_days = ?, billing_anchor_date = ?,
             monthly_quota_gb = ?, traffic_unit_base = ?, billing_tz_offset_min = ?, exclude_from_total = ?,
+            current_cycle_key = CASE
+              WHEN billing_reset_day = ? AND billing_tz_offset_min = ? AND billing_cycle_type = ?
+                AND billing_cycle_days = ? AND billing_anchor_date = ? AND created_at = ?
+              THEN COALESCE(?, current_cycle_key) END,
             expiry_date = ?, price_label = ?, auto_renew = ?, auto_renew_months = ?,
             offline_threshold_sec = ?, report_interval_sec = ?,
             notes = ?, updated_at = ?
@@ -2539,6 +2604,13 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
           unitBase,
           tzRes.value,
           excludeTotal,
+          existing.billing_reset_day,
+          existing.billing_tz_offset_min,
+          existing.billing_cycle_type,
+          existing.billing_cycle_days,
+          existing.billing_anchor_date,
+          existing.created_at,
+          cycleChanged ? cycleKey : null,
           expiryDate,
           priceLabel,
           autoRenew,
@@ -2555,7 +2627,6 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
       const rawToken = `qp_${id.replace(/-/g, "_")}_${randomHex(16)}`;
       const tokenHash = await sha256Hex(rawToken);
       const tokenHint = `${rawToken.slice(0, 10)}...${rawToken.slice(-4)}`;
-      existingIds.add(id);
       stmts.push(
         env.DB.prepare(
           `INSERT INTO servers (
@@ -2742,10 +2813,20 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
   }
 
   if (stmts.length > 0) {
-    await env.DB.batch(stmts);
+    try {
+      await env.DB.batch(stmts);
+    } catch (err) {
+      if (/NOT NULL constraint failed: servers.current_cycle_key|UNIQUE constraint failed: servers.id/.test(String(err))) {
+        return Response.json({ ok: false, error: "节点或计费规则已变更，请刷新后重新导入" }, { status: 409 });
+      }
+      throw err;
+    }
   }
 
-  return Response.json({ ok: true, updated, created, notify_restored: notifyRestored });
+  return Response.json({
+    ok: true, updated, created, notify_restored: notifyRestored,
+    ...(recalibrationIds.length && { recalibration_required: true, recalibration_ids: recalibrationIds }),
+  });
 }
 
 export async function handleSystemUpdateCheck(url: URL, env: Env): Promise<Response> {

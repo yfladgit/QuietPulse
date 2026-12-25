@@ -172,7 +172,7 @@ def draw_deploy_workflow() -> Image.Image:
 
     for i, (t1, t2) in enumerate([
         ("worker/web & src/*.ts", "前后端 TypeScript 源码"),
-        ("migrations/0001-0007", "7 份 D1 数据库建表图纸"),
+        ("worker/migrations/*.sql", "D1 数据库迁移脚本"),
         ("GitHub Releases", "预编译 Linux/FreeBSD 二进制"),
     ]):
         by = y0 + 126 + i * 74
@@ -192,7 +192,7 @@ def draw_deploy_workflow() -> Image.Image:
 
     for i, (t1, t2) in enumerate([
         ("1. esbuild 打包前端", "编译生成纯静态 public/app.js"),
-        ("2. wrangler 迁移建表", "在云端 D1 自动执行 7 份 SQL"),
+        ("2. wrangler 迁移建表", "按顺序应用待执行的 SQL"),
         ("3. 写 Secret 并发布", "加密注入密码并上传到 CF 边缘"),
     ]):
         by = y0 + 126 + i * 74

@@ -275,14 +275,44 @@ func TestParseNetDev(t *testing.T) {
    hk0: 4900000 490 0 0 0 0 0 0 2900000 290 0 0 0 0 0 0
 docker0: 200000 20 0 0 0 0 0 0 100000 10 0 0 0 0 0 0
 `
-	rx, tx, matched := parseNetDev(strings.NewReader(sample), map[string]bool{})
-	if rx != 5000000 || tx != 3000000 || matched != "eth0" {
+	rx, tx, matched, valid := parseNetDev(strings.NewReader(sample), map[string]bool{})
+	if !valid || rx != 5000000 || tx != 3000000 || matched != "eth0" {
 		t.Errorf("auto net/dev got rx=%d tx=%d matched=%q, want 5000000/3000000/eth0", rx, tx, matched)
 	}
 
-	rx2, tx2, matched2 := parseNetDev(strings.NewReader(sample), map[string]bool{"hk0": true})
-	if rx2 != 4900000 || tx2 != 2900000 || matched2 != "hk0" {
+	rx2, tx2, matched2, valid := parseNetDev(strings.NewReader(sample), map[string]bool{"hk0": true})
+	if !valid || rx2 != 4900000 || tx2 != 2900000 || matched2 != "hk0" {
 		t.Errorf("explicit net/dev got rx=%d tx=%d matched=%q, want 4900000/2900000/hk0", rx2, tx2, matched2)
+	}
+}
+
+func TestNetDevDistinguishesValidZeroFromUnreadableCounters(t *testing.T) {
+	const headers = "header 1\nheader 2\n"
+	if _, _, _, ok := parseNetDev(strings.NewReader(headers+"eth0: 0 0 0 0 0 0 0 0 0\n"), map[string]bool{"eth0": true}); !ok {
+		t.Fatal("zero counters on a matching NIC should be valid")
+	}
+	for _, input := range []string{"", "eth0: bad 0 0 0 0 0 0 0 0\n", "eth1: 0 0 0 0 0 0 0 0 0\n"} {
+		if _, _, _, ok := parseNetDev(strings.NewReader(headers+input), map[string]bool{"eth0": true}); ok {
+			t.Fatalf("unreadable counters reported as valid for %q", input)
+		}
+	}
+}
+
+func TestNetDevNeverSendsInexactJSONCounters(t *testing.T) {
+	const headers = "header 1\nheader 2\n"
+	const maxRX = "eth0: 9007199254740991 0 0 0 0 0 0 0 0\n"
+	nics := map[string]bool{"eth0": true, "eth1": true}
+	if _, _, _, valid := parseNetDev(strings.NewReader(headers+maxRX), nics); !valid {
+		t.Fatal("a representable counter should be valid")
+	}
+	for _, sample := range []string{
+		maxRX + "eth1: 1 0 0 0 0 0 0 0 0\n",
+		"eth0: 0 0 0 0 0 0 0 0 9007199254740992\n",
+		maxRX + "eth1: 18446744073709551615 0 0 0 0 0 0 0 0\n",
+	} {
+		if _, _, _, valid := parseNetDev(strings.NewReader(headers+sample), nics); valid {
+			t.Errorf("counter outside the Worker's integer range was marked valid: %q", sample)
+		}
 	}
 }
 
@@ -417,6 +447,15 @@ func TestParseFreeBSDIfList(t *testing.T) {
 	if rx2 != 500000 || tx2 != 400000 || matched2 != "wg0" {
 		t.Errorf("parseFreeBSDIfList explicit got rx=%d tx=%d matched=%q, want 500000/400000/wg0", rx2, tx2, matched2)
 	}
+	// A truncated second interface must invalidate the whole read, even after a valid one.
+	truncated := append(stream, buildIfMsg("vtnet1", 0x1, 1200, 1300)[:48]...)
+	if rx, tx, names := parseFreeBSDIfList(truncated, nil); rx != 0 || tx != 0 || names != "" {
+		t.Fatalf("partial FreeBSD read counted as valid: %d/%d %q", rx, tx, names)
+	}
+	overflow := append(stream, buildIfMsg("vtnet1", 0x1, 0, 1<<53-1)...)
+	if _, _, names := parseFreeBSDIfList(overflow, nil); names != "" {
+		t.Fatalf("out-of-range FreeBSD counters counted as valid for %q", names)
+	}
 }
 
 func TestNestedCgroupAncestorsAndSandboxIsolation(t *testing.T) {
@@ -453,8 +492,8 @@ func TestNestedCgroupAncestorsAndSandboxIsolation(t *testing.T) {
 	write(filepath.Join(parentDir, "memory.max"), "2147483648\n") // 2 GiB
 	write(filepath.Join(ctDir, "cpu.max"), "max 100000\n")
 	write(filepath.Join(ctDir, "cpu.stat"), "usage_usec 9000000\n")
-	write(filepath.Join(ctDir, "memory.max"), "1073741824\n") // 1 GiB (tighter than parent 2 GiB)
-	write(filepath.Join(ctDir, "memory.current"), "419430400\n") // 400 MiB
+	write(filepath.Join(ctDir, "memory.max"), "1073741824\n")               // 1 GiB (tighter than parent 2 GiB)
+	write(filepath.Join(ctDir, "memory.current"), "419430400\n")            // 400 MiB
 	write(filepath.Join(ctDir, "memory.stat"), "inactive_file 104857600\n") // 100 MiB -> working set 300 MiB
 	write(filepath.Join(ctDir, "memory.events"), "low 0\noom_kill 2\n")
 	// qp-agent.service sandbox MUST NEVER leak into container limits!
@@ -596,4 +635,3 @@ trimafs /vol00 trimafs rw 0 0
 		t.Errorf("unexpected mount detail paths: %#v", details)
 	}
 }
-

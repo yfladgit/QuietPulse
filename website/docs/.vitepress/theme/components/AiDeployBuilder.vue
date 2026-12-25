@@ -52,7 +52,7 @@ ${domainLine}
 【硬性安全与执行规范（必须严格遵守）】
 1. 绝不要求我在聊天中发送明文密码、Cloudflare API Token 或微信/TG 密钥；绝不把任何真实 database_id、密码或个人邮箱提交到 Git。
 2. 若当前是 Windows PowerShell 5.1，禁止使用 && 或 ||，请用分号 ; 并检查 $LASTEXITCODE；写入文件使用无 BOM UTF-8。
-3. 严禁跳过本地测试（typecheck + pnpm test），严禁颠倒迁移与发版顺序（必须先 db:migrate:remote 再 deploy）。
+3. 严禁跳过本地测试（typecheck + pnpm test），严禁颠倒迁移与发版顺序（先 db:migrate:remote，再 deploy 和冒烟验收，最后升级节点 Agent）。
 
 【请按以下 4 个阶段自动推进并交付】
 
@@ -67,7 +67,7 @@ ${domainLine}
 ### 阶段 3：自动建库、迁移、配置与发版
 1. 从 wrangler.example.jsonc 复制生成 worker/wrangler.jsonc（保持 workers_dev: false；模板默认已为 ALERT_EMAIL_PROVIDER="none" 且不强制绑定 send_email），写入我的自定义域名、对应告警 provider 与托管选项（仅当选择 cf_email 时才取消注释 send_email 块）。
 2. 检查是否已有同名 D1 数据库，若无则执行 npx wrangler d1 create quietpulse-db --location ${d1Region.value}，自动把输出的 database_id 填入 worker/wrangler.jsonc。
-3. 执行远程与本地全量表结构迁移：pnpm run db:migrate:remote 与 pnpm run db:migrate:local（确认 0001–0008 全部成功）。
+3. 执行远程与本地全量表结构迁移：pnpm run db:migrate:remote 与 pnpm run db:migrate:local（确认 0001–0009 全部成功）。
 4. 安全写入 Secret：
    - 自动用 Node crypto 生成 256-bit 随机 SESSION_SECRET 并直接管道传入 npx wrangler secret put SESSION_SECRET（不落盘、不打印明文）。
    - 暂停并给我一条可在本机终端盲输执行的 \`npx wrangler secret put ADMIN_PASSWORD\` 命令（同时提供 Cloudflare 网页端 Settings → Variables and Secrets 替代入口），等我确认「已设置好密码」后继续。
@@ -78,7 +78,7 @@ ${domainLine}
         ? "核对 worker/wrangler.jsonc 的 vars 中已写入 AGENT_RELEASE_EDGE_PROXY=\"true\"（无需下载本地二进制，Worker 边缘自动缓存对应版本 Release）。"
         : "核对 worker/wrangler.jsonc 的 vars 中已正确写入 AGENT_RELEASE_BASE_URL=\"https://github.com/yfladgit/QuietPulse/releases/latest/download\"。"
   }
-6. 依次运行 pnpm run build:web、pnpm run typecheck、pnpm test（确保全部 45 项通过），然后执行 pnpm run deploy 完成上线，最后可运行 pnpm run smoke 自动验收。
+6. 依次运行 pnpm run build:web、pnpm run typecheck、pnpm test（确保所有测试通过），然后执行 pnpm run deploy 完成上线，最后可运行 pnpm run smoke 自动验收。
 
 ### 阶段 4：线上 6 项实测验收与交付清单
 用 curl 对我的生产域名逐一验证并汇报结果：

@@ -4,6 +4,7 @@ import {
   bytesPerTrafficGB,
   computeBillableBytes,
   computeBillingCycleKey,
+  computeCycleStartEpochSec,
   computeMonotonicDelta,
   daysUntilNextReset,
   normalizeBillingCycleDays,
@@ -75,6 +76,117 @@ function extractAgentVersion(bodyVersion: string | undefined, userAgent: string 
   return m ? m[1] : "";
 }
 
+function validAckSample(sample: AgentSamplePoint): boolean {
+  if (!sample || !Number.isSafeInteger(sample.ts) || sample.ts <= 0) return false;
+  if (typeof sample.boot_id !== "string" || !Number.isSafeInteger(sample.uptime_sec) || sample.uptime_sec < 0) return false;
+  if (sample.nic !== undefined && typeof sample.nic !== "string") return false;
+  if (sample.nic_counters_valid === false) return true;
+  return (sample.nic_counters_valid === undefined || sample.nic_counters_valid === true) &&
+    Number.isSafeInteger(sample.rx_total_bytes) && sample.rx_total_bytes >= 0 &&
+    Number.isSafeInteger(sample.tx_total_bytes) && sample.tx_total_bytes >= 0;
+}
+
+function orderAcknowledgedSamples(samples: AgentSamplePoint[]): AgentSamplePoint[] {
+  // A reboot can move the wall clock backwards. Preserve the order of boots,
+  // sorting only contiguous runs with a comparable monotonic clock.
+  const ordered: AgentSamplePoint[] = [];
+  let start = 0;
+  while (start < samples.length) {
+    const first = samples[start];
+    const boot = first.boot_id.trim();
+    let end = start + 1;
+    if (boot && first.uptime_sec > 0) {
+      while (end < samples.length && samples[end].boot_id.trim() === boot && samples[end].uptime_sec > 0) end++;
+    }
+    ordered.push(...samples.slice(start, end).sort((a, b) => a.uptime_sec - b.uptime_sec));
+    start = end;
+  }
+  return ordered;
+}
+
+function sortLegacySamples(incoming: AgentSamplePoint[]): AgentSamplePoint[] {
+  // Sort chronologically: within the same boot_id prefer monotonic uptime_sec so an NTP wall-clock
+  // rollback inside an offline ring buffer never reverses cumulative byte counters.
+  return incoming
+    .filter((s) => s && Number.isFinite(s.ts) && s.ts > 0)
+    .map((s) => ({ ...s, ts: Math.floor(s.ts) }))
+    .sort((a, b) => {
+      const aBoot = (a.boot_id || "").trim();
+      const bBoot = (b.boot_id || "").trim();
+      const aUp = Number.isFinite(a.uptime_sec) ? Math.floor(a.uptime_sec) : 0;
+      const bUp = Number.isFinite(b.uptime_sec) ? Math.floor(b.uptime_sec) : 0;
+      if (aBoot && aBoot === bBoot && aUp > 0 && bUp > 0 && aUp !== bUp) {
+        return aUp - bUp;
+      }
+      return a.ts - b.ts;
+    })
+    .slice(-MAX_BATCH_SAMPLES);
+}
+
+// Legacy batches lack a send time, so retain the clock-calibration window.
+// Without a boot/uptime pair only strictly newer seconds can advance billing.
+function legacyCandidates(
+  sorted: AgentSamplePoint[], dedupCursor: number, serverBootId: string, serverUptime: number, nowSec: number
+): AgentSamplePoint[] {
+  return sorted.filter((sample) => {
+    if (sample.ts > dedupCursor) return true;
+    const boot = (sample.boot_id || "").trim();
+    if (!boot || !Number.isFinite(sample.uptime_sec) || sample.uptime_sec <= 0) return false;
+    if (serverBootId && boot !== serverBootId) return true;
+    if (sample.uptime_sec <= serverUptime) return false;
+    if (sample.ts === dedupCursor) return true;
+    const nearWorkerTime = Math.abs(nowSec - sample.ts) <= CLOCK_SKEW_ALIGN_THRESHOLD_SEC;
+    const storedFutureCursor = dedupCursor > nowSec + 120;
+    return nearWorkerTime && (storedFutureCursor || dedupCursor - sample.ts <= 600);
+  });
+}
+
+function readReportCursors(server: ServerRow) {
+  const bootCursors = new Map<string, number[]>();
+  const fallbackSeconds = new Set<number>();
+  try {
+    const parsed = JSON.parse(server.report_boot_cursors_json);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      // Older snapshots used a flat boot -> uptime object. Entries preserve
+      // insertion order even for boot IDs made entirely of digits.
+      const entries = Array.isArray(parsed.boots) ? parsed.boots : Object.entries(parsed);
+      for (const entry of entries) {
+        if (!Array.isArray(entry)) continue;
+        const [boot, values] = entry;
+        if (typeof boot !== "string" || !boot) continue;
+        const uptimes = Array.isArray(values) ? values : [values];
+        const valid = uptimes.filter((n) => Number.isSafeInteger(n) && n > 0);
+        if (valid.length) bootCursors.set(boot, valid);
+      }
+      if (Array.isArray(parsed.seconds)) {
+        for (const ts of parsed.seconds) {
+          if (Number.isSafeInteger(ts) && ts > 0) fallbackSeconds.add(ts);
+        }
+      }
+    }
+  } catch {
+    // The live heartbeat still provides a cursor for upgraded or damaged rows.
+  }
+  const boot = server.boot_id.trim();
+  if (boot && server.uptime_sec > 0 && !bootCursors.has(boot)) {
+    bootCursors.set(boot, [server.uptime_sec]);
+  }
+  return { bootCursors, fallbackSeconds };
+}
+
+function serializeReportCursors(bootCursors: Map<string, number[]>, fallbackSeconds: Set<number>): string {
+  // Retain a full queue of exact sample IDs, plus the last uptime of each
+  // recent closed boot. Never multiply the queue size by the number of boots.
+  const boots = [...bootCursors].slice(-MAX_BATCH_SAMPLES);
+  let remaining = MAX_BATCH_SAMPLES;
+  for (let i = boots.length - 1; i >= 0; i--) {
+    const uptimes = boots[i][1];
+    boots[i][1] = uptimes.slice(-Math.max(1, remaining));
+    remaining -= boots[i][1].length;
+  }
+  return JSON.stringify({ boots, seconds: [...fallbackSeconds].slice(-MAX_BATCH_SAMPLES) });
+}
+
 export async function handleAgentReport(req: Request, env: Env): Promise<Response> {
   const token = extractBearerToken(req);
   if (!token || token.length < 12) {
@@ -90,16 +202,19 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   }
   const body = parsed.data as AgentReportPayload;
 
-  const incoming: AgentSamplePoint[] = [];
-  if (Array.isArray(body.samples)) {
-    incoming.push(...body.samples);
-  } else if (body.sample) {
-    incoming.push(body.sample);
-  }
-
+  const incoming = Array.isArray(body.samples) ? body.samples : body.sample ? [body.sample] : [];
   if (incoming.length === 0) {
     return Response.json({ ok: false, error: "No sample points provided" }, { status: 400 });
   }
+  const requestAck = body.request_ack === true;
+  const sentAt = body.sent_at ?? 0;
+  if (requestAck && incoming.length > MAX_BATCH_SAMPLES) {
+    return Response.json({ ok: false, error: "Too many samples in batch" }, { status: 413 });
+  }
+  if (requestAck && (!Number.isSafeInteger(sentAt) || sentAt <= 0 || !incoming.every(validAckSample))) {
+    return Response.json({ ok: false, error: "Invalid acknowledged batch" }, { status: 400 });
+  }
+  const acknowledgement = requestAck ? { acknowledged: incoming.length } : {};
 
   const tokenHash = await sha256Hex(token);
   const server = await env.DB.prepare(
@@ -115,22 +230,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   const nowSec = Math.floor(Date.now() / 1000);
   const maxAllowedTs = nowSec + 120;
 
-  // Sort chronologically: within the same boot_id prefer monotonic uptime_sec so an NTP wall-clock
-  // rollback inside an offline ring buffer never reverses cumulative byte counters.
-  const sorted = incoming
-    .filter((s) => s && Number.isFinite(s.ts) && s.ts > 0)
-    .map((s) => ({ ...s, ts: Math.floor(s.ts) }))
-    .sort((a, b) => {
-      const aBoot = (a.boot_id || "").trim();
-      const bBoot = (b.boot_id || "").trim();
-      const aUp = Number.isFinite(a.uptime_sec) ? Math.floor(a.uptime_sec) : 0;
-      const bUp = Number.isFinite(b.uptime_sec) ? Math.floor(b.uptime_sec) : 0;
-      if (aBoot && aBoot === bBoot && aUp > 0 && bUp > 0 && aUp !== bUp) {
-        return aUp - bUp;
-      }
-      return a.ts - b.ts;
-    })
-    .slice(-MAX_BATCH_SAMPLES);
+  const sorted = requestAck ? orderAcknowledgedSamples(incoming) : sortLegacySamples(incoming);
 
   if (sorted.length === 0) {
     return Response.json({ ok: false, error: "No valid sample points provided" }, { status: 400 });
@@ -139,65 +239,49 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   // Deduplicate already-ingested points using agent clock cursor (falls back to last_seen_at for pre-migration rows)
   const dedupCursor =
     server.last_sample_ts && server.last_sample_ts > 0 ? server.last_sample_ts : server.last_seen_at;
-  const latestIncoming = sorted[sorted.length - 1];
-  const serverBootId = (server.boot_id || "").trim();
-  const incomingBootId = (latestIncoming.boot_id || "").trim();
-  const sameBootAsServer = Boolean(serverBootId) && Boolean(incomingBootId) && serverBootId === incomingBootId;
-  const bootChangedRollback =
-    Boolean(serverBootId) && Boolean(incomingBootId) && incomingBootId !== serverBootId;
-  const latestIncomingUptime = Number.isFinite(latestIncoming.uptime_sec)
-    ? Math.max(0, Math.floor(latestIncoming.uptime_sec))
-    : 0;
+  const serverBootId = server.boot_id.trim();
   const serverUptime = Math.max(0, Math.floor(server.uptime_sec || 0));
-  const monotonicUptimeOk =
-    !serverUptime || !latestIncomingUptime || latestIncomingUptime >= serverUptime;
-  // Recover when a host previously sent future timestamps (>+120s) and later steps back near real UTC
-  const storedFutureCursor =
-    dedupCursor > nowSec + 120 &&
-    latestIncoming.ts <= nowSec + 120 &&
-    Math.abs(nowSec - latestIncoming.ts) <= 300;
-  // Allow one-time HTTP Date / NTP calibration step-back for fast-clock hosts on the same boot
-  // ONLY when uptime strictly advances, rollback magnitude <= 600s, and new ts is within ±300s of Worker UTC.
-  const isCalibrationPoint = (s: AgentSamplePoint): boolean => {
-    const sBoot = (s.boot_id || "").trim();
-    const sUp = Number.isFinite(s.uptime_sec) ? Math.max(0, Math.floor(s.uptime_sec)) : 0;
-    return Boolean(
-      serverBootId &&
-        sBoot === serverBootId &&
-        sUp > serverUptime &&
-        dedupCursor - s.ts <= 600 &&
-        Math.abs(nowSec - s.ts) <= 300
-    );
-  };
-  const calibratedRollback = isCalibrationPoint(latestIncoming);
-  const legacyNtpRollback =
-    !sameBootAsServer &&
-    latestIncoming.ts < dedupCursor - 90 &&
-    monotonicUptimeOk &&
-    Math.abs(nowSec - latestIncoming.ts) <= 300;
-
-  // Detect VPS NTP/RTC clock rollback, HTTP Date calibration, or reboot-induced clock jump without accepting huge bogus backdates
-  const isClockRollback =
-    dedupCursor > 0 &&
-    latestIncoming.ts <= dedupCursor &&
-    (bootChangedRollback || storedFutureCursor || calibratedRollback || legacyNtpRollback);
-
-  const fresh = isClockRollback
-    ? sorted.filter((s) => {
-        const sBoot = (s.boot_id || "").trim();
-        const sUp = Number.isFinite(s.uptime_sec) ? Math.max(0, Math.floor(s.uptime_sec)) : 0;
-        if (serverBootId && sBoot === serverBootId && sUp > 0) {
-          if (storedFutureCursor) {
-            return sUp > serverUptime;
-          }
-          return isCalibrationPoint(s);
+  const candidates = requestAck ? sorted : legacyCandidates(sorted, dedupCursor, serverBootId, serverUptime, nowSec);
+  const { bootCursors, fallbackSeconds } = readReportCursors(server);
+  const fresh: AgentSamplePoint[] = [];
+  let activeBoot = serverBootId;
+  let newestSecond = dedupCursor;
+  for (const sample of candidates) {
+    const boot = (sample.boot_id || "").trim();
+    const uptime = Math.floor(sample.uptime_sec);
+    if (boot && Number.isSafeInteger(uptime) && uptime > 0) {
+      const uptimes = bootCursors.get(boot);
+      if (uptimes && uptime <= uptimes[uptimes.length - 1]) {
+        // The high-water mark alone cannot prove that a gap was delivered.
+        if (requestAck && !uptimes.includes(uptime)) {
+          return Response.json({ ok: false, error: "Cannot confirm an unknown earlier sample" }, { status: 409 });
         }
-        return true;
-      })
-    : sorted.filter((s) => {
-        if (s.ts > dedupCursor) return true;
-        return isCalibrationPoint(s);
-      });
+        continue;
+      }
+      if (uptimes && boot !== activeBoot) {
+        // A previously closed boot with new counters cannot advance the current baseline.
+        if (requestAck) return Response.json({ ok: false, error: "Unknown sample from a closed boot" }, { status: 409 });
+        continue;
+      }
+      if (uptimes) uptimes.push(uptime);
+      else bootCursors.set(boot, [uptime]);
+      activeBoot = boot;
+    } else {
+      // Without a boot/uptime pair only a recorded second is a known retry.
+      // A single high-water mark can't recognize the start of a lost batch.
+      if (fallbackSeconds.delete(sample.ts)) {
+        fallbackSeconds.add(sample.ts);
+        continue;
+      }
+      if (sample.ts <= newestSecond) {
+        if (requestAck) return Response.json({ ok: false, error: "Cannot confirm a backdated sample without identity" }, { status: 409 });
+        continue;
+      }
+      fallbackSeconds.add(sample.ts);
+    }
+    newestSecond = Math.max(newestSecond, sample.ts);
+    fresh.push(sample);
+  }
   if (fresh.length === 0) {
     // Authentic duplicate retransmission still proves agent liveness; keep last_seen_at fresh
     if (server.status === "offline") {
@@ -288,12 +372,13 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       ok: true,
       accepted: 0,
       deduped: sorted.length,
+      ...acknowledgement,
       server_id: server.id,
     });
   }
 
   // Normalize skewed VPS clocks (>5m off UTC) onto Worker UTC for charts/billing while keeping raw `last_sample_ts` for dedup
-  const latestRawTs = fresh[fresh.length - 1].ts;
+  const latestRawTs = requestAck ? sentAt : fresh[fresh.length - 1].ts;
   const clockShiftSec =
     Math.abs(nowSec - latestRawTs) > CLOCK_SKEW_ALIGN_THRESHOLD_SEC ? nowSec - latestRawTs : 0;
 
@@ -303,16 +388,14 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   let curLastSampleTs = dedupCursor;
   let curUptimeSec = serverUptime;
   let curDetectedNic = (server.detected_nic || "").trim();
+  let nicSampleTs = server.nic_sample_ts ?? dedupCursor;
+  let nicBootId = server.nic_sample_ts === null ? curBootId : server.nic_boot_id;
+  let nicUptime = server.nic_sample_ts === null ? curUptimeSec : server.nic_uptime_sec;
   let curOomKills =
     typeof server.oom_kills === "number" && Number.isFinite(server.oom_kills)
       ? Math.floor(server.oom_kills)
       : -1;
   let oomDeltaCount = 0;
-
-  let cycleKey = server.current_cycle_key;
-  let cycleRx = server.cycle_rx_bytes;
-  let cycleTx = server.cycle_tx_bytes;
-  let trafficAlertLevel = server.traffic_alert_level;
 
   let sparkline: SparkPoint[] = [];
   try {
@@ -336,13 +419,20 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   }
 
   const rawRows: RawRowValues[] = [];
-  const rawRowByTs = new Map<number, RawRowValues>();
   let rebootDetected = false;
   let newBootIdForLog = "";
   let nicChangeLog: { from: string; to: string } | null = null;
 
   const tzOffsetMin = normalizeTzOffsetMin(server.billing_tz_offset_min);
   const cycleOpts = serverBillingCycleOpts(server);
+  // Only the Worker clock advances the live bill. Historical samples still
+  // contribute to charts and advance the NIC baseline across split batches.
+  const cycleKey = computeBillingCycleKey(nowSec, server.billing_reset_day, tzOffsetMin, cycleOpts);
+  const cycleStart = computeCycleStartEpochSec(cycleKey, tzOffsetMin)!;
+  const sameCycle = !server.current_cycle_key || server.current_cycle_key === cycleKey;
+  let cycleRx = sameCycle ? server.cycle_rx_bytes : 0;
+  let cycleTx = sameCycle ? server.cycle_tx_bytes : 0;
+  const trafficAlertLevel = sameCycle ? server.traffic_alert_level : 0;
   const unitBase = normalizeTrafficUnitBase(server.traffic_unit_base);
   const unitGbBytes = bytesPerTrafficGB(unitBase);
   const unitGbLabel = unitBase === 1000 ? "GB" : "GiB";
@@ -352,74 +442,74 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     const sampleUptimeSec = Number.isFinite(pt.uptime_sec)
       ? Math.max(0, Math.floor(pt.uptime_sec))
       : 0;
-    const alignedTs = Math.min(maxAllowedTs, Math.max(1, sampleRawTs + clockShiftSec));
-
-    // Check billing cycle rollover at aligned timestamp in vendor timezone
-    const expectedCycle = computeBillingCycleKey(
-      alignedTs,
-      server.billing_reset_day,
-      tzOffsetMin,
-      cycleOpts
-    );
-    if (cycleKey !== expectedCycle) {
-      cycleKey = expectedCycle;
-      cycleRx = 0;
-      cycleTx = 0;
-      trafficAlertLevel = 0;
+    let alignedTs = Math.min(maxAllowedTs, Math.max(1, sampleRawTs + clockShiftSec));
+    if (alignedTs > nowSec && computeBillingCycleKey(alignedTs, server.billing_reset_day, tzOffsetMin, cycleOpts) !== cycleKey) {
+      alignedTs = nowSec;
     }
 
+    const sampleBoot = (pt.boot_id || "").trim();
     const sampleNic = (pt.nic || "").trim();
-    const delta = computeMonotonicDelta(
-      curBootId,
+    const validNic = pt.nic_counters_valid !== false;
+    const delta = validNic ? computeMonotonicDelta(
+      nicBootId,
       curRawRx,
       curRawTx,
-      curLastSampleTs,
-      (pt.boot_id || "").trim(),
+      nicSampleTs,
+      sampleBoot,
       pt.rx_total_bytes,
       pt.tx_total_bytes,
       curDetectedNic,
       sampleNic,
-      curUptimeSec,
+      nicUptime,
       sampleUptimeSec
-    );
+    ) : { rxDelta: 0, txDelta: 0, firstBaseline: false, outOfOrder: false, rebooted: false, nicChanged: false };
 
     if (delta.nicChanged) {
       nicChangeLog = { from: curDetectedNic, to: sampleNic };
     }
     if (delta.rebooted) {
       rebootDetected = true;
-      newBootIdForLog = (pt.boot_id || "").trim();
+      newBootIdForLog = sampleBoot;
     }
 
-    const rawDt = curLastSampleTs > 0 ? sampleRawTs - curLastSampleTs : 0;
-    const dt = rawDt > 0 ? rawDt : Math.max(1, server.report_interval_sec);
+    const uptimeDt = nicBootId && nicBootId === sampleBoot && nicUptime > 0 ? sampleUptimeSec - nicUptime : 0;
+    const rawDt = nicSampleTs > 0 ? sampleRawTs - nicSampleTs : 0;
+    const dt = uptimeDt > 0 ? uptimeDt : rawDt > 0 ? rawDt : Math.max(1, server.report_interval_sec);
     const rxRate =
-      pt.rx_rate_bps !== undefined && Number.isFinite(pt.rx_rate_bps)
+      !validNic ? 0 : pt.rx_rate_bps !== undefined && Number.isFinite(pt.rx_rate_bps)
         ? Math.max(0, Math.floor(pt.rx_rate_bps))
         : delta.firstBaseline || delta.outOfOrder
           ? 0
           : Math.floor(delta.rxDelta / dt);
     const txRate =
-      pt.tx_rate_bps !== undefined && Number.isFinite(pt.tx_rate_bps)
+      !validNic ? 0 : pt.tx_rate_bps !== undefined && Number.isFinite(pt.tx_rate_bps)
         ? Math.max(0, Math.floor(pt.tx_rate_bps))
         : delta.firstBaseline || delta.outOfOrder
           ? 0
           : Math.floor(delta.txDelta / dt);
 
-    cycleRx += delta.rxDelta;
-    cycleTx += delta.txDelta;
+    if (alignedTs >= cycleStart) {
+      cycleRx += delta.rxDelta;
+      cycleTx += delta.txDelta;
+    }
 
-    if (!delta.outOfOrder) {
-      if (pt.boot_id) curBootId = pt.boot_id.trim();
+    if (validNic && !delta.outOfOrder) {
       if (sampleNic) curDetectedNic = sampleNic;
       curRawRx = Math.max(0, Math.floor(pt.rx_total_bytes || 0));
       curRawTx = Math.max(0, Math.floor(pt.tx_total_bytes || 0));
+      nicSampleTs = sampleRawTs;
+      if (sampleUptimeSec > 0 || (sampleBoot && sampleBoot !== nicBootId)) nicUptime = sampleUptimeSec;
+      if (sampleBoot) nicBootId = sampleBoot;
+    }
+    if (!delta.outOfOrder) {
+      const bootChanged = Boolean(sampleBoot && sampleBoot !== curBootId);
+      if (sampleBoot) curBootId = sampleBoot;
       curLastSampleTs = sampleRawTs;
-      if (sampleUptimeSec > 0) curUptimeSec = sampleUptimeSec;
+      if (sampleUptimeSec > 0 || bootChanged) curUptimeSec = sampleUptimeSec;
 
       if (pt.oom_kills !== undefined && Number.isFinite(pt.oom_kills) && pt.oom_kills >= 0) {
         const sampleOom = Math.floor(pt.oom_kills);
-        if (delta.rebooted || delta.firstBaseline || curOomKills < 0 || sampleOom < curOomKills) {
+        if (bootChanged || delta.rebooted || delta.firstBaseline || curOomKills < 0 || sampleOom < curOomKills) {
           curOomKills = sampleOom;
         } else if (sampleOom > curOomKills) {
           oomDeltaCount += sampleOom - curOomKills;
@@ -447,34 +537,20 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     }
 
     const load1Val = Math.max(0, Math.round((pt.load_1 || 0) * 100) / 100);
-    const existingRaw = rawRowByTs.get(alignedTs);
-    if (existingRaw) {
-      // Merge colliding aligned timestamps (adjacent or non-adjacent after NTP rollback) so byte deltas are never overwritten
-      existingRaw.cpuPct = cpuPct;
-      existingRaw.load1 = load1Val;
-      existingRaw.memPct = memPct;
-      existingRaw.swapPct = swapPct;
-      existingRaw.diskPct = diskPct;
-      existingRaw.rxRate = Math.max(existingRaw.rxRate, rxRate);
-      existingRaw.txRate = Math.max(existingRaw.txRate, txRate);
-      existingRaw.rxDelta += delta.rxDelta;
-      existingRaw.txDelta += delta.txDelta;
-    } else {
-      const row: RawRowValues = {
-        ts: alignedTs,
-        cpuPct,
-        load1: load1Val,
-        memPct,
-        swapPct,
-        diskPct,
-        rxRate,
-        txRate,
-        rxDelta: delta.rxDelta,
-        txDelta: delta.txDelta,
-      };
-      rawRows.push(row);
-      rawRowByTs.set(alignedTs, row);
-    }
+    // Keep capture order for the live snapshot. The raw UPSERT merges collisions
+    // identically within a chunk, across chunks and across requests.
+    rawRows.push({
+      ts: alignedTs,
+      cpuPct,
+      load1: load1Val,
+      memPct,
+      swapPct,
+      diskPct,
+      rxRate,
+      txRate,
+      rxDelta: delta.rxDelta,
+      txDelta: delta.txDelta,
+    });
 
     sparkline.push({
       t: alignedTs,
@@ -500,11 +576,16 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
 
   const statements: D1PreparedStatement[] = [];
 
-  // Multi-row INSERT OR REPLACE INTO metrics_raw (8 rows * 11 params = 88 <= D1 100 bind param limit)
+  // Keep one chart row per second, adding deltas from each newly accepted sample.
   const CHUNK_SIZE = 8;
   for (let i = 0; i < rawRows.length; i += CHUNK_SIZE) {
     const chunk = rawRows.slice(i, i + CHUNK_SIZE);
-    const placeholders = chunk.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ");
+    // A deleted node would skip the UPDATE trigger entirely. Resolve the first
+    // non-null server_id inside the batch so deletion aborts all history writes.
+    const placeholders = chunk.map((_, j) => {
+      const id = i === 0 && j === 0 ? "(SELECT id FROM servers WHERE id = ?)" : "?";
+      return `(${id}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+    }).join(", ");
     const binds: unknown[] = [];
     for (const r of chunk) {
       binds.push(
@@ -523,9 +604,16 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     }
     statements.push(
       env.DB.prepare(
-        `INSERT OR REPLACE INTO metrics_raw
+        `INSERT INTO metrics_raw
          (server_id, ts, cpu_pct, load_1, mem_pct, swap_pct, disk_pct, rx_rate_bps, tx_rate_bps, rx_delta_bytes, tx_delta_bytes)
-         VALUES ${placeholders}`
+         VALUES ${placeholders}
+         ON CONFLICT(server_id, ts) DO UPDATE SET
+           cpu_pct = excluded.cpu_pct, load_1 = excluded.load_1, mem_pct = excluded.mem_pct,
+           swap_pct = excluded.swap_pct, disk_pct = excluded.disk_pct,
+           rx_rate_bps = MAX(metrics_raw.rx_rate_bps, excluded.rx_rate_bps),
+           tx_rate_bps = MAX(metrics_raw.tx_rate_bps, excluded.tx_rate_bps),
+           rx_delta_bytes = metrics_raw.rx_delta_bytes + excluded.rx_delta_bytes,
+           tx_delta_bytes = metrics_raw.tx_delta_bytes + excluded.tx_delta_bytes`
       ).bind(...binds)
     );
   }
@@ -1030,12 +1118,22 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         tx_rate_bps = ?,
         last_raw_rx_bytes = ?,
         last_raw_tx_bytes = ?,
+        nic_sample_ts = ?,
+        nic_boot_id = ?,
+        nic_uptime_sec = ?,
         detected_nic = CASE WHEN ? != '' THEN ? ELSE detected_nic END,
         sparkline_json = ?,
         current_cycle_key = ?,
         cycle_rx_bytes = ?,
         cycle_tx_bytes = ?,
         traffic_alert_level = ?,
+        report_boot_cursors_json = ?,
+        report_revision = CASE
+          WHEN token_hash = ? AND current_cycle_key = ? AND cycle_rx_bytes = ? AND cycle_tx_bytes = ?
+            AND billing_reset_day = ? AND billing_tz_offset_min = ? AND billing_cycle_type = ?
+            AND billing_cycle_days = ? AND billing_anchor_date = ? AND billing_mode = ?
+            AND monthly_quota_gb = ? AND traffic_unit_base = ? AND traffic_alert_level = ? THEN ?
+          ELSE -1 END,
         last_seen_at = ?,
         last_sample_ts = ?,
         offline_since = 0,
@@ -1081,6 +1179,9 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       latestRaw.txRate,
       curRawRx,
       curRawTx,
+      nicSampleTs,
+      nicBootId,
+      nicUptime,
       curDetectedNic,
       curDetectedNic,
       JSON.stringify(sparkline),
@@ -1088,6 +1189,21 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       cycleRx,
       cycleTx,
       trafficAlertLevel,
+      serializeReportCursors(bootCursors, fallbackSeconds),
+      tokenHash,
+      server.current_cycle_key,
+      server.cycle_rx_bytes,
+      server.cycle_tx_bytes,
+      server.billing_reset_day,
+      server.billing_tz_offset_min,
+      server.billing_cycle_type,
+      server.billing_cycle_days,
+      server.billing_anchor_date,
+      server.billing_mode,
+      server.monthly_quota_gb,
+      server.traffic_unit_base,
+      server.traffic_alert_level,
+      server.report_revision + 1,
       nowSec,
       curLastSampleTs,
       nowSec,
@@ -1138,12 +1254,19 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         server.id,
         server.name,
         "网络抖动缓存补传自愈",
-        `链路恢复后一次性补传 ${fresh.length} 条内存缓存采样（未超过 ${Math.round(server.offline_threshold_sec / 60)} 分钟离线告警阈值），历史曲线与月流量零丢失。`
+        `链路恢复后，本批已写入 ${fresh.length} 条缓存采样。`
       )
     );
   }
 
-  await env.DB.batch(statements);
+  try {
+    await env.DB.batch(statements);
+  } catch (err) {
+    if (/stale report snapshot|NOT NULL constraint failed: metrics_raw\.server_id/.test(String(err))) {
+      return Response.json({ ok: false, error: "Concurrent report or billing update; retry this batch" }, { status: 409 });
+    }
+    throw err;
+  }
   if (hasCompletedHourBackfill || server.last_seen_at === 0 || wasOffline) {
     invalidateServerHistoryCache(server.id);
   }
@@ -1412,6 +1535,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   return Response.json({
     ok: true,
     accepted: fresh.length,
+    ...acknowledgement,
     server_id: server.id,
     cycle_key: cycleKey,
   });

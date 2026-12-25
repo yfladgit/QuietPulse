@@ -68,7 +68,7 @@ let freshRoToken: { token: string; label: string } | null = null;
 let cfUsageCache: CfUsageResponse | null = null;
 const PASSKEY_HINT_STORAGE_KEY = "qp-passkey-bound";
 let serverTimeSec = Math.floor(Date.now() / 1000);
-let workerVersion = "1.5.1";
+let workerVersion = "1.5.2";
 let projectMeta: ProjectMeta = {
   update_check_enabled: true,
   repo: "yfladgit/QuietPulse",
@@ -3962,6 +3962,7 @@ async function bootstrap(): Promise<void> {
         updated?: number;
         created?: number;
         notify_restored?: boolean;
+        recalibration_ids?: string[];
         error?: string;
       };
       if (!resp.ok || !res.ok) {
@@ -3973,6 +3974,13 @@ async function bootstrap(): Promise<void> {
       }
       await refreshOverview();
       await loadNotifySettingsForm(true);
+      if (res.recalibration_ids?.length) {
+        const ids = res.recalibration_ids.join(", ");
+        window.alert(tr(
+          `以下节点的计费周期已变更，已保留原有累计。请按云商账单重新校准已用流量。\n${ids}`,
+          `Billing cycles changed for these nodes. Existing usage was retained. Recalibrate usage using your provider's records.\n${ids}`
+        ));
+      }
       const createdNote =
         res.created && res.created > 0
           ? tr(
@@ -4223,6 +4231,7 @@ async function bootstrap(): Promise<void> {
         id?: string;
         token?: string;
         error?: string;
+        recalibration_required?: boolean;
       };
       if (!resp.ok || !res.ok) {
         errEl.textContent = res.error || tr("保存失败", "Failed to save");
@@ -4236,6 +4245,12 @@ async function bootstrap(): Promise<void> {
       }
 
       await closeDialogSmooth($("editor-dialog") as HTMLDialogElement);
+      if (res.recalibration_required) {
+        window.alert(tr(
+          "计费周期已保存。历史数据不足，已保留原有累计。请根据云商账单重新校准已用流量。",
+          "Billing cycle saved. Existing usage was retained because historical data is incomplete. Recalibrate usage using your provider's records."
+        ));
+      }
       await refreshOverview();
       if (mode === "create" && res.id) {
         openScriptDialog(res.id);

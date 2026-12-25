@@ -1,4 +1,5 @@
 import {
+  HOURLY_RETENTION_SEC,
   bytesPerTrafficGB,
   computeBillableBytes,
   computeBillingCycleKey,
@@ -18,7 +19,6 @@ import type { Env, ServerRow } from "./types";
 import { checkUpstreamRelease, isUpdateCheckEnabled } from "./updates";
 
 const RAW_RETENTION_SEC = 8 * 86400; // 8 days of 1m raw samples (covers 24h chart & 7d late-backfill/cycle recompute)
-const HOURLY_RETENTION_SEC = 180 * 86400; // 180 days of 1h aggregates (exceeds 1-3 month requirement)
 const EVENTS_RETENTION_SEC = 365 * 86400; // 1 year of event logs
 const ROLLUP_SERVER_CHUNK_SIZE = 50; // Keeps IN (...) + 2 time bounds safely under D1 100 bind param limit
 
@@ -344,7 +344,8 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
 
   for (const s of servers) {
     // Keep cycle key fresh even on quiet/offline nodes when crossing billing reset day (in vendor timezone)
-    // Optimistic lock `AND current_cycle_key = ?` prevents wiping new-cycle traffic already written at reset midnight
+    // A different rule can reuse the old date key. Check the rule as well as
+    // the key before clearing totals from the snapshot read above.
     const tzOffsetMin = normalizeTzOffsetMin(s.billing_tz_offset_min);
     const expectedCycle = computeBillingCycleKey(
       nowSec,
@@ -356,9 +357,11 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
       await env.DB.prepare(
         `UPDATE servers
          SET current_cycle_key = ?, cycle_rx_bytes = 0, cycle_tx_bytes = 0, traffic_alert_level = 0, updated_at = ?
-         WHERE id = ? AND current_cycle_key = ?`
+         WHERE id = ? AND current_cycle_key = ? AND billing_reset_day = ? AND billing_tz_offset_min = ?
+           AND billing_cycle_type = ? AND billing_cycle_days = ? AND billing_anchor_date = ?`
       )
-        .bind(expectedCycle, nowSec, s.id, s.current_cycle_key)
+        .bind(expectedCycle, nowSec, s.id, s.current_cycle_key, s.billing_reset_day, s.billing_tz_offset_min,
+          s.billing_cycle_type, s.billing_cycle_days, s.billing_anchor_date)
         .run();
     }
 

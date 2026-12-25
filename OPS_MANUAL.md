@@ -1,6 +1,6 @@
 # QuietPulse 部署与运维排障手册（小白 & AI 实施版）
 
-> **适用版本**：QuietPulse Worker `v1.5.1`（D1 Migrations `0001`–`0008`） / Go Agent `v1.5.1`  
+> **适用版本**：QuietPulse Worker `v1.5.2`（D1 Migrations `0001`–`0009`） / Go Agent `v1.5.2`
 > **适用对象**：零基础运维小白（按步骤复制执行即可） & 接手本项目的 AI Coding Agent（附机器可执行规范、约束红线与验收断言）  
 > **文档范围**：覆盖从 0 到 1 部署、节点接入/升级/轮换/卸载、日常发版与备份回滚、12 类高频故障排查与速查命令。  
 > **安全声明**：本文档不含任何密码、Token、私钥、真实域名或个人邮箱；首次部署前请先执行 `cp worker/wrangler.example.jsonc worker/wrangler.jsonc` 并按实际环境替换其中的 `<YOUR_DOMAIN>` / `<YOUR_D1_DATABASE_ID>`（`worker/wrangler.jsonc` 已被 `.gitignore` 忽略，切勿提交个人生产配置）。
@@ -28,7 +28,7 @@
    │  · 独立低权用户 qpagent + systemd 只读沙箱 (MemoryMax=32M, CPUQuota=5%)
    │  · 零入站监听端口、无 Ping 拨测、无 WebSSH、无自动更新
    │  · 每 60s 发起 1 次 HTTPS POST (关闭 HTTP Keep-Alive，发完即断)
-   │  · 断网时内存环形缓存 120 点 (2 小时)，恢复后单次批量补传
+   │  · 断网时内存环形缓存 120 点 (2 小时)，恢复后按请求体积拆批补传
    ▼  HTTPS POST /api/v1/report  (Header: Authorization: Bearer <每机独立Token>)
 [Cloudflare Workers + Static Assets]
    ├── 静态前端 (worker/public/* + _headers CSP 安全头) ──► 浏览器管理面板
@@ -57,13 +57,14 @@
 | `worker/migrations/0006_v130_precision_and_alerts.sql` | 新增单节点进制基准、账单时区、独立流量池开关、`cpu_steal_pct` 与持续资源异常状态位 |
 | `worker/migrations/0007_v140_telemetry_mute_and_channels.sql` | 新增 OOM 累计计数、双栈 TCP 计数、多挂载点磁盘、维护静音窗与多通道通知状态 |
 | `worker/migrations/0008_v150_billing_and_alerts.sql` | 新增固定 N 天滚动计费周期、自动顺延到期日与持续 TCP 连接异常连击计数 |
+| `worker/migrations/0009_report_reliability.sql` | 新增网卡有效计数基线、启动周期样本游标与报告并发修订号 |
 | `worker/src/index.ts` | Worker 路由入口、同源 CSRF 防护、`qpro_` 只读令牌 3 路由白名单、`Cache-Control: no-store` 安全响应头、`/releases/*` 边缘代理分发与 `scheduled` Cron 入口 |
 | `worker/src/auth.ts` | HMAC-SHA256 签名 Cookie 鉴权、内存态 IP 登录与 Passkey 挑战限流、生产 fail-closed 保护 |
 | `worker/src/passkey.ts` | 零依赖原生 WebAuthn / Passkey 硬件免密注册与登录验签（Web Crypto ES256 / Ed25519、防克隆） |
 | `worker/src/ro-tokens.ts` | 可吊销只读 API 令牌（`qpro_` 前缀 0 D1 读快速拦截、SHA-256 哈希、读取零 D1 写、独立防爆破限流） |
 | `worker/src/cf-usage.ts` | 可选 Cloudflare GraphQL 真实 UTC 日 D1/Workers 用量自观测（AES-256-GCM 密文库 + 5 分钟 Isolate 缓存） |
 | `worker/src/api.ts` | 管理端 REST API（总览含只读脱敏投影、历史曲线、节点增删改排序/维护静音、Token 轮换、多通道通知、只读令牌与 CF 用量管理） |
-| `worker/src/ingest.ts` | Agent 心跳写入、HTTP `Date` 快钟回调兼容、NTP 回拨恢复、碰撞时间戳合并、网卡变更重设基线、流量/资源/OOM/TCP 持续边沿告警与恢复通知 |
+| `worker/src/ingest.ts` | Agent 心跳写入、HTTP `Date` 快钟回调兼容、NTP 回拨恢复、启动周期样本去重、碰撞时间戳合并、网卡变更重设基线、流量/资源/OOM/TCP 持续边沿告警与恢复通知 |
 | `worker/src/enroll.ts` | 单次自动接入码管理与原子核销（`DELETE ... RETURNING` 用过即作废 + CF 原生地理判别） |
 | `worker/src/cron.ts` | 1 分钟乐观锁离线检测与并发恢复闭环、3h 回溯每小时汇总、每周健康周报、每日 09:00（UTC+8）自动续期/续费提醒与主键范围清理 |
 | `worker/src/billing.ts` | 自然月与固定 N 天滚动周期计算、开机重启 `boot_id` 续算、换网卡重设基线、单/双向计费与历史增量回溯重算 |
@@ -80,7 +81,7 @@
 | `worker/scripts/predeploy-check.mjs` | `pnpm run deploy` 前置防呆守卫（确保 `database_id` 有效且静态托管模式下 `public/releases/` 资产完整未篡改） |
 | `worker/scripts/smoke-check.mjs` | 独立生产 6 项冒烟验收脚本（`pnpm run smoke`，本机与云端工作流复用） |
 | `worker/public/releases/` | 同源托管的静态 Agent 二进制（Linux/FreeBSD × `amd64`/`arm64` 与 `SHA256SUMS.txt`，已被 `.gitignore` 忽略） |
-| `worker/test/core.test.mjs` | 45 项核心单测与 `node:sqlite` 集成测试（加载全部 8 份迁移 SQL，覆盖 Passkey/只读令牌/SMTP/Webhook/边缘代理/部署守卫/查询计划/i18n/DOM 完整性校验） |
+| `worker/test/core.test.mjs` | 核心单测与 `node:sqlite` 集成测试（加载全部 9 份迁移 SQL，覆盖 Passkey/只读令牌/SMTP/Webhook/边缘代理/部署守卫/查询计划/i18n/DOM 完整性校验） |
 | `docs/widgets/quietpulse-scriptable.js` | 官方零依赖 iOS Scriptable 桌面小组件脚本（配合 `qpro_` 只读令牌使用） |
 | `agent/cmd/qp-agent/main.go` | Go Agent 主程序（无 Keep-Alive 短连接、HTTP `Date` 零外联校时、停机信号排空补采、多优选 IP 故障切换与 120–180 点内存缓冲） |
 | `agent/internal/collector/collector.go` | Linux/FreeBSD 只读采集器（sysfs 虚拟网卡过滤、嵌套 cgroup 核数/内存配额、ZFS 同池去重、`CPU Steal %`、OOM Kill、双栈 TCP 与多挂载点磁盘） |
@@ -173,7 +174,7 @@ npx wrangler d1 create quietpulse-db --location apac
 
 > 将终端输出的 `database_id` 填入 `worker/wrangler.jsonc` 的 `d1_databases[0].database_id`。
 
-3. **对远程与本地 D1 执行全部表结构迁移**（当前包含 `0001_init.sql`–`0007_v140_telemetry_mute_and_channels.sql` 共 7 份）：
+3. **对远程与本地 D1 执行全部表结构迁移**（当前包含 `0001_init.sql`–`0009_report_reliability.sql` 共 9 份）：
 
 ```powershell
 Set-Location "<PROJECT_DIR>\worker"
@@ -182,7 +183,7 @@ pnpm run db:migrate:remote
 pnpm run db:migrate:local
 ```
 
-> **预期结果**：7 份迁移文件状态全部显示 `✅`。
+> **预期结果**：9 份迁移均已应用。升级已有库时，Wrangler 只执行新增的迁移。
 
 ### 2.4 配置域名、变量与生产 Secret
 
@@ -297,7 +298,7 @@ QuietPulse 默认通过你的 Worker 同源托管 **4 平台静态二进制（`l
 
 #### 方式 0（最简推荐，免安装 Go）：一键拉取并校验官方预编译二进制
 
-- **全自动（推荐，同时完成构建、39 项单测与部署）**：
+- **全自动（推荐，同时完成构建、全量测试与部署）**：
 ```powershell
 Set-Location "<PROJECT_DIR>\worker"
 pnpm run upgrade -- --skip-git
@@ -452,7 +453,9 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- \
 
 ### 3.3 已有节点无感原地升级 Agent（不更换 Token，通用一条命令）
 
-当你发布了新版 Agent（如升级到 `v1.5.1` 获取基于 HTTP `Date` 零外联时钟校准、嵌套容器 cgroup 核数识别、ZFS 同池容量去重、OOM 杀进程监测、双栈 TCP 连接数与多磁盘挂载点）时，**所有已接入机器无论 `amd64` 还是 `arm64` 都只需跑下面这同一条命令**，强制通过 ELF + SHA-256 校验、自动同步最新只读沙箱，并**原封不动保留 `/etc/quietpulse/agent.env`（含独立 Token、优选 IP、磁盘挂载点与累计流量）**：
+升级到 `v1.5.2` 时，先应用 D1 迁移 `0009`，部署 Worker 并完成冒烟验收，再升级 Agent。旧 Worker 会把网卡读取失败时的零值当作真实计数。静态托管时，请确认 `worker/public/releases/` 中的二进制和校验清单来自本次构建或同一版本的 Release。
+
+在已接入的 `amd64` 或 `arm64` 主机执行以下命令。安装器会校验 ELF 与 SHA-256，沿用 `/etc/quietpulse/agent.env` 中的 Token、优选 IP 和挂载点配置。流量累计保存在 D1。
 
 ```bash
 curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --upgrade-only
@@ -509,7 +512,11 @@ sudo systemctl restart qp-agent.service
 | **Oracle Cloud ARM 免费机** | `单向出站 (tx_only)` | `1`（配额 `10000 GB`） | 永久免费，到期日留空，价格备注填 `永久免费` |
 | **常见海外 KVM（如日本/美国 VPS）** | `双向 (bidirectional)`（部分商家为 `tx_only` 或 `max_dir`） | 账单开通日（如 `18` / `19`） | 以商家控制台流量条口径为准 |
 
-- **自动续算原理**：首次接入从 `0` 基线起步（不把开机前几个月的历史流量算进本月）；中途系统重启靠内核 `boot_id` 自动无损续算；网卡切换（如去掉 `safeline-ce`）自动重设基线不产生暴涨；跨重置日（UTC+8 零点）自动归零进入新周期；在面板修改重置日或手动校准已用流量时会同步更新 `current_cycle_key`，不会被 Cron 清零。
+- 首次有效读数建立网卡基线，保留新建时的手动校准值。更换网卡后重新建立基线。新 Agent 上报 `nic_counters_valid: false` 时，Worker 保留网卡名、计数和采样时间，继续记录 CPU、内存等指标。旧 Agent 省略该字段时沿用原有计数逻辑，空读与真实归零可能呈现相同的零值。
+- Worker 按当前时间和节点账单时区确定计费周期。上周期补传的增量进入历史曲线，并更新网卡基线。当前账单只累加本周期的增量。
+- Agent 默认缓存 120 点，最多 180 点。队列存放在内存中，进程退出会丢失未送达的点，队列满时新采样会挤出最早的点。每次请求最多 256 KiB。Worker 在整批写入成功或识别为重传后返回 `acknowledged`，表示从队首起已处理的样本数。Agent 仅移除确认的前缀，响应丢失或收到 HTTP 409 时保留待发样本。
+- Worker 用 `boot_id` 和 `uptime_sec` 识别样本，保留最近 180 个样本的身份和最近 180 个启动周期的游标。同秒不同样本的流量增量合并到一条历史记录。请求确认时，若较早的运行时间缺少接收记录，Worker 返回 HTTP 409，Agent 保留队列。
+- 缺少启动标识或有效运行时间时，以采样秒数去重，同秒样本可能合并为一次。新 Agent 会保留这类待确认样本的原始时间戳。旧 Worker 仅在整批接收或明确整批去重时兼容确认。
 
 ### 3.8 彻底卸载 Agent
 
@@ -529,7 +536,7 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --uninstal
 
 > **防踩坑提示**：改过 `worker/web/*` 后务必用 `pnpm run deploy`（会自动先跑 `build:web` 同步 `worker/public/`），不要直接裸跑 `npx wrangler deploy`。
 
-- **日常跟随上游新版本一键升级（推荐）**：自动拉取最新代码、下载并校验 4 平台 Agent 二进制、执行 D1 增量迁移、运行全量 39 项自测并部署 Worker（仅改本地代码时可加 `-- --skip-git`）：
+- **日常跟随上游新版本一键升级（推荐）**：自动拉取最新代码、下载并校验 4 平台 Agent 二进制、执行 D1 增量迁移、运行全量测试并部署 Worker（仅改本地代码时可加 `-- --skip-git`）：
 
 ```powershell
 Set-Location "<PROJECT_DIR>\worker"
@@ -666,13 +673,14 @@ sudo ls -la /etc/quietpulse/agent.env
 - **排查**：点击节点卡片打开详情弹窗，查看右栏 **「网卡」**，或在 D1 查 `detected_nic`：
   - 若看到类似 `eth0,safeline-ce`、`eth0,xxx-br` 等多个网卡名，说明宿主机装了自定义命名的容器/WAF 网桥或 TUN 接口，且 Agent 仍是旧版本 `v1.0`。
 - **修复**：
-  1. 先按 **3.3 节**将主机 Agent 升级到 `v1.5.1`（已内置 Linux sysfs `/bridge`、`/tun_flags` 与 `uevent` 虚拟接口自动排除，覆盖自定义网桥、TUN 与 WireGuard/VXLAN 接口）。
+  1. 先按 **3.3 节**将主机 Agent 升级到 `v1.5.2`（已内置 Linux sysfs `/bridge`、`/tun_flags` 与 `uevent` 虚拟接口自动排除，覆盖自定义网桥、TUN 与 WireGuard/VXLAN 接口）。
   2. 若仍有双物理网卡（如公网 `eth0` + 内网 `eth1`）只想采公网口，在 `/etc/quietpulse/agent.env` 设置 `QP_IFACE=eth0` 并执行 `sudo systemctl restart qp-agent.service`。
   3. 后端检测到 `detected_nic` 变化会自动静默重设基线（不叠加历史流量），最后在面板编辑弹窗 **「高级设置 → 校准已用流量」** 按云商后台对齐一次即可。
 
 ### 5.6 修改账单重置日或校准已用流量后数值不对
 
-- **说明**：当前代码（`worker/src/api.ts`）在修改 `billing_reset_day` 或填写 `manual_used_gb` 时，会自动把 `current_cycle_key` 对齐到新重置日并重置 `max_dir`/`tx_only` 的旧 `cycle_rx_bytes`。
+- 修改计费周期后，若本期起点相同，系统保留已校准的累计值。若起点超出 180 天保留窗口，或重算时缺少记录、小时归档跨越账单边界且无法拆分，系统保留原有累计并提示重新校准。请对照云商账单，在「编辑节点 → 高级设置 → 校准已用流量」填写当前用量。
+- 每次最多导入 200 个节点，备份内的节点 ID 必须唯一。已有节点按完整 ID 恢复配置，计费周期变更时保留累计并列出需校准的节点。若保存或导入时提示数据已变更，请刷新后重试。
 - **排查**：若数值与预期不符，先核对 D1 中该节点的 `billing_mode`、`billing_reset_day`、`current_cycle_key`、`cycle_rx_bytes`、`cycle_tx_bytes`（见 6.2 诊断 SQL #1），确认 `billing_mode` 没有选错（例如腾讯云轻量错选成 `bidirectional` 会把入站 RX 也加进去）。
 
 ### 5.7 自动接入后国内服务器显示的城市不对（例如上海机显示成北京）
@@ -696,7 +704,7 @@ sudo ls -la /etc/quietpulse/agent.env
 ### 5.10 详情弹窗里处理器显示「待升级 Agent 获取」或版本为 `v1.0`
 
 - **原因**：该主机运行的是早期 `v1.0` 二进制（只读请求头识别出 `v1.0`，尚未上报 `cpu_model`、`virt_type`、`load_15`）。
-- **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.5.1`，1 分钟内字段全部补齐。
+- **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.5.2`，1 分钟内字段全部补齐。
 
 ### 5.11 7 天 / 30 天 / 90 天历史图表异常，或怀疑 Cron 未执行
 

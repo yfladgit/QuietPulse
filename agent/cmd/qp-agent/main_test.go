@@ -1,13 +1,140 @@
 package main
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"quietpulse/agent/internal/collector"
 )
+
+func TestDrainReportsSplitsActualJSONAndKeepsUnconfirmedSuffix(t *testing.T) {
+	samples := make([]collector.SamplePoint, 150)
+	for i := range samples {
+		samples[i] = collector.SamplePoint{Ts: int64(i + 1), NIC: strings.Repeat("网&", 160)}
+	}
+	payload := reportPayload{OSInfo: strings.Repeat("\"", 200), Samples: samples}
+	var confirmed []collector.SamplePoint
+	var unconfirmed []collector.SamplePoint
+	calls := 0
+	send := func(body []byte, sent int) (reportAck, error) {
+		calls++
+		if len(body) > 256*1024 {
+			t.Fatalf("request is %d bytes", len(body))
+		}
+		var request reportPayload
+		if err := json.Unmarshal(body, &request); err != nil {
+			t.Fatal(err)
+		}
+		if len(request.Samples) != sent {
+			t.Fatalf("sent count %d does not match payload size %d", sent, len(request.Samples))
+		}
+		if calls == 2 {
+			unconfirmed = append(unconfirmed, request.Samples...)
+			return reportAck{}, io.ErrUnexpectedEOF
+		}
+		if calls == 3 && !reflect.DeepEqual(request.Samples, unconfirmed) {
+			t.Fatal("lost response did not retry the same queued prefix")
+		}
+		confirmed = append(confirmed, request.Samples...)
+		return reportAck{OK: true, Acknowledged: len(request.Samples)}, nil
+	}
+	n, err := drainReports(payload, send)
+	if err == nil || n <= 0 || n >= len(samples) {
+		t.Fatalf("expected partial completion, got %d, %v", n, err)
+	}
+	payload.Samples = samples[n:]
+	n, err = drainReports(payload, send)
+	if err != nil || n != len(payload.Samples) || !reflect.DeepEqual(confirmed, samples) {
+		t.Fatalf("retry did not confirm the complete queue: %d, %v", n, err)
+	}
+	n, err = drainReports(payload, func([]byte, int) (reportAck, error) { return reportAck{OK: true}, nil })
+	if err == nil || n != 0 {
+		t.Fatalf("unconfirmed success discarded %d samples: %v", n, err)
+	}
+}
+
+func TestDrainReportsSendsOnlySuffixAfterPartialConfirmation(t *testing.T) {
+	payload := reportPayload{RequestAck: true, SentAt: 100, Samples: []collector.SamplePoint{{Ts: 1}, {Ts: 2}, {Ts: 3}}}
+	var batches [][]int64
+	confirmed, err := drainReports(payload, func(body []byte, sent int) (reportAck, error) {
+		var batch reportPayload
+		if err := json.Unmarshal(body, &batch); err != nil {
+			t.Fatal(err)
+		}
+		var timestamps []int64
+		for _, point := range batch.Samples {
+			timestamps = append(timestamps, point.Ts)
+		}
+		batches = append(batches, timestamps)
+		if len(batches) == 1 {
+			return reportAck{OK: true, Acknowledged: 2}, nil
+		}
+		return reportAck{}, io.ErrUnexpectedEOF
+	})
+	if err == nil || confirmed != 2 || !reflect.DeepEqual(batches, [][]int64{{1, 2, 3}, {3}}) {
+		t.Fatalf("partial confirmation: batches=%v confirmed=%d error=%v", batches, confirmed, err)
+	}
+}
+
+func TestLostLegacyResponseCanRecoverWithANewSampleQueued(t *testing.T) {
+	payload := reportPayload{Samples: []collector.SamplePoint{{Ts: 1}, {Ts: 2}}}
+	var first []byte
+	calls := 0
+	confirmed, err := drainReports(payload, func(body []byte, sent int) (reportAck, error) {
+		calls++
+		if calls == 1 {
+			first = body
+			// The previous response for point 1 was lost. Only point 2 is new.
+			return decodeReportAck([]byte(`{"ok":true,"accepted":1}`), sent)
+		}
+		if !reflect.DeepEqual(body, first) {
+			t.Fatal("legacy ambiguity should retry the exact batch")
+		}
+		return decodeReportAck([]byte(`{"ok":true,"accepted":0,"deduped":2}`), sent)
+	})
+	if err != nil || confirmed != 2 || calls != 2 {
+		t.Fatalf("legacy retry: confirmed=%d calls=%d error=%v", confirmed, calls, err)
+	}
+}
+
+func TestDecodeReportAckFallsBackForLegacyWorker(t *testing.T) {
+	for _, body := range []string{
+		`{"ok":true}`,
+		`{"ok":true,"accepted":1}`,
+		`{"ok":true,"accepted":1,"deduped":2}`,
+		`{"ok":true,"accepted":3,"deduped":null}`,
+		`{"ok":true,"accepted":null,"deduped":3}`,
+		`{"ok":true,"accepted":3,"acknowledged":null}`,
+		`{"ok":true,"accepted":3,"acknowledged":0}`,
+		`{"ok":true,"acknowledged":4}`,
+	} {
+		ack, err := decodeReportAck([]byte(body), 3)
+		if err == nil && ack.Acknowledged > 0 {
+			t.Errorf("ambiguous acknowledgement released samples: %s", body)
+		}
+	}
+	duplicate, err := decodeReportAck([]byte(`{"ok":true,"accepted":0,"deduped":3}`), 3)
+	if err != nil || duplicate.Acknowledged != 3 {
+		t.Fatalf("legacy duplicate response should release all three: %#v, %v", duplicate, err)
+	}
+	ack, err := decodeReportAck([]byte("{\"ok\":true,\"accepted\":3}"), 3)
+	if err != nil || !ack.OK || ack.Acknowledged != 3 {
+		t.Fatalf("legacy success was not acknowledged: %#v, %v", ack, err)
+	}
+	ack, err = decodeReportAck([]byte("{\"ok\":true,\"acknowledged\":2}"), 3)
+	if err != nil || ack.Acknowledged != 2 {
+		t.Fatalf("precise acknowledgement was not preserved: %#v, %v", ack, err)
+	}
+	ack, err = decodeReportAck([]byte("{\"ok\":false}"), 3)
+	if err != nil || ack.OK || ack.Acknowledged != 0 {
+		t.Fatalf("failed response was incorrectly acknowledged: %#v, %v", ack, err)
+	}
+}
 
 func TestParseResolveIPs(t *testing.T) {
 	cases := []struct {
@@ -124,6 +251,21 @@ func TestShouldCollectShutdownSample(t *testing.T) {
 	}
 }
 
+func TestClockCorrectionKeepsTimestampOnlyRetriesIdentifiable(t *testing.T) {
+	first := time.Unix(1800000000, 0)
+	second := first.Add(time.Minute)
+	ring := []collector.SamplePoint{
+		{Ts: first.Unix(), BootID: "boot", UptimeSec: 60},
+		{Ts: second.Unix(), BootID: "boot", UptimeSec: 0},
+	}
+	// A dropped ACK may be followed by a new clock offset. The second
+	// point's only usable retry identity is its original timestamp.
+	reanchorRingTimestamps(ring, []time.Time{first, second}, second.Add(time.Minute), 2*time.Minute)
+	if ring[1].Ts != second.Unix() || ring[0].Ts >= ring[1].Ts {
+		t.Fatalf("clock correction changed a timestamp-only retry or its order: %d, %d", ring[0].Ts, ring[1].Ts)
+	}
+}
+
 func TestClockCalibratorAndRingReanchor(t *testing.T) {
 	var cal clockCalibrator
 	baseUTC := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
@@ -192,9 +334,9 @@ func TestClockCalibratorAndRingReanchor(t *testing.T) {
 	c1 := c0.Add(60 * time.Second)
 	c2 := c1.Add(60 * time.Second)
 	ring := []collector.SamplePoint{
-		{Ts: c0.Unix()},
-		{Ts: c1.Unix()},
-		{Ts: c2.Unix()},
+		{Ts: c0.Unix(), BootID: "boot", UptimeSec: 60},
+		{Ts: c1.Unix(), BootID: "boot", UptimeSec: 120},
+		{Ts: c2.Unix(), BootID: "boot", UptimeSec: 180},
 	}
 	reanchorRingTimestamps(ring, []time.Time{c0, c1, c2}, c2, -120*time.Second)
 	if ring[0].Ts != baseUTC.Unix() || ring[1].Ts != baseUTC.Unix()+60 || ring[2].Ts != baseUTC.Unix()+120 {
@@ -202,5 +344,3 @@ func TestClockCalibratorAndRingReanchor(t *testing.T) {
 			ring[0].Ts, ring[1].Ts, ring[2].Ts, baseUTC.Unix(), baseUTC.Unix()+60, baseUTC.Unix()+120)
 	}
 }
-
-

@@ -1,6 +1,6 @@
 /* =========================================================================
    QuietPulse Zero-Backend Interactive Static Demo Shim
-   Intercepts /api/v1/* in browser memory so the authentic v1.5.1 QuietPulse
+   Intercepts /api/v1/* in browser memory so the authentic v1.5.2 QuietPulse
    dashboard runs with zero servers, zero secrets, and zero external requests.
    ========================================================================= */
 (function initQuietPulseDemo() {
@@ -10,7 +10,7 @@
   const GB_BIN = 1024 ** 3;
   const GB_DEC = 1_000_000_000;
   const MB = 1024 ** 2;
-  const WORKER_VERSION = "1.5.1";
+  const WORKER_VERSION = "1.5.2";
   const DEMO_ORIGIN = "https://pulse.example.com";
 
   // Allow explicit ?theme=dark or ?theme=light embed/link override (per Modern Web Guidance)
@@ -151,7 +151,7 @@
       .toLowerCase()
       .replace(/[^a-z0-9-]+/g, "-")
       .replace(/^-+|-+$/g, "")
-      .slice(0, 42);
+      .slice(0, 32);
     return cleaned || `node-${Math.random().toString(36).slice(2, 7)}`;
   }
 
@@ -216,7 +216,7 @@
         cpu_cores: 1,
         cpu_model: "AMD EPYC 7763 64-Core Processor",
         virt_type: "KVM",
-        agent_version: "1.5.1",
+        agent_version: WORKER_VERSION,
         boot_id: "tokyo-ed-6240-4a9c-9f12",
         uptime_sec: 18 * 86400 + 14200,
         cpu_pct: 4.8,
@@ -270,7 +270,7 @@
         cpu_cores: 4,
         cpu_model: "Ampere Altra Neoverse-N1",
         virt_type: "KVM",
-        agent_version: "1.5.1",
+        agent_version: WORKER_VERSION,
         boot_id: "oracle-s-8f21-41bb-a72c",
         uptime_sec: 146 * 86400 + 38100,
         cpu_pct: 19.4,
@@ -328,7 +328,7 @@
         cpu_cores: 2,
         cpu_model: "Intel Xeon Platinum 8369B @ 2.70GHz",
         virt_type: "KVM",
-        agent_version: "1.5.1",
+        agent_version: WORKER_VERSION,
         boot_id: "cn-shang-19da-4e88-b310",
         uptime_sec: 63 * 86400 + 8200,
         cpu_pct: 13.8,
@@ -382,7 +382,7 @@
         cpu_cores: 1,
         cpu_model: "AMD EPYC 7443P 24-Core Processor",
         virt_type: "LXC",
-        agent_version: "1.5.1",
+        agent_version: WORKER_VERSION,
         boot_id: "hk-bgp-m-402f-4b11-8c9a",
         uptime_sec: 31 * 86400 + 21600,
         cpu_pct: 7.6,
@@ -486,7 +486,7 @@
         cpu_cores: 2,
         cpu_model: "AMD EPYC 7K62 48-Core Processor",
         virt_type: "KVM",
-        agent_version: "1.5.1",
+        agent_version: WORKER_VERSION,
         boot_id: "cn-guang-54c0-49f1-81ee",
         uptime_sec: 120 * 86400 + 5400,
         cpu_pct: 9.6,
@@ -639,7 +639,7 @@
         severity: "info",
         title: "网络抖动缓存补传自愈",
         title_en: "Network jitter backfilled",
-        detail: "晚高峰链路恢复后一次性补传 9 条内存环形缓存采样（未超过 12 分钟离线告警阈值），历史曲线与月流量零丢失。",
+        detail: "链路恢复后，本批已写入 9 条缓存采样。",
         detail_en: "Replayed 9 buffered samples after brief congestion (under 12m threshold); zero metric or traffic loss.",
         notified: 0,
         notify_channel: "",
@@ -1077,7 +1077,8 @@
       const unitBase = Number(body.traffic_unit_base) === 1000 ? 1000 : 1024;
       const tz = Number.isFinite(Number(body.billing_tz_offset_min)) ? Number(body.billing_tz_offset_min) : 480;
       const manualGB = typeof body.manual_used_gb === "number" && Number.isFinite(body.manual_used_gb) ? Math.max(0, body.manual_used_gb) : 0;
-      const manualBytes = Math.round(manualGB * bytesPerUnit(unitBase));
+      const manualBytes = Math.floor(manualGB * bytesPerUnit(unitBase));
+      const manualRx = (body.billing_mode || "bidirectional") === "bidirectional" ? Math.floor(manualBytes / 2) : 0;
       const newSrv = {
         id,
         name,
@@ -1097,8 +1098,8 @@
         billing_tz_offset_min: tz,
         exclude_from_total: Boolean(body.exclude_from_total),
         cycle_key: computeCycleKey(Number(body.billing_reset_day) || 1, t, tz),
-        cycle_rx_bytes: 0,
-        cycle_tx_bytes: manualBytes,
+        cycle_rx_bytes: manualRx,
+        cycle_tx_bytes: manualBytes - manualRx,
         cycle_billable_bytes: manualBytes,
         traffic_pct: 0,
         days_until_reset: 0,
@@ -1620,13 +1621,40 @@
       if (body.format !== "quietpulse-backup-v1" || !Array.isArray(body.servers)) {
         return jsonResponse({ ok: false, error: "不支持的备份格式（仅支持 quietpulse-backup-v1）" }, 400);
       }
+      if (body.servers.length > 200) {
+        return jsonResponse({ ok: false, error: "一次最多导入 200 个节点，请拆分备份后重试" }, 413);
+      }
       let updated = 0;
       let created = 0;
-      body.servers.slice(0, 200).forEach((item, idx) => {
-        if (!item || typeof item !== "object" || !item.name) return;
-        const id = slugify(item.id || item.name);
+      const nodes = new Map();
+      const numericFields = ["billing_reset_day", "monthly_quota_gb", "offline_threshold_sec", "report_interval_sec", "sort_order", "billing_tz_offset_min"];
+      for (const item of body.servers) {
+        if (!item || typeof item.name !== "string" || !item.name.trim()) {
+          return jsonResponse({ ok: false, error: "备份中有节点缺少名称" }, 400);
+        }
+        if (numericFields.some((key) => item[key] != null && !Number.isFinite(Number(item[key])))) {
+          return jsonResponse({ ok: false, error: "备份中有节点的数值配置无效" }, 400);
+        }
+        const backupId = item.id ?? "";
+        if (typeof backupId !== "string" || (backupId && !/^[a-z0-9][a-z0-9-]{0,63}$/.test(backupId))) {
+          return jsonResponse({ ok: false, error: "备份中的节点 ID 无效" }, 400);
+        }
+        const id = backupId || slugify(item.name);
+        if (!backupId && state.servers.some((s) => s.id === id)) {
+          return jsonResponse({ ok: false, error: "备份节点缺少 ID，名称与已有节点冲突" }, 400);
+        }
+        if (nodes.has(id)) return jsonResponse({ ok: false, error: "备份中存在重复的节点 ID：" + id }, 400);
+        nodes.set(id, item);
+      }
+      const recalibrationIds = [];
+      nodes.forEach((item, id) => {
         const existing = state.servers.find((s) => s.id === id);
         if (existing) {
+          const cycleFields = ["billing_cycle_type", "billing_cycle_days", "billing_anchor_date", "billing_reset_day", "billing_tz_offset_min"];
+          if (cycleFields.some((key) => item[key] !== undefined && item[key] !== existing[key])) recalibrationIds.push(id);
+          if (typeof item.billing_reset_day === "number") existing.billing_reset_day = item.billing_reset_day;
+          if (typeof item.billing_tz_offset_min === "number") existing.billing_tz_offset_min = item.billing_tz_offset_min;
+          if (typeof item.billing_mode === "string") existing.billing_mode = item.billing_mode;
           existing.name = String(item.name).trim();
           if (item.region_code) existing.region_code = String(item.region_code).toUpperCase();
           if (typeof item.region_label === "string") existing.region_label = item.region_label;
@@ -1656,7 +1684,7 @@
             region_label: String(item.region_label || ""),
             is_domestic: Boolean(item.is_domestic),
             token_hint: `${token.slice(0, 10)}...${token.slice(-4)}`,
-            sort_order: typeof item.sort_order === "number" ? item.sort_order : (state.servers.length + idx + 1) * 10,
+            sort_order: typeof item.sort_order === "number" ? item.sort_order : (state.servers.length + 1) * 10,
             primary_nic: String(item.primary_nic || ""),
             billing_mode: item.billing_mode || "bidirectional",
             billing_reset_day: Number(item.billing_reset_day) || 1,
@@ -1717,7 +1745,7 @@
           created += 1;
         }
       });
-      return jsonResponse({ ok: true, updated, created, notify_restored: Boolean(body.notify) });
+      return jsonResponse({ ok: true, updated, created, notify_restored: Boolean(body.notify), recalibration_ids: recalibrationIds });
     }
 
     if (path === "/api/v1/auth/ro-tokens" && method === "GET") {

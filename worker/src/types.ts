@@ -149,6 +149,11 @@ export interface ServerRow {
 
   last_seen_at: number;
   last_sample_ts?: number;
+  nic_sample_ts: number | null;
+  nic_boot_id: string;
+  nic_uptime_sec: number;
+  report_boot_cursors_json: string;
+  report_revision: number;
   offline_since: number;
   offline_notified?: number;
   last_alert_at: number;
@@ -177,6 +182,7 @@ export interface AgentSamplePoint {
   rx_rate_bps?: number;
   tx_rate_bps?: number;
   nic?: string;
+  nic_counters_valid?: boolean;
   oom_kills?: number;
   tcp_inuse?: number;
   tcp_tw?: number;
@@ -191,6 +197,8 @@ export interface AgentReportPayload {
   cpu_model?: string;
   virt_type?: string;
   agent_version?: string;
+  request_ack?: boolean;
+  sent_at?: number;
   sample?: AgentSamplePoint;
   samples?: AgentSamplePoint[];
 }
