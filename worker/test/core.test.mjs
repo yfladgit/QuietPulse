@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { build } from "esbuild";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -3811,6 +3812,38 @@ test("POSIX sh installer supports Linux systemd/OpenRC, OpenWrt procd, FreeBSD r
   assert.ok(script.includes("wget -q") && script.includes("fetch -q"), "must fall back cleanly to wget / FreeBSD fetch");
   assert.ok(script.includes('BIN_NAME="qp-agent-${OS_SLUG}-${ARCH}"'), "must select Linux or FreeBSD static binary");
 });
+
+// Expand the installer's service templates with the same nounset mode as /bin/sh.
+// Variables belonging to the init system must survive until the service starts.
+for (const [init, header] of [["OpenRC", "#!/sbin/openrc-run"], ["FreeBSD", "#!/bin/sh\n# PROVIDE: qp_agent"]]) {
+  test(`installer renders a working ${init} service under set -u`, (t) => {
+    const script = installer.buildAgentInstallScript("https://pulse.example.com", {});
+    const template = [...script.matchAll(/<<EOF\n([\s\S]*?)\nEOF\n/g)].find(([, body]) => body.startsWith(header));
+    assert.ok(template, `Missing ${init} service template`);
+    const gitShell = join(process.env.ProgramFiles || "C:/Program Files", "Git", "bin", "sh.exe");
+    const shell = process.platform === "win32" && existsSync(gitShell) ? gitShell : "sh";
+    const render = spawnSync(shell, ["-eu"], {
+      encoding: "utf8",
+      input: ["AGENT_BIN=/usr/local/bin/qp-agent", "QP_USER=qpagent", "QP_GROUP=qpagent", "cat " + template[0]].join("\n"),
+    });
+    if (process.platform === "win32" && render.error?.code === "ENOENT") return t.skip("POSIX sh unavailable");
+    assert.equal(render.status, 0, render.stderr);
+    const service = render.stdout;
+    assert.ok(service.includes("/usr/local/bin/qp-agent"));
+    if (init === "OpenRC") {
+      assert.ok(service.includes('pidfile="/run/${RC_SVCNAME}.pid"'));
+      assert.ok(service.includes('command_user="qpagent:qpagent"'));
+      assert.ok(service.includes('key="${line%%=*}"'));
+      assert.ok(service.includes('val="${line#*=}"'));
+      assert.ok(service.includes('export "${key}=${val}"'));
+    } else {
+      assert.ok(service.includes(': ${qp_agent_enable:="YES"}'));
+      assert.ok(service.includes('pidfile="/var/run/${name}.pid"'));
+      assert.ok(service.includes('-P ${pidfile} -u qpagent'));
+      assert.ok(service.includes('run_rc_command "$1"'));
+    }
+  });
+}
 
 test("Bilingual English alert templates (alertLocale='en') format Offline, OOM, Traffic, and Weekly Digest in English", async () => {
   const db = createTestD1();
