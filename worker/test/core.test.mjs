@@ -3827,12 +3827,12 @@ function runInstallerShell(t, lines) {
 
 test("batch upgrade stops on failure and uses only supported Agent options", (t) => {
   const command = webFormat.buildBatchUpgradeCommand("https://pulse.example.com");
+  assert.doesNotMatch(command, /qp-agent\s+--version/);
   const mocks = [
     'set +e',
     'ssh() { echo "host $1"; [ "$failure" != ssh ] && (eval "$2"); }',
     'curl() { [ "$failure" = empty ] && return 0; echo "installer"; [ "$failure" != download ]; }',
     'sudo() { read -r script && [ "$script" = installer ] && [ "$*" = "sh -s -- --upgrade-only" ] && [ "$failure" != install ]; }',
-    'qp-agent() { return 2; }',
     'PATH=/no-external-commands',
   ];
   for (const failure of ["none", "ssh", "empty", "download", "install"]) {
