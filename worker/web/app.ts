@@ -7,6 +7,7 @@ import {
 import {
   DEFAULT_FX_RATES_TO_CNY,
   billingModeLabel,
+  buildBatchUpgradeCommand,
   buildUpgradeCommand,
   bytesPerTrafficGB,
   compareSemver,
@@ -1360,10 +1361,6 @@ async function loadAndRenderEvents(): Promise<void> {
 }
 
 // ---------------- Manage, Installer & Settings Panel ----------------
-
-function buildBatchUpgradeCommand(origin: string): string {
-  return `for h in host1 host2; do echo "==> $h"; ssh "$h" 'curl -fsSL ${origin}/install-agent.sh | sudo sh -s -- --upgrade-only && qp-agent --version'; done`;
-}
 
 function buildUninstallCommand(origin: string): string {
   return `curl -fsSL ${origin}/install-agent.sh | sudo sh -s -- --uninstall`;

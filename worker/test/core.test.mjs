@@ -3813,6 +3813,37 @@ test("POSIX sh installer supports Linux systemd/OpenRC, OpenWrt procd, FreeBSD r
   assert.ok(script.includes('BIN_NAME="qp-agent-${OS_SLUG}-${ARCH}"'), "must select Linux or FreeBSD static binary");
 });
 
+function runInstallerShell(t, lines) {
+  const gitShell = join(process.env.ProgramFiles || "C:/Program Files", "Git", "bin", "sh.exe");
+  const shell = process.platform === "win32" && existsSync(gitShell) ? gitShell : "sh";
+  const result = spawnSync(shell, ["-eu"], { encoding: "utf8", input: lines.join("\n") });
+  if (process.platform === "win32" && result.error?.code === "ENOENT") {
+    t.skip("POSIX sh unavailable");
+    return;
+  }
+  assert.ifError(result.error);
+  return result;
+}
+
+test("batch upgrade stops on failure and uses only supported Agent options", (t) => {
+  const command = webFormat.buildBatchUpgradeCommand("https://pulse.example.com");
+  const mocks = [
+    'set +e',
+    'ssh() { echo "host $1"; [ "$failure" != ssh ] && (eval "$2"); }',
+    'curl() { [ "$failure" = empty ] && return 0; echo "installer"; [ "$failure" != download ]; }',
+    'sudo() { read -r script && [ "$script" = installer ] && [ "$*" = "sh -s -- --upgrade-only" ] && [ "$failure" != install ]; }',
+    'qp-agent() { return 2; }',
+    'PATH=/no-external-commands',
+  ];
+  for (const failure of ["none", "ssh", "empty", "download", "install"]) {
+    const result = runInstallerShell(t, [...mocks, "failure=" + failure, command]);
+    if (!result) return;
+    assert.equal(result.status === 0, failure === "none", result.stderr);
+    assert.ok(result.stdout.includes("host host1"));
+    assert.equal(result.stdout.includes("host host2"), failure === "none");
+  }
+});
+
 // Expand the installer's service templates with the same nounset mode as /bin/sh.
 // Variables belonging to the init system must survive until the service starts.
 for (const [init, header] of [["OpenRC", "#!/sbin/openrc-run"], ["FreeBSD", "#!/bin/sh\n# PROVIDE: qp_agent"]]) {
@@ -3820,13 +3851,10 @@ for (const [init, header] of [["OpenRC", "#!/sbin/openrc-run"], ["FreeBSD", "#!/
     const script = installer.buildAgentInstallScript("https://pulse.example.com", {});
     const template = [...script.matchAll(/<<EOF\n([\s\S]*?)\nEOF\n/g)].find(([, body]) => body.startsWith(header));
     assert.ok(template, `Missing ${init} service template`);
-    const gitShell = join(process.env.ProgramFiles || "C:/Program Files", "Git", "bin", "sh.exe");
-    const shell = process.platform === "win32" && existsSync(gitShell) ? gitShell : "sh";
-    const render = spawnSync(shell, ["-eu"], {
-      encoding: "utf8",
-      input: ["AGENT_BIN=/usr/local/bin/qp-agent", "QP_USER=qpagent", "QP_GROUP=qpagent", "cat " + template[0]].join("\n"),
-    });
-    if (process.platform === "win32" && render.error?.code === "ENOENT") return t.skip("POSIX sh unavailable");
+    const render = runInstallerShell(t, [
+      "AGENT_BIN=/usr/local/bin/qp-agent", "QP_USER=qpagent", "QP_GROUP=qpagent", "cat " + template[0],
+    ]);
+    if (!render) return;
     assert.equal(render.status, 0, render.stderr);
     const service = render.stdout;
     assert.ok(service.includes("/usr/local/bin/qp-agent"));

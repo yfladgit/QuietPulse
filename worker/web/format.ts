@@ -194,6 +194,16 @@ export function buildUpgradeCommand(origin: string): string {
   return `curl -fsSL ${cleanOrigin}/install-agent.sh | sudo sh -s -- --upgrade-only`;
 }
 
+export function buildBatchUpgradeCommand(origin: string): string {
+  const cleanOrigin = origin.replace(/\/+$/, "");
+  return `(
+  for h in host1 host2; do
+    echo "==> $h"
+    ssh "$h" 'script=$(curl -fsSL ${cleanOrigin}/install-agent.sh) && test -n "$script" && printf "%s\\n" "$script" | sudo sh -s -- --upgrade-only' || exit 1
+  done
+)`;
+}
+
 export async function copyTextWithFeedback(btn: HTMLElement, text: string): Promise<boolean> {
   if (!text) return false;
   let copied = false;
