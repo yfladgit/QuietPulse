@@ -111,7 +111,15 @@ import {
   setCachedHistoryPayload,
   type HistoryRange,
 } from "./history-cache";
-import type { BillingCycleType, BillingMode, DiskMountItem, Env, ServerRow, SparkPoint } from "./types";
+import type {
+  BillingCycleHistoryRow,
+  BillingCycleType,
+  BillingMode,
+  DiskMountItem,
+  Env,
+  ServerRow,
+  SparkPoint,
+} from "./types";
 
 export { invalidateServerHistoryCache, resetHistoryCacheForTest };
 
@@ -1577,9 +1585,42 @@ export async function handleDeleteServer(serverId: string, env: Env): Promise<Re
     env.DB.prepare("DELETE FROM servers WHERE id = ?").bind(serverId),
     env.DB.prepare("DELETE FROM metrics_raw WHERE server_id = ?").bind(serverId),
     env.DB.prepare("DELETE FROM metrics_hourly WHERE server_id = ?").bind(serverId),
+    env.DB.prepare("DELETE FROM billing_cycle_history WHERE server_id = ?").bind(serverId),
   ]);
   invalidateServerHistoryCache(serverId);
   return Response.json({ ok: true });
+}
+
+export async function handleServerBillingHistory(
+  serverId: string,
+  url: URL,
+  env: Env
+): Promise<Response> {
+  const limitRaw = Number(url.searchParams.get("limit") || "12");
+  const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(24, Math.floor(limitRaw))) : 12;
+
+  const exists = await env.DB.prepare("SELECT id FROM servers WHERE id = ?")
+    .bind(serverId)
+    .first<{ id: string }>();
+  if (!exists) {
+    return Response.json({ ok: false, error: "节点不存在" }, { status: 404 });
+  }
+
+  const res = await env.DB.prepare(
+    `SELECT cycle_key, cycle_type, billing_mode, unit_base, quota_gb, rx_bytes, tx_bytes, billable_bytes, price_label, archived_at
+     FROM billing_cycle_history
+     WHERE server_id = ?
+     ORDER BY cycle_key DESC
+     LIMIT ?`
+  )
+    .bind(serverId, limit)
+    .all<Omit<BillingCycleHistoryRow, "server_id">>();
+
+  return Response.json({
+    ok: true,
+    server_id: serverId,
+    cycles: res.results,
+  });
 }
 
 async function reconstructCycleBytesFromHistory(

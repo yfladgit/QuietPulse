@@ -26,12 +26,14 @@ export interface ServerAlertOverrides {
 
 export interface BillingCycleHistoryItem {
   cycle_key: string;
+  cycle_type?: string;
+  billing_mode: string;
+  unit_base: number;
+  quota_gb: number;
   rx_bytes: number;
   tx_bytes: number;
   billable_bytes: number;
-  quota_gb: number;
-  billing_mode: string;
-  traffic_unit_base: number;
+  price_label?: string;
   archived_at: number;
 }
 

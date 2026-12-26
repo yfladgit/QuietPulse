@@ -1,8 +1,9 @@
-import type { BillingCycleType, BillingMode, ServerRow } from "./types";
+import type { BillingCycleType, BillingMode, Env, ServerRow } from "./types";
 
 const DEFAULT_TZ_OFFSET_MIN = 480; // Asia/Shanghai (UTC+8)
 export const WORKER_VERSION = "1.5.4";
 export const HOURLY_RETENTION_SEC = 180 * 86400;
+export const BILLING_ARCHIVE_RETENTION_SEC = 730 * 86400; // 24 months of archived billing cycles
 
 export interface BillingCycleOptions {
   cycleType?: BillingCycleType | string | null;
@@ -430,4 +431,70 @@ export function extendExpiryDateDays(
     baseUtc = Date.UTC(today.year, today.month - 1, today.day);
   }
   return formatUtcDateYMD(baseUtc + safeDays * 86400000);
+}
+
+/**
+ * Builds an atomic upsert statement that snapshots the server's closing billing cycle into
+ * `billing_cycle_history` directly from the live `servers` row inside the same D1.batch as
+ * the rollover UPDATE. Guarded by the exact billing rule predicate so stale snapshots or
+ * concurrent rule edits never archive phantom rows, and monotonic `WHERE excluded.billable_bytes
+ * >= billing_cycle_history.billable_bytes` prevents a racing rollover from clobbering larger totals.
+ */
+export function buildArchiveBillingCycleStmt(
+  env: Env,
+  s: Pick<
+    ServerRow,
+    | "id"
+    | "current_cycle_key"
+    | "billing_reset_day"
+    | "billing_tz_offset_min"
+    | "billing_cycle_type"
+    | "billing_cycle_days"
+    | "billing_anchor_date"
+  >,
+  archivedAtSec: number
+): D1PreparedStatement {
+  return env.DB.prepare(
+    `INSERT INTO billing_cycle_history
+       (server_id, cycle_key, cycle_type, billing_mode, unit_base, quota_gb, rx_bytes, tx_bytes, billable_bytes, price_label, archived_at)
+     SELECT
+       id,
+       current_cycle_key,
+       billing_cycle_type,
+       billing_mode,
+       traffic_unit_base,
+       monthly_quota_gb,
+       cycle_rx_bytes,
+       cycle_tx_bytes,
+       CASE billing_mode
+         WHEN 'tx_only' THEN cycle_tx_bytes
+         WHEN 'max_dir' THEN CASE WHEN cycle_rx_bytes >= cycle_tx_bytes THEN cycle_rx_bytes ELSE cycle_tx_bytes END
+         ELSE cycle_rx_bytes + cycle_tx_bytes
+       END,
+       price_label,
+       ?
+     FROM servers
+     WHERE id = ? AND current_cycle_key = ? AND billing_reset_day = ? AND billing_tz_offset_min = ?
+       AND billing_cycle_type = ? AND billing_cycle_days = ? AND billing_anchor_date = ?
+     ON CONFLICT(server_id, cycle_key) DO UPDATE SET
+       cycle_type = excluded.cycle_type,
+       billing_mode = excluded.billing_mode,
+       unit_base = excluded.unit_base,
+       quota_gb = excluded.quota_gb,
+       rx_bytes = excluded.rx_bytes,
+       tx_bytes = excluded.tx_bytes,
+       billable_bytes = excluded.billable_bytes,
+       price_label = excluded.price_label,
+       archived_at = excluded.archived_at
+     WHERE excluded.billable_bytes >= billing_cycle_history.billable_bytes`
+  ).bind(
+    archivedAtSec,
+    s.id,
+    s.current_cycle_key,
+    s.billing_reset_day,
+    s.billing_tz_offset_min,
+    s.billing_cycle_type,
+    s.billing_cycle_days,
+    s.billing_anchor_date
+  );
 }

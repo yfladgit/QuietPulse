@@ -1,5 +1,7 @@
 import {
+  BILLING_ARCHIVE_RETENTION_SEC,
   HOURLY_RETENTION_SEC,
+  buildArchiveBillingCycleStmt,
   bytesPerTrafficGB,
   computeBillableBytes,
   computeBillingCycleKey,
@@ -358,15 +360,25 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
       serverBillingCycleOpts(s)
     );
     if (s.current_cycle_key && s.current_cycle_key !== expectedCycle) {
-      await env.DB.prepare(
-        `UPDATE servers
-         SET current_cycle_key = ?, cycle_rx_bytes = 0, cycle_tx_bytes = 0, traffic_alert_level = 0, updated_at = ?
-         WHERE id = ? AND current_cycle_key = ? AND billing_reset_day = ? AND billing_tz_offset_min = ?
-           AND billing_cycle_type = ? AND billing_cycle_days = ? AND billing_anchor_date = ?`
-      )
-        .bind(expectedCycle, nowSec, s.id, s.current_cycle_key, s.billing_reset_day, s.billing_tz_offset_min,
-          s.billing_cycle_type, s.billing_cycle_days, s.billing_anchor_date)
-        .run();
+      await env.DB.batch([
+        buildArchiveBillingCycleStmt(env, s, nowSec),
+        env.DB.prepare(
+          `UPDATE servers
+           SET current_cycle_key = ?, cycle_rx_bytes = 0, cycle_tx_bytes = 0, traffic_alert_level = 0, updated_at = ?
+           WHERE id = ? AND current_cycle_key = ? AND billing_reset_day = ? AND billing_tz_offset_min = ?
+             AND billing_cycle_type = ? AND billing_cycle_days = ? AND billing_anchor_date = ?`
+        ).bind(
+          expectedCycle,
+          nowSec,
+          s.id,
+          s.current_cycle_key,
+          s.billing_reset_day,
+          s.billing_tz_offset_min,
+          s.billing_cycle_type,
+          s.billing_cycle_days,
+          s.billing_anchor_date
+        ),
+      ]);
     }
 
     // Offline edge transition: online -> offline (optimistic lock prevents racing with incoming heartbeat)
@@ -831,6 +843,9 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
 
     await env.DB.batch([
       ...purgeStmts,
+      env.DB.prepare("DELETE FROM billing_cycle_history WHERE archived_at < ?").bind(
+        nowSec - BILLING_ARCHIVE_RETENTION_SEC
+      ),
       env.DB.prepare("DELETE FROM events WHERE ts < ?").bind(nowSec - EVENTS_RETENTION_SEC),
       ...expiredMetaStmts,
       env.DB.prepare(

@@ -24,6 +24,7 @@ import {
   handleReorderServers,
   handleRotateToken,
   handleSendDigestNow,
+  handleServerBillingHistory,
   handleServerHistory,
   handleSystemUpdateCheck,
   handleTestNotify,
@@ -184,6 +185,13 @@ export default {
           if (roHistMatch && method === "GET") {
             return withSecurityHeaders(await handleServerHistory(roHistMatch[1], url, env), true);
           }
+          const roBillMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)\/billing-history$/.exec(pathname);
+          if (roBillMatch && method === "GET") {
+            return withSecurityHeaders(
+              await handleServerBillingHistory(roBillMatch[1], url, env),
+              true
+            );
+          }
 
           return withSecurityHeaders(
             Response.json(
@@ -301,6 +309,13 @@ export default {
         const histMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)\/history$/.exec(pathname);
         if (histMatch && method === "GET") {
           return withSecurityHeaders(await handleServerHistory(histMatch[1], url, env), true);
+        }
+        const billHistMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)\/billing-history$/.exec(pathname);
+        if (billHistMatch && method === "GET") {
+          return withSecurityHeaders(
+            await handleServerBillingHistory(billHistMatch[1], url, env),
+            true
+          );
         }
 
         const rotateMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)\/rotate-token$/.exec(pathname);

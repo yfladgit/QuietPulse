@@ -4130,4 +4130,54 @@ input.qp-input[aria-invalid="true"] {
   flex-wrap: wrap;
 }
 
+/* ================= Billing Cycle Archive Drawer (v1.6.0) ================= */
+.qp-billing-archive-details {
+  margin-block-start: 0.9rem;
+}
+
+.qp-billing-archive-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.qp-billing-archive-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.qp-billing-bar-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-inline-size: 7.5rem;
+}
+
+.qp-billing-bar-track {
+  flex: 1 1 4rem;
+  block-size: 6px;
+  border-radius: 999px;
+  background: var(--surface-inset);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.qp-billing-bar-fill {
+  block-size: 100%;
+  border-radius: 999px;
+  background: var(--c-cyan);
+}
+
+.qp-billing-bar-fill.warn {
+  background: var(--c-amber);
+}
+
+.qp-billing-bar-fill.crit {
+  background: var(--c-rose);
+}
+
+
 

@@ -1742,3 +1742,222 @@ test("v1.5.0 M2: rolling N-day billing cycle, remaining value FinOps, auto-renew
   assert.equal(legacyRow.auto_renew, 0);
   assert.equal(legacyRow.auto_renew_months, 1);
 });
+
+test("v1.6.0 M3: Billing cycle atomic archival (Cron & Ingest), 24-month purge, API, RFC 5545 .ics & CSV export", async () => {
+  const db = createTestD1();
+  const env = { DB: db, ALERT_EMAIL_PROVIDER: "console" };
+  const GB = 1024 ** 3;
+
+  // 1. Cron rollover archives closing cycle atomically before resetting totals
+  const crCron = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Tokyo-Archive-Cron",
+          billing_mode: "tx_only",
+          billing_reset_day: 1,
+          monthly_quota_gb: 500,
+          traffic_unit_base: 1000,
+        }),
+      }),
+      env
+    )
+  ).json();
+
+  const feb01Utc = Math.floor(Date.UTC(2026, 1, 1, 2, 0, 0) / 1000); // 2026-02-01 10:00 UTC+8
+  await db
+    .prepare(
+      "UPDATE servers SET current_cycle_key = '2026-01-01', cycle_rx_bytes = ?, cycle_tx_bytes = ?, status = 'online', last_seen_at = ? WHERE id = ?"
+    )
+    .bind(80 * GB, 120 * GB, feb01Utc - 30, crCron.id)
+    .run();
+
+  await cron.runScheduledTasks(env, feb01Utc * 1000);
+
+  const afterCronSrv = await db
+    .prepare("SELECT current_cycle_key, cycle_rx_bytes, cycle_tx_bytes FROM servers WHERE id = ?")
+    .bind(crCron.id)
+    .first();
+  assert.equal(afterCronSrv.current_cycle_key, "2026-02-01");
+  assert.equal(afterCronSrv.cycle_rx_bytes, 0);
+  assert.equal(afterCronSrv.cycle_tx_bytes, 0);
+
+  const histResp1 = await api.handleServerBillingHistory(
+    crCron.id,
+    new URL(`https://pulse.example.com/api/v1/servers/${crCron.id}/billing-history?limit=12`),
+    env
+  );
+  assert.equal(histResp1.status, 200);
+  const hist1 = await histResp1.json();
+  assert.equal(hist1.cycles.length, 1);
+  assert.equal(hist1.cycles[0].cycle_key, "2026-01-01");
+  assert.equal(hist1.cycles[0].rx_bytes, 80 * GB);
+  assert.equal(hist1.cycles[0].tx_bytes, 120 * GB);
+  assert.equal(hist1.cycles[0].billable_bytes, 120 * GB); // tx_only!
+  assert.equal(hist1.cycles[0].quota_gb, 500);
+  assert.equal(hist1.cycles[0].unit_base, 1000);
+
+  // 2. Duplicate/monotonic archive protection: a smaller rollover for the same cycle_key cannot clobber larger archived totals
+  await db
+    .prepare("UPDATE servers SET current_cycle_key = '2026-01-01', cycle_rx_bytes = ?, cycle_tx_bytes = ? WHERE id = ?")
+    .bind(1 * GB, 2 * GB, crCron.id)
+    .run();
+  await cron.runScheduledTasks(env, (feb01Utc + 60) * 1000);
+  const histAfterDup = await (
+    await api.handleServerBillingHistory(
+      crCron.id,
+      new URL(`https://pulse.example.com/api/v1/servers/${crCron.id}/billing-history`),
+      env
+    )
+  ).json();
+  assert.equal(histAfterDup.cycles[0].billable_bytes, 120 * GB, "monotonic WHERE must keep larger archived cycle");
+
+  // 3. Ingest rollover archives closing cycle atomically inside the same batch
+  const crIngest = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "SG-Archive-Ingest",
+          billing_mode: "bidirectional",
+          billing_reset_day: 1,
+          monthly_quota_gb: 1000,
+        }),
+      }),
+      env
+    )
+  ).json();
+  const nowSec = Math.floor(Date.now() / 1000);
+  await db
+    .prepare(
+      "UPDATE servers SET current_cycle_key = '2020-01-01', cycle_rx_bytes = ?, cycle_tx_bytes = ?, status = 'online', last_seen_at = ?, last_sample_ts = ?, boot_id = 'b-arch', detected_nic = 'eth0', last_raw_rx_bytes = 1000, last_raw_tx_bytes = 1000 WHERE id = ?"
+    )
+    .bind(30 * GB, 45 * GB, nowSec - 60, nowSec - 60, crIngest.id)
+    .run();
+  const repResp = await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${crIngest.token}` },
+      body: JSON.stringify({
+        samples: [
+          {
+            ts: nowSec - 5,
+            boot_id: "b-arch",
+            uptime_sec: 200,
+            cpu_pct: 5,
+            load_1: 0.1,
+            mem_used_bytes: 100,
+            mem_total_bytes: 1000,
+            disk_used_bytes: 100,
+            disk_total_bytes: 1000,
+            rx_total_bytes: 2000,
+            tx_total_bytes: 3000,
+            nic: "eth0",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  assert.equal(repResp.status, 200);
+  const ingHist = await (
+    await api.handleServerBillingHistory(
+      crIngest.id,
+      new URL(`https://pulse.example.com/api/v1/servers/${crIngest.id}/billing-history`),
+      env
+    )
+  ).json();
+  assert.equal(ingHist.cycles.length, 1);
+  assert.equal(ingHist.cycles[0].cycle_key, "2020-01-01");
+  assert.equal(ingHist.cycles[0].billable_bytes, 75 * GB);
+
+  // 4. Daily retention purge removes rows older than 24 months (730d) while preserving recent cycles
+  const mar02Utc = Math.floor(Date.UTC(2026, 2, 2, 2, 0, 0) / 1000); // 2026-03-02 10:00 UTC+8
+  await db
+    .prepare(
+      "INSERT INTO billing_cycle_history (server_id, cycle_key, cycle_type, billing_mode, unit_base, quota_gb, rx_bytes, tx_bytes, billable_bytes, price_label, archived_at) VALUES (?, '2023-01-01', 'monthly', 'bidirectional', 1024, 500, 100, 100, 200, '', ?)"
+    )
+    .bind(crCron.id, mar02Utc - 800 * 86400)
+    .run();
+  await cron.runScheduledTasks(env, mar02Utc * 1000);
+  const afterPurge = await (
+    await api.handleServerBillingHistory(
+      crCron.id,
+      new URL(`https://pulse.example.com/api/v1/servers/${crCron.id}/billing-history`),
+      env
+    )
+  ).json();
+  assert.equal(afterPurge.cycles.some((c) => c.cycle_key === "2023-01-01"), false);
+  assert.equal(afterPurge.cycles.some((c) => c.cycle_key === "2026-01-01"), true);
+
+  // 5. handleDeleteServer cleans up billing_cycle_history & unknown server returns 404
+  await api.handleDeleteServer(crCron.id, env);
+  const orphanRows = (
+    await db.prepare("SELECT * FROM billing_cycle_history WHERE server_id = ?").bind(crCron.id).all()
+  ).results;
+  assert.equal(orphanRows.length, 0);
+  const notFoundResp = await api.handleServerBillingHistory(
+    crCron.id,
+    new URL(`https://pulse.example.com/api/v1/servers/${crCron.id}/billing-history`),
+    env
+  );
+  assert.equal(notFoundResp.status, 404);
+
+  // 6. RFC 5545 .ics export: CRLF, 75-octet UTF-8 folding, CRLF injection defense, zero notes/secrets
+  const ics = webFormat.buildRenewalsIcs(
+    [
+      {
+        id: "tokyo-01",
+        name: "Tokyo;Edge,01\r\nSUMMARY:INJECTED_FAKE_EVENT",
+        region_code: "JP",
+        region_label: "东京超长地区描述测试用于触发七十五字节折叠边界检查",
+        expiry_date: "2026-12-31",
+        price_label: "$49.9/yr",
+        auto_renew: true,
+        notes: "TOP_SECRET_ROOT_NOTE_MUST_NOT_LEAK",
+      },
+      {
+        id: "no-expiry",
+        name: "Permanent-Box",
+        region_code: "US",
+        region_label: "",
+        expiry_date: "",
+        price_label: "Free",
+        auto_renew: false,
+      },
+    ],
+    feb01Utc
+  );
+  assert.ok(ics.startsWith("BEGIN:VCALENDAR\r\n"));
+  assert.ok(ics.endsWith("END:VCALENDAR\r\n"));
+  assert.ok(!ics.includes("TOP_SECRET_ROOT_NOTE_MUST_NOT_LEAK"), "notes must never appear in .ics");
+  assert.ok(!ics.includes("\r\nSUMMARY:INJECTED_FAKE_EVENT"), "CRLF injection must be neutralized");
+  assert.ok(ics.includes("DTSTART;VALUE=DATE:20261231\r\n"));
+  assert.ok(ics.includes("DTEND;VALUE=DATE:20270101\r\n"));
+  assert.ok(ics.includes("TRIGGER:-P7D\r\n"));
+  assert.ok(ics.includes("TRIGGER:-P1D\r\n"));
+  assert.equal((ics.match(/BEGIN:VEVENT/g) || []).length, 1, "nodes without expiry_date must be skipped");
+  // Verify every single physical line is <= 75 UTF-8 octets per RFC 5545 Section 3.1
+  const enc = new TextEncoder();
+  for (const rawLine of ics.split("\r\n")) {
+    assert.ok(enc.encode(rawLine).length <= 75, `ICS line exceeded 75 octets: ${rawLine}`);
+  }
+
+  // 7. Billing CSV export neutralizes formula injection
+  const csv = webFormat.buildBillingHistoryCsv("=CMD|' /C calc'!A0", [
+    {
+      cycle_key: "2026-01-01",
+      rx_bytes: 10 * GB,
+      tx_bytes: 20 * GB,
+      billable_bytes: 30 * GB,
+      quota_gb: 100,
+      billing_mode: "bidirectional",
+      unit_base: 1024,
+      archived_at: feb01Utc,
+    },
+  ]);
+  assert.ok(csv.startsWith("\uFEFFServer,Cycle,"));
+  assert.ok(csv.includes("'=CMD"), "spreadsheet formula prefix must be neutralized with leading apostrophe");
+  assert.ok(csv.includes("30.00,100,30.0%,GiB,bidirectional"));
+});

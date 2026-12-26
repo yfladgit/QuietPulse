@@ -1580,6 +1580,18 @@
 
       <!-- Dual-Column Hardware Specs & Agent Runtime Panel -->
       <div id="detail-specs-grid" class="qp-specs-grid"></div>
+
+      <!-- Lazy-Loaded Historical Billing Cycle Archive (Zero D1 reads until expanded) -->
+      <details id="detail-billing-details" class="qp-ed-advanced qp-billing-archive-details">
+        <summary id="detail-billing-summary" data-en="Billing Cycle Archive (up to 24 cycles)">历史账单周期归档（近 24 周期）</summary>
+        <div class="qp-billing-archive-body">
+          <div class="qp-billing-archive-bar">
+            <span id="detail-billing-meta" class="qp-muted-xs"></span>
+            <button type="button" id="btn-export-billing-csv" class="qp-mini-action" hidden data-en="Export CSV">导出 CSV</button>
+          </div>
+          <div id="detail-billing-box" class="qp-table-region" tabindex="0" role="region" aria-labelledby="detail-billing-summary"></div>
+        </div>
+      </details>
     </div>
   </dialog>
 

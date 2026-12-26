@@ -2,6 +2,7 @@ import { extractBearerToken, readBoundedJson, sha256Hex } from "./auth";
 import { parseStoredAlertOverrides, resolveEffectiveThreshold } from "./governance";
 import { invalidateServerHistoryCache } from "./history-cache";
 import {
+  buildArchiveBillingCycleStmt,
   bytesPerTrafficGB,
   computeBillableBytes,
   computeBillingCycleKey,
@@ -1283,6 +1284,11 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   const reportedCpuModel = (body.cpu_model || "").trim().slice(0, 120);
   const reportedVirtType = (body.virt_type || "").trim().slice(0, 32);
   const reportedAgentVersion = extractAgentVersion(body.agent_version, req.headers.get("User-Agent"));
+
+  // Archive closing billing cycle atomically inside the same batch before resetting cycle totals
+  if (!sameCycle && server.current_cycle_key) {
+    statements.push(buildArchiveBillingCycleStmt(env, server, nowSec));
+  }
 
   // Update hot snapshot row in `servers`
   statements.push(

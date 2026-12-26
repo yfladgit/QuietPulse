@@ -8,6 +8,8 @@ import {
   DEFAULT_FX_RATES_TO_CNY,
   billingModeLabel,
   buildBatchUpgradeCommand,
+  buildBillingHistoryCsv,
+  buildRenewalsIcs,
   buildUpgradeCommand,
   bytesPerTrafficGB,
   compareSemver,
@@ -45,6 +47,7 @@ import {
 } from "./i18n";
 import { announceReorder, initCardReorderDelegation } from "./reorder";
 import type {
+  BillingCycleHistoryItem,
   CfUsageResponse,
   ClientServer,
   CronHealthInfo,
@@ -200,6 +203,8 @@ let enrollLoadPromise: Promise<void> | null = null;
 
 let detailServerId = "";
 let detailRange: "24h" | "7d" | "30d" | "90d" = "24h";
+let detailBillingRows: BillingCycleHistoryItem[] = [];
+let detailBillingLoadedFor = "";
 let historyReqSeq = 0;
 let historyAbortCtrl: AbortController | null = null;
 let countdownSec = 30;
@@ -446,6 +451,18 @@ function renderTagFilterBar(servers: ClientServer[]): void {
   ].join("");
 }
 
+function downloadTextFile(filename: string, content: string, mimeType: string): void {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function renderFinOpsStrip(servers: ClientServer[], tagScopeLabel = ""): void {
   const strip = $("finops-strip");
   if (!servers || servers.length === 0) {
@@ -456,7 +473,8 @@ function renderFinOpsStrip(servers: ClientServer[], tagScopeLabel = ""): void {
 
   const fx = loadCustomFxRates();
   const fin = computeFleetFinOpsSummary(servers, fx);
-  if (fin.pricedCount === 0 && fin.freeCount === 0 && fin.renewals30dCount === 0) {
+  const hasAnyExpiry = servers.some((s) => /^\d{4}-\d{2}-\d{2}$/.test((s.expiry_date || "").trim()));
+  if (fin.pricedCount === 0 && fin.freeCount === 0 && fin.renewals30dCount === 0 && !hasAnyExpiry) {
     strip.hidden = true;
     strip.innerHTML = "";
     return;
@@ -518,6 +536,11 @@ function renderFinOpsStrip(servers: ClientServer[], tagScopeLabel = ""): void {
       </span>
     </div>
     <div class="qp-finops-actions">
+      ${
+        hasAnyExpiry
+          ? `<button type="button" class="qp-mini-action qp-mini-quiet" data-export-ics="1" title="${esc(tr("导出含 7 天/1 天提醒的 RFC 5545 日历文件（纯前端生成，不含 Token 与备注）", "Export RFC 5545 calendar with 7d/1d alarms (client-side, no secrets or notes)"))}">${tr("导出续费日历 .ics", "Export .ics")}</button>`
+          : ""
+      }
       <button type="button" class="qp-mini-action qp-mini-quiet" data-open-fx="1" title="USD=${fx.USD} · EUR=${fx.EUR} · HKD=${fx.HKD}">${tr("汇率", "FX rates")}</button>
     </div>
   `;
@@ -1276,11 +1299,107 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
   `;
 }
 
+async function loadDetailBillingHistory(serverId: string): Promise<void> {
+  const box = $("detail-billing-box");
+  const meta = $("detail-billing-meta");
+  const csvBtn = $("btn-export-billing-csv");
+  csvBtn.hidden = true;
+  meta.textContent = tr("加载归档周期中…", "Loading billing archive…");
+  box.innerHTML = "";
+
+  try {
+    const resp = await fetch(`/api/v1/servers/${encodeURIComponent(serverId)}/billing-history?limit=12`);
+    if (detailServerId !== serverId) return;
+    if (resp.status === 401) {
+      showAuthScreen();
+      return;
+    }
+    if (!resp.ok) {
+      meta.textContent = tr(`加载失败 (HTTP ${resp.status})`, `Failed to load (HTTP ${resp.status})`);
+      return;
+    }
+    const data = (await resp.json()) as {
+      ok: boolean;
+      cycles?: BillingCycleHistoryItem[];
+    };
+    if (detailServerId !== serverId) return;
+    const cycles = Array.isArray(data.cycles) ? data.cycles : [];
+    detailBillingRows = cycles;
+    detailBillingLoadedFor = serverId;
+
+    if (cycles.length === 0) {
+      meta.textContent = tr(
+        "暂无已结转的历史账单周期（跨账单重置日后自动归档保留 24 周期）",
+        "No archived cycles yet (saved automatically on billing rollover, up to 24 cycles)"
+      );
+      box.innerHTML = "";
+      return;
+    }
+
+    meta.textContent = tr(
+      `共 ${cycles.length} 个已归档账单周期`,
+      `${cycles.length} archived billing cycle(s)`
+    );
+    csvBtn.hidden = false;
+    box.innerHTML = `
+      <table class="qp-table qp-stack-table">
+        <thead>
+          <tr>
+            <th>${tr("周期起始", "Cycle")}</th>
+            <th class="num">${tr("计费已用 / 配额", "Billable / Quota")}</th>
+            <th class="num">${tr("下行 RX / 上行 TX", "RX / TX")}</th>
+            <th>${tr("配额使用率", "Usage")}</th>
+            <th class="num">${tr("口径", "Mode")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${cycles
+            .map((c) => {
+              const uBase = c.unit_base === 1000 ? 1000 : 1024;
+              const uLbl = trafficUnitLabel(uBase);
+              const qBytes = c.quota_gb * bytesPerTrafficGB(uBase);
+              const pct = qBytes > 0 ? Math.min(100, Math.round((c.billable_bytes / qBytes) * 1000) / 10) : 0;
+              const fillCls = pct >= 95 ? "crit" : pct >= 80 ? "warn" : "";
+              return `
+                <tr>
+                  <td data-label="${tr("周期起始", "Cycle")}" class="qp-mono">${esc(c.cycle_key)}</td>
+                  <td data-label="${tr("计费已用 / 配额", "Billable / Quota")}" class="num qp-mono">${fmtGB(c.billable_bytes, uBase)} / ${c.quota_gb} ${uLbl}</td>
+                  <td data-label="${tr("下行 RX / 上行 TX", "RX / TX")}" class="num qp-mono qp-muted-xs">↓${fmtGB(c.rx_bytes, uBase)} / ↑${fmtGB(c.tx_bytes, uBase)} ${uLbl}</td>
+                  <td data-label="${tr("配额使用率", "Usage")}">
+                    <span class="qp-billing-bar-wrap">
+                      <span class="qp-billing-bar-track"><span class="qp-billing-bar-fill ${fillCls}" style="inline-size: ${pct}%"></span></span>
+                      <span class="qp-mono qp-muted-xs">${pct.toFixed(1)}%</span>
+                    </span>
+                  </td>
+                  <td data-label="${tr("口径", "Mode")}" class="num qp-muted-xs">${esc(billingModeLabel(c.billing_mode))}</td>
+                </tr>
+              `;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    `;
+  } catch {
+    if (detailServerId !== serverId) return;
+    meta.textContent = tr("网络异常，加载失败", "Network error");
+  }
+}
+
 async function openDetailDialog(serverId: string): Promise<void> {
   const srv = serversCache.find((s) => s.id === serverId);
   if (!srv) return;
+  const changed = detailServerId !== serverId;
   detailServerId = serverId;
   renderDetailHeaderAndSpecs(srv);
+
+  if (changed) {
+    detailBillingRows = [];
+    detailBillingLoadedFor = "";
+    ($("detail-billing-details") as HTMLDetailsElement).open = false;
+    $("detail-billing-box").innerHTML = "";
+    $("detail-billing-meta").textContent = "";
+    $("btn-export-billing-csv").hidden = true;
+  }
 
   const dlg = $("detail-dialog") as HTMLDialogElement;
   if (!dlg.open) dlg.showModal();
@@ -3368,6 +3487,8 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   cachedBindings = null;
   scriptServerId = "";
   detailServerId = "";
+  detailBillingRows = [];
+  detailBillingLoadedFor = "";
   activeTag = "";
   activeBatchUpgradeTag = "";
   notifyFormDirty = false;
@@ -3394,6 +3515,10 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   $("tag-filter-bar").hidden = true;
   $("finops-strip").innerHTML = "";
   $("finops-strip").hidden = true;
+  ($("detail-billing-details") as HTMLDetailsElement).open = false;
+  $("detail-billing-box").innerHTML = "";
+  $("detail-billing-meta").textContent = "";
+  $("btn-export-billing-csv").hidden = true;
   $("servers-tbody").innerHTML = "";
   $("manage-nodes-list").innerHTML = "";
   $("events-tbody").innerHTML = "";
@@ -3630,8 +3755,18 @@ function wireDelegatedContainers(): void {
     }
   });
 
-  // FinOps FX adjustment dialog trigger
+  // FinOps FX adjustment dialog & RFC 5545 Renewal Calendar (.ics) export
   $("finops-strip").addEventListener("click", (e) => {
+    const icsBtn = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-export-ics]");
+    if (icsBtn) {
+      const scopeServers = activeTag
+        ? serversCache.filter((s) => serverHasTag(s, activeTag))
+        : serversCache;
+      const ics = buildRenewalsIcs(scopeServers, serverTimeSec);
+      const suffix = activeTag ? `-${activeTag.replace(/[^a-z0-9_-]+/gi, "-")}` : "";
+      downloadTextFile(`quietpulse-renewals${suffix}.ics`, ics, "text/calendar;charset=utf-8");
+      return;
+    }
     const btn = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-open-fx]");
     if (!btn) return;
     const fx = loadCustomFxRates();
@@ -3642,6 +3777,25 @@ function wireDelegatedContainers(): void {
     ($("fx-jpy") as HTMLInputElement).value = String(fx.JPY);
     const dlg = $("fx-dialog") as HTMLDialogElement;
     if (!dlg.open) dlg.showModal();
+  });
+
+  // Lazy-load billing cycle archive only when user expands the drawer (0 extra D1 reads otherwise)
+  $("detail-billing-details").addEventListener("toggle", () => {
+    const detailsEl = $("detail-billing-details") as HTMLDetailsElement;
+    if (detailsEl.open && detailServerId && detailBillingLoadedFor !== detailServerId) {
+      void loadDetailBillingHistory(detailServerId);
+    }
+  });
+
+  $("btn-export-billing-csv").addEventListener("click", () => {
+    if (!detailServerId || detailBillingRows.length === 0) return;
+    const srv = serversCache.find((s) => s.id === detailServerId);
+    const csv = buildBillingHistoryCsv(srv?.name || detailServerId, detailBillingRows);
+    downloadTextFile(
+      `quietpulse-billing-${detailServerId}.csv`,
+      csv,
+      "text/csv;charset=utf-8"
+    );
   });
 
   // Cards Grid: mute / edit / script / trend button / card surface click

@@ -1,5 +1,5 @@
 import { isEn } from "./i18n";
-import type { ClientServer } from "./types";
+import type { BillingCycleHistoryItem, ClientServer } from "./types";
 
 export const GB = 1024 ** 3;
 export const GB_DECIMAL = 1_000_000_000;
@@ -523,5 +523,187 @@ export function computeFleetFinOpsSummary(
     renewals30dAmountCny: Math.round(renewals30dAmountCny * 100) / 100,
     renewals30dNodes,
   };
+}
+
+// ---------------- RFC 5545 Renewal Calendar (.ics) & Billing Archive CSV ----------------
+
+function escapeIcsText(raw: string): string {
+  return String(raw || "")
+    .replace(/\r\n|\r|\n/g, "\\n")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\\/g, "\\\\")
+    .replace(/;/g, "\\;")
+    .replace(/,/g, "\\,");
+}
+
+function foldIcsLine(line: string): string {
+  const encoder = new TextEncoder();
+  const maxBytes = 75;
+  if (encoder.encode(line).length <= maxBytes) return line;
+  const chunks: string[] = [];
+  let cur = "";
+  let curBytes = 0;
+  let limit = maxBytes;
+  for (const ch of line) {
+    const chBytes = encoder.encode(ch).length;
+    if (curBytes + chBytes > limit && cur.length > 0) {
+      chunks.push(cur);
+      cur = " " + ch;
+      curBytes = 1 + chBytes;
+      limit = maxBytes;
+    } else {
+      cur += ch;
+      curBytes += chBytes;
+    }
+  }
+  if (cur.length > 0) chunks.push(cur);
+  return chunks.join("\r\n");
+}
+
+function formatIcsUtcStamp(epochSec: number): string {
+  const d = new Date(epochSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}` +
+    `T${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`
+  );
+}
+
+function nextYmdCompact(ymd: string): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((ymd || "").trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) {
+    return null;
+  }
+  const next = new Date(dt.getTime() + 86400 * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${next.getUTCFullYear()}${pad(next.getUTCMonth() + 1)}${pad(next.getUTCDate())}`;
+}
+
+/**
+ * Pure-frontend RFC 5545 iCalendar generator for server renewal dates.
+ * Includes only safe renewal metadata (name, region, price, expiry, auto-renew);
+ * strictly excludes tokens, IP addresses, and private node notes.
+ */
+export function buildRenewalsIcs(
+  servers: Pick<
+    ClientServer,
+    "id" | "name" | "region_code" | "region_label" | "expiry_date" | "price_label" | "auto_renew"
+  >[],
+  nowSec = Math.floor(Date.now() / 1000)
+): string {
+  const dtstamp = formatIcsUtcStamp(nowSec);
+  const en = isEn();
+  const lines: string[] = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//QuietPulse//Server Renewal Calendar//EN",
+    "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH",
+    foldIcsLine(`X-WR-CALNAME:${escapeIcsText(en ? "QuietPulse Renewals" : "QuietPulse 服务器续费提醒")}`),
+  ];
+
+  const dated = servers
+    .filter((s) => nextYmdCompact(s.expiry_date) !== null)
+    .sort((a, b) => a.expiry_date.localeCompare(b.expiry_date) || a.name.localeCompare(b.name));
+
+  for (const s of dated) {
+    const startCompact = s.expiry_date.trim().replace(/-/g, "");
+    const endCompact = nextYmdCompact(s.expiry_date)!;
+    const safeId = (s.id || "node").replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 64);
+    const priceSuffix = s.price_label ? ` (${s.price_label.trim()})` : "";
+    const summaryRaw = en
+      ? `QuietPulse Renewal: ${s.name}${priceSuffix}`
+      : `QuietPulse 续费提醒: ${s.name}${priceSuffix}`;
+    const region = [s.region_code, s.region_label].filter(Boolean).join(" · ");
+    const descParts: string[] = [];
+    if (region) descParts.push(`${en ? "Region" : "地区"}: ${region}`);
+    if (s.price_label) descParts.push(`${en ? "Price" : "价格"}: ${s.price_label}`);
+    descParts.push(
+      `${en ? "Auto-renew" : "自动顺延"}: ${s.auto_renew ? (en ? "Yes" : "已开启") : en ? "No" : "未开启"}`
+    );
+
+    lines.push(
+      "BEGIN:VEVENT",
+      foldIcsLine(`UID:quietpulse-renewal-${safeId}-${startCompact}@quietpulse.local`),
+      `DTSTAMP:${dtstamp}`,
+      `DTSTART;VALUE=DATE:${startCompact}`,
+      `DTEND;VALUE=DATE:${endCompact}`,
+      foldIcsLine(`SUMMARY:${escapeIcsText(summaryRaw)}`),
+      foldIcsLine(`DESCRIPTION:${escapeIcsText(descParts.join("\n"))}`),
+      "BEGIN:VALARM",
+      "ACTION:DISPLAY",
+      "TRIGGER:-P7D",
+      foldIcsLine(`DESCRIPTION:${escapeIcsText(summaryRaw)}`),
+      "END:VALARM",
+      "BEGIN:VALARM",
+      "ACTION:DISPLAY",
+      "TRIGGER:-P1D",
+      foldIcsLine(`DESCRIPTION:${escapeIcsText(summaryRaw)}`),
+      "END:VALARM",
+      "END:VEVENT"
+    );
+  }
+
+  lines.push("END:VCALENDAR");
+  return lines.join("\r\n") + "\r\n";
+}
+
+function escapeCsvCell(raw: unknown): string {
+  let s = String(raw ?? "").replace(/\r\n|\r|\n/g, " ");
+  // Neutralize spreadsheet formula injection (=, +, -, @, tab)
+  if (/^[=+\-@\t]/.test(s)) {
+    s = `'${s}`;
+  }
+  if (/[",]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+export function buildBillingHistoryCsv(
+  serverName: string,
+  rows: BillingCycleHistoryItem[]
+): string {
+  const header = [
+    "Server",
+    "Cycle",
+    "RX",
+    "TX",
+    "Billable",
+    "Quota",
+    "Usage %",
+    "Unit",
+    "Billing Mode",
+    "Archived At (UTC+8)",
+  ];
+  const lines = [header.map(escapeCsvCell).join(",")];
+  for (const r of rows) {
+    const unitBase = r.unit_base === 1000 ? 1000 : 1024;
+    const unit = trafficUnitLabel(unitBase);
+    const quotaBytes = r.quota_gb * bytesPerTrafficGB(unitBase);
+    const pct = quotaBytes > 0 ? ((r.billable_bytes / quotaBytes) * 100).toFixed(1) : "0.0";
+    lines.push(
+      [
+        serverName,
+        r.cycle_key,
+        fmtGB(r.rx_bytes, unitBase),
+        fmtGB(r.tx_bytes, unitBase),
+        fmtGB(r.billable_bytes, unitBase),
+        r.quota_gb,
+        `${pct}%`,
+        unit,
+        r.billing_mode,
+        fmtTimeCN(r.archived_at, true),
+      ]
+        .map(escapeCsvCell)
+        .join(",")
+    );
+  }
+  return "\uFEFF" + lines.join("\r\n") + "\r\n";
 }
 
