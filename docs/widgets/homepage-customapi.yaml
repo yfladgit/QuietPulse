@@ -1,0 +1,36 @@
+# QuietPulse Read-Only Widget for Homepage (https://gethomepage.dev)
+#
+# Setup:
+#   1. In QuietPulse -> Settings -> System -> Read-Only API Tokens, issue a `qpro_` token
+#      (optionally scoped to specific nodes via allowed_server_ids).
+#   2. Add the block below into Homepage's `config/services.yaml`.
+#   3. Replace `https://pulse.example.com` and `qpro_replace_with_your_readonly_token`.
+#      If your dashboard is behind Cloudflare Access, also uncomment the two CF-Access headers.
+
+- Infrastructure:
+    - QuietPulse (Primary Node):
+        icon: mdi-pulse
+        href: https://pulse.example.com
+        description: Cloudflare Edge Read-Only Server Probe
+        widget:
+          type: customapi
+          url: https://pulse.example.com/api/v1/overview
+          method: GET
+          refreshInterval: 60000
+          headers:
+            Authorization: Bearer qpro_replace_with_your_readonly_token
+            # CF-Access-Client-Id: your-service-token-client-id.access
+            # CF-Access-Client-Secret: your-service-token-client-secret
+          mappings:
+            # Displays the first node returned by your token (use a single-node scoped qpro_ token
+            # for exact per-host cards, or adjust `servers.0` -> `servers.1`, etc.).
+            - field: servers.0.name
+              label: Node
+            - field: servers.0.cpu_pct
+              label: CPU
+              format: percent
+            - field: servers.0.traffic_pct
+              label: Traffic
+              format: percent
+            - field: servers.0.status
+              label: Status

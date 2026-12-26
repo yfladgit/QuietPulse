@@ -1931,7 +1931,31 @@ function buildScriptableWidgetCode(origin: string, token = "qpro_replace_with_yo
   ].join("\n");
 }
 
+function renderRoTokenScopePicker(): void {
+  const box = $("ro-token-scope-list");
+  if (serversCache.length === 0) {
+    box.innerHTML = `<span class="qp-muted-xs">${tr("暂无可选节点（签发后默认覆盖全部节点）", "No nodes yet (token defaults to all nodes)")}</span>`;
+    return;
+  }
+  const checked = new Set(
+    Array.from(box.querySelectorAll<HTMLInputElement>('input[type="checkbox"]:checked')).map(
+      (el) => el.value
+    )
+  );
+  box.innerHTML = serversCache
+    .map(
+      (s) => `
+        <label class="qp-ro-scope-item" title="${esc(s.id)}">
+          <input type="checkbox" value="${esc(s.id)}" ${checked.has(s.id) ? "checked" : ""} />
+          <span>${esc(s.name)}</span>
+        </label>
+      `
+    )
+    .join("");
+}
+
 function renderReadOnlyTokensList(): void {
+  renderRoTokenScopePicker();
   const freshBox = $("ro-token-fresh-box");
   if (freshRoToken) {
     freshBox.hidden = false;
@@ -1952,12 +1976,19 @@ function renderReadOnlyTokensList(): void {
       const scopeTag = tk.include_notes
         ? `<span class="qp-mini-pill">${tr("含备注", "With notes")}</span>`
         : `<span class="qp-mini-pill">${tr("脱敏只读", "Redacted RO")}</span>`;
+      const allowed = Array.isArray(tk.allowed_server_ids) ? tk.allowed_server_ids : [];
+      const nodeScopeTag =
+        allowed.length > 0
+          ? `<span class="qp-mini-pill" title="${esc(allowed.join(", "))}">${tr(`限 ${allowed.length} 台节点`, `${allowed.length} node(s)`)}</span>`
+          : `<span class="qp-mini-pill">${tr("全部节点", "All nodes")}</span>`;
       const createdTxt = tk.created_at > 0 ? fmtTimeCN(tk.created_at, true) : "—";
       return `
         <div class="qp-manage-row">
           <div class="qp-manage-row-info">
             <div class="qp-manage-row-title">
               <strong>${esc(tk.label)}</strong>
+              ${scopeTag}
+              ${nodeScopeTag}
               ${scopeTag}
             </div>
             <div class="qp-manage-meta qp-mono">
@@ -3506,6 +3537,8 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   $("enroll-pending-list").innerHTML = "";
   $("passkeys-list").innerHTML = "";
   $("ro-tokens-list").innerHTML = "";
+  $("ro-token-scope-list").innerHTML = "";
+  ($("ro-token-scope-details") as HTMLDetailsElement).open = false;
   $("ro-token-fresh-box").hidden = true;
   $("ro-token-fresh-pre").textContent = "";
   $("cf-usage-bars").hidden = true;
@@ -5707,12 +5740,16 @@ async function bootstrap(): Promise<void> {
     try {
       const label = ($("ro-token-label-input") as HTMLInputElement).value.trim();
       const includeNotes = ($("ro-token-include-notes") as HTMLInputElement).checked;
+      const allowedServerIds = Array.from(
+        $("ro-token-scope-list").querySelectorAll<HTMLInputElement>('input[type="checkbox"]:checked')
+      ).map((el) => el.value);
       const resp = await fetch("/api/v1/auth/ro-tokens", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           label,
           include_notes: includeNotes,
+          allowed_server_ids: allowedServerIds,
           current_password: currentPassword,
         }),
       });
@@ -5733,6 +5770,12 @@ async function bootstrap(): Promise<void> {
         setRoPasswordInvalid(roPwdInput, false);
         ($("ro-token-label-input") as HTMLInputElement).value = "";
         ($("ro-token-include-notes") as HTMLInputElement).checked = false;
+        $("ro-token-scope-list")
+          .querySelectorAll<HTMLInputElement>('input[type="checkbox"]')
+          .forEach((cb) => {
+            cb.checked = false;
+          });
+        ($("ro-token-scope-details") as HTMLDetailsElement).open = false;
         freshRoToken = { token: data.token, label: data.item?.label || label || "Read-Only" };
         roTokensCache = data.tokens || [];
         renderReadOnlyTokensList();

@@ -24,12 +24,31 @@ interface RoAttemptRecord {
 
 const roTokenAttempts = new Map<string, RoAttemptRecord>();
 
+export const MAX_SCOPED_SERVER_IDS = 64;
+const SERVER_ID_REGEX = /^[a-z0-9-]{1,64}$/;
+
+export function sanitizeAllowedServerIds(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const id = item.trim().toLowerCase();
+    if (!SERVER_ID_REGEX.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= MAX_SCOPED_SERVER_IDS) break;
+  }
+  return out;
+}
+
 export interface StoredReadOnlyToken {
   id: string;
   label: string;
   hint: string;
   token_hash: string;
   include_notes: boolean;
+  allowed_server_ids?: string[];
   created_at: number;
 }
 
@@ -38,6 +57,7 @@ export interface PublicReadOnlyToken {
   label: string;
   hint: string;
   include_notes: boolean;
+  allowed_server_ids: string[];
   created_at: number;
 }
 
@@ -45,6 +65,7 @@ export interface ReadOnlyAuthScope {
   id: string;
   label: string;
   includeNotes: boolean;
+  allowedServerIds: string[];
 }
 
 export type VerifyReadOnlyResult =
@@ -140,6 +161,7 @@ export async function loadStoredReadOnlyTokens(env: Env): Promise<StoredReadOnly
         hint: typeof obj.hint === "string" ? obj.hint.trim().slice(0, 24) : "qpro_...",
         token_hash: obj.token_hash,
         include_notes: Boolean(obj.include_notes),
+        allowed_server_ids: sanitizeAllowedServerIds(obj.allowed_server_ids),
         created_at: Number(obj.created_at || 0) || 0,
       });
     }
@@ -155,6 +177,7 @@ export function toPublicReadOnlyTokens(list: StoredReadOnlyToken[]): PublicReadO
     label: t.label,
     hint: t.hint,
     include_notes: Boolean(t.include_notes),
+    allowed_server_ids: sanitizeAllowedServerIds(t.allowed_server_ids),
     created_at: t.created_at,
   }));
 }
@@ -219,13 +242,14 @@ export async function verifyReadOnlyToken(
       id: matched.id,
       label: matched.label,
       includeNotes: Boolean(matched.include_notes),
+      allowedServerIds: sanitizeAllowedServerIds(matched.allowed_server_ids),
     },
   };
 }
 
 export async function createReadOnlyToken(
   env: Env,
-  opts: { label?: string; includeNotes?: boolean }
+  opts: { label?: string; includeNotes?: boolean; allowedServerIds?: unknown }
 ): Promise<
   | {
       ok: true;
@@ -251,12 +275,14 @@ export async function createReadOnlyToken(
   const tokenHash = await sha256Hex(rawToken);
   const hint = `${rawToken.slice(0, 10)}...${rawToken.slice(-4)}`;
 
+  const allowedServerIds = sanitizeAllowedServerIds(opts.allowedServerIds);
   const entry: StoredReadOnlyToken = {
     id,
     label: cleanLabel,
     hint,
     token_hash: tokenHash,
     include_notes: Boolean(opts.includeNotes),
+    allowed_server_ids: allowedServerIds,
     created_at: nowSec,
   };
   const nextList = [...existing, entry];
@@ -267,6 +293,7 @@ export async function createReadOnlyToken(
     label: entry.label,
     hint: entry.hint,
     include_notes: entry.include_notes,
+    allowed_server_ids: allowedServerIds,
     created_at: entry.created_at,
   };
 
@@ -301,6 +328,7 @@ export async function deleteReadOnlyToken(
       label: target.label,
       hint: target.hint,
       include_notes: target.include_notes,
+      allowed_server_ids: sanitizeAllowedServerIds(target.allowed_server_ids),
       created_at: target.created_at,
     },
     tokens: toPublicReadOnlyTokens(nextList),

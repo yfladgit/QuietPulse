@@ -28,6 +28,12 @@ export const RELEASE_ASSET_WHITELIST: Readonly<Record<string, ReleaseAssetSpec>>
     isBinary: true,
     cacheTtlSec: 86400,
   },
+  "qp-agent-linux-armv7": {
+    contentType: "application/octet-stream",
+    maxBytes: 16 * 1024 * 1024,
+    isBinary: true,
+    cacheTtlSec: 86400,
+  },
   "qp-agent-freebsd-amd64": {
     contentType: "application/octet-stream",
     maxBytes: 16 * 1024 * 1024,

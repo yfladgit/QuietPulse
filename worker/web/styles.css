@@ -4179,5 +4179,30 @@ input.qp-input[aria-invalid="true"] {
   background: var(--c-rose);
 }
 
+/* ================= Scoped Read-Only Token Node Picker (v1.6.0) ================= */
+.qp-ro-scope-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 0.45rem 0.75rem;
+  padding: 0.65rem 0.75rem 0.75rem;
+}
+
+.qp-ro-scope-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.76rem;
+  color: var(--fg);
+  cursor: pointer;
+  min-inline-size: 0;
+}
+
+.qp-ro-scope-item span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+
 
 

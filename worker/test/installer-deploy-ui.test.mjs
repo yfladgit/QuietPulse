@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -903,4 +903,63 @@ test("v1.5.4: cross-module version checker, bump roundtrip & Go Agent read-only 
   assert.ok(verIdx < reqIdx && dryIdx < reqIdx, "--version and --dry-sample must execute before credential check");
   const dryStruct = /type drySampleOutput struct \{[\s\S]*?\}/.exec(agentMain)?.[0] || "";
   assert.ok(dryStruct.length > 0 && !/token|secret/i.test(dryStruct), "drySampleOutput must not contain secrets");
+});
+
+test("v1.6.0 M4: optional linux-armv7 ELF32 verification, release whitelist, and installer arch detection", (t) => {
+  // 1. Release asset whitelist includes optional qp-agent-linux-armv7
+  assert.ok(
+    Object.prototype.hasOwnProperty.call(releases.RELEASE_ASSET_WHITELIST, "qp-agent-linux-armv7"),
+    "RELEASE_ASSET_WHITELIST must include qp-agent-linux-armv7"
+  );
+  assert.ok(deployLib.OPTIONAL_EXTRA_BINARIES.includes("qp-agent-linux-armv7"));
+
+  // 2. deployLib.validateElfBinary accepts ELF32 LE EM_ARM(40) ONLY for linux-armv7 and rejects mismatches
+  const makeElf = (elfClass, machine) => {
+    const b = Buffer.alloc(64);
+    b[0] = 0x7f;
+    b[1] = 0x45;
+    b[2] = 0x4c;
+    b[3] = 0x46;
+    b[4] = elfClass; // 1 = ELF32, 2 = ELF64
+    b[5] = 1; // little-endian
+    b.writeUInt16LE(machine, 18);
+    return b;
+  };
+
+  assert.equal(deployLib.validateElfBinary(makeElf(1, 40), "qp-agent-linux-armv7").ok, true);
+  assert.equal(deployLib.validateElfBinary(makeElf(2, 40), "qp-agent-linux-armv7").ok, false);
+  assert.equal(deployLib.validateElfBinary(makeElf(1, 62), "qp-agent-linux-armv7").ok, false);
+  assert.equal(deployLib.validateElfBinary(makeElf(1, 40), "qp-agent-linux-amd64").ok, false);
+  assert.equal(deployLib.validateElfBinary(makeElf(2, 62), "qp-agent-linux-amd64").ok, true);
+
+  // 3. Installer script supports armv7l/armv7/armhf and validates ELF32 class=01 + e_machine=2800 in POSIX sh
+  const script = installer.buildAgentInstallScript("https://pulse.example.com", {});
+  assert.ok(script.includes('armv7l|armv7|armhf) ARCH="armv7" ;;'));
+  assert.ok(script.includes('armv7) expected_class="01"; expected_machine="2800" ;;'));
+
+  // Extract verify_elf_binary function and execute it against real synthetic ELF32/ELF64 files in POSIX sh
+  const fnMatch = /verify_elf_binary\(\) \{[\s\S]*?\n\}/.exec(script);
+  assert.ok(fnMatch, "verify_elf_binary function must exist in installer script");
+  const sandbox = mkdtempSync(join(tmpdir(), "qp-elf-"));
+  try {
+    const armv7Path = join(sandbox, "armv7.bin").replace(/\\/g, "/");
+    const amd64Path = join(sandbox, "amd64.bin").replace(/\\/g, "/");
+    writeFileSync(armv7Path, makeElf(1, 40));
+    writeFileSync(amd64Path, makeElf(2, 62));
+
+    const res = runInstallerShell(t, [
+      fnMatch[0],
+      `verify_elf_binary "${armv7Path}" armv7`,
+      `verify_elf_binary "${amd64Path}" amd64`,
+      `if verify_elf_binary "${amd64Path}" armv7 2>/dev/null; then exit 99; fi`,
+      `if verify_elf_binary "${armv7Path}" amd64 2>/dev/null; then exit 98; fi`,
+      "echo ELF_SH_OK",
+    ]);
+    if (res) {
+      assert.equal(res.status, 0, res.stderr);
+      assert.ok(res.stdout.includes("ELF_SH_OK"));
+    }
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
 });

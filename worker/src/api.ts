@@ -643,7 +643,7 @@ export async function handlePasskeyDelete(
 
 export type OverviewAuthScope =
   | { role: "admin" }
-  | { role: "readonly"; includeNotes: boolean };
+  | { role: "readonly"; includeNotes: boolean; allowedServerIds?: string[] };
 
 export async function handleOverview(
   env: Env,
@@ -653,13 +653,21 @@ export async function handleOverview(
   const nowSec = Math.floor(Date.now() / 1000);
   const allowDevKey = req ? isLocalRequest(req) : true;
   const isReadOnly = scope.role === "readonly";
+  const allowedSet =
+    scope.role === "readonly" && scope.allowedServerIds && scope.allowedServerIds.length > 0
+      ? new Set(scope.allowedServerIds)
+      : null;
   // Read ONLY `servers` + `kv_meta(notify_settings)` — avoids scanning `events` on every 30s dashboard poll
   const [srvRes, notifyState] = await Promise.all([
     env.DB.prepare("SELECT * FROM servers ORDER BY sort_order ASC, created_at ASC").all<ServerRow>(),
     loadResolvedNotifyState(env, allowDevKey),
   ]);
 
-  const servers = srvRes.results.map((s) => {
+  const filteredRows = allowedSet
+    ? srvRes.results.filter((s) => allowedSet.has(s.id))
+    : srvRes.results;
+
+  const servers = filteredRows.map((s) => {
     const serialized = serializeServerForClient(s, nowSec);
     if (!isReadOnly) return serialized;
     return {
@@ -858,10 +866,47 @@ export async function handleServerHistory(
   return Response.json(payload, { headers: { "X-History-Cache": "MISS" } });
 }
 
-export async function handleEventsList(url: URL, env: Env): Promise<Response> {
+export async function handleEventsList(
+  url: URL,
+  env: Env,
+  allowedServerIds?: string[]
+): Promise<Response> {
   const category = (url.searchParams.get("category") || "all").trim();
   const rawLimit = Number(url.searchParams.get("limit") || "100");
   const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(10, Math.floor(rawLimit))) : 100;
+
+  if (allowedServerIds && allowedServerIds.length > 0) {
+    // Defense-in-depth: scoped qpro_ tokens strictly read events belonging to whitelisted server IDs
+    // (excludes other nodes AND global 'system' / 'weekly-digest' events; single IN keeps bind count <= 66).
+    const placeholders = allowedServerIds.map(() => "?").join(", ");
+    if (category === "offline") {
+      const { results } = await env.DB.prepare(
+        `SELECT * FROM events
+         WHERE server_id IN (${placeholders})
+           AND category IN ('offline', 'recovery', 'jitter_healed', 'reboot')
+         ORDER BY ts DESC LIMIT ?`
+      )
+        .bind(...allowedServerIds, limit)
+        .all();
+      return Response.json({ ok: true, events: results });
+    }
+    if (category !== "all") {
+      const { results } = await env.DB.prepare(
+        `SELECT * FROM events
+         WHERE server_id IN (${placeholders}) AND category = ?
+         ORDER BY ts DESC LIMIT ?`
+      )
+        .bind(...allowedServerIds, category, limit)
+        .all();
+      return Response.json({ ok: true, events: results });
+    }
+    const { results } = await env.DB.prepare(
+      `SELECT * FROM events WHERE server_id IN (${placeholders}) ORDER BY ts DESC LIMIT ?`
+    )
+      .bind(...allowedServerIds, limit)
+      .all();
+    return Response.json({ ok: true, events: results });
+  }
 
   if (category === "offline") {
     // 4-way indexed top-N UNION ALL keeps rows scanned bounded at <= 4 * limit instead of full category history
@@ -3044,19 +3089,27 @@ export async function handleCreateReadOnlyToken(req: Request, env: Env): Promise
 
   const label = typeof body.label === "string" ? body.label.trim() : "";
   const includeNotes = Boolean(body.include_notes);
-  const res = await createReadOnlyToken(env, { label, includeNotes });
+  const res = await createReadOnlyToken(env, {
+    label,
+    includeNotes,
+    allowedServerIds: body.allowed_server_ids,
+  });
   if (!res.ok) {
     return Response.json({ ok: false, error: res.error }, { status: res.status });
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
+  const scopeNote =
+    res.item.allowed_server_ids.length > 0
+      ? `限定 ${res.item.allowed_server_ids.length} 台节点白名单`
+      : "全部节点";
   await env.DB.prepare(
     `INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel)
      VALUES (?, 'system', 'QuietPulse 安全', 'system', 'info', '已签发只读 API 令牌', ?, 0, '')`
   )
     .bind(
       nowSec,
-      `已通过管理员口令确认签发只读令牌「${res.item.label}」(${res.item.hint})，仅允许只读访问 overview / history / events${res.item.include_notes ? "（含节点备注）" : "（已自动脱敏备注与邮箱）"}。`
+      `已通过管理员口令确认签发只读令牌「${res.item.label}」(${res.item.hint})，范围：${scopeNote}，仅允许只读访问 overview / history / billing-history / events${res.item.include_notes ? "（含节点备注）" : "（已自动脱敏备注与邮箱）"}。`
     )
     .run();
 

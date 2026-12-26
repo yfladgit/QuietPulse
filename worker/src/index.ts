@@ -168,25 +168,48 @@ export default {
             );
           }
 
-          // Strict 3-route read-only whitelist for `qpro_` tokens (zero write access, PII redacted)
+          // Strict read-only whitelist for `qpro_` tokens (zero write access, PII redacted, optional server scope)
+          const allowedIds = roAuth.scope.allowedServerIds;
+          const isAllowedServer = (serverId: string) =>
+            allowedIds.length === 0 || allowedIds.includes(serverId);
+
           if (pathname === "/api/v1/overview" && method === "GET") {
             return withSecurityHeaders(
               await handleOverview(env, req, {
                 role: "readonly",
                 includeNotes: roAuth.scope.includeNotes,
+                allowedServerIds: allowedIds,
               }),
               true
             );
           }
           if (pathname === "/api/v1/events" && method === "GET") {
-            return withSecurityHeaders(await handleEventsList(url, env), true);
+            return withSecurityHeaders(await handleEventsList(url, env, allowedIds), true);
           }
           const roHistMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)\/history$/.exec(pathname);
           if (roHistMatch && method === "GET") {
+            if (!isAllowedServer(roHistMatch[1])) {
+              return withSecurityHeaders(
+                Response.json(
+                  { ok: false, error: "Forbidden: token scope does not include this server" },
+                  { status: 403 }
+                ),
+                true
+              );
+            }
             return withSecurityHeaders(await handleServerHistory(roHistMatch[1], url, env), true);
           }
           const roBillMatch = /^\/api\/v1\/servers\/([a-z0-9-]+)\/billing-history$/.exec(pathname);
           if (roBillMatch && method === "GET") {
+            if (!isAllowedServer(roBillMatch[1])) {
+              return withSecurityHeaders(
+                Response.json(
+                  { ok: false, error: "Forbidden: token scope does not include this server" },
+                  { status: 403 }
+                ),
+                true
+              );
+            }
             return withSecurityHeaders(
               await handleServerBillingHistory(roBillMatch[1], url, env),
               true

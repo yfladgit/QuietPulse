@@ -1369,6 +1369,11 @@
                 <span class="qp-muted-xs" data-en="Allow this token to read node notes (disabled by default to protect private remarks)">允许此令牌读取节点备注（默认关闭，保护备注中的敏感信息）</span>
               </label>
 
+              <details id="ro-token-scope-details" class="qp-im-details" style="margin-block-end: 0.65rem;">
+                <summary class="qp-im-summary" data-en="Restrict to specific nodes (optional; none checked = all nodes)">限定可访问节点白名单（可选；不勾选默认全部节点）</summary>
+                <div id="ro-token-scope-list" class="qp-ro-scope-grid"></div>
+              </details>
+
               <div id="ro-token-fresh-box" class="qp-ro-fresh-box" hidden>
                 <div class="qp-cmd-mini-head">
                   <strong data-en="New read-only token (shown once)">新只读令牌（仅显示这一次，请立即保存）</strong>

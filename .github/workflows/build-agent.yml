@@ -34,6 +34,7 @@ jobs:
         working-directory: agent
         run: |
           go vet ./...
+          GOOS=linux GOARCH=arm GOARM=7 go vet ./...
           go test -race -v ./...
 
       - name: Cross-compile static Linux & FreeBSD binaries
@@ -47,6 +48,7 @@ jobs:
           fi
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o ../dist/qp-agent-linux-amd64 ./cmd/qp-agent
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o ../dist/qp-agent-linux-arm64 ./cmd/qp-agent
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags="${LDFLAGS}" -o ../dist/qp-agent-linux-armv7 ./cmd/qp-agent
           CGO_ENABLED=0 GOOS=freebsd GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o ../dist/qp-agent-freebsd-amd64 ./cmd/qp-agent
           CGO_ENABLED=0 GOOS=freebsd GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o ../dist/qp-agent-freebsd-arm64 ./cmd/qp-agent
           cd ../dist

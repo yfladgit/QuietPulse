@@ -2285,3 +2285,160 @@ test("v1.5.0 M4: revocable read-only qpro_ tokens (0 D1 reads on invalid prefix,
     cfUsage.setCfUsageFetchForTest(null);
   }
 });
+
+test("v1.6.0 M4: Scoped qpro_ tokens isolate /overview, /events, /history, and /billing-history with 0 D1 reads on denied nodes", async () => {
+  auth.resetLoginRateLimiterForTest();
+  roTokens.resetRoTokenRateLimiterForTest();
+
+  const queryLog = [];
+  const db = createTestD1(queryLog);
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: "ScopedRoPassword!2026",
+    SESSION_SECRET: "scoped-ro-token-session-secret-0123456789abcdef",
+    ALERT_EMAIL_PROVIDER: "console",
+  };
+
+  // Seed 2 nodes + events (including a global 'system' event!) + billing_cycle_history
+  const sA = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({ id: "node-alpha", name: "Alpha-Public", notes: "Alpha secret note" }),
+      }),
+      env
+    )
+  ).json();
+  const sB = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({ id: "node-beta", name: "Beta-Private", notes: "Beta secret note" }),
+      }),
+      env
+    )
+  ).json();
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  await db.batch([
+    db
+      .prepare(
+        "INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel) VALUES (?, 'node-alpha', 'Alpha-Public', 'offline', 'critical', 'Alpha down', 'd', 0, '')"
+      )
+      .bind(nowSec - 10),
+    db
+      .prepare(
+        "INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel) VALUES (?, 'node-beta', 'Beta-Private', 'offline', 'critical', 'Beta down', 'd', 0, '')"
+      )
+      .bind(nowSec - 5),
+    db
+      .prepare(
+        "INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel) VALUES (?, 'system', 'QuietPulse 安全', 'system', 'info', 'System audit', 'd', 0, '')"
+      )
+      .bind(nowSec - 2),
+    db
+      .prepare(
+        "INSERT INTO billing_cycle_history (server_id, cycle_key, cycle_type, billing_mode, unit_base, quota_gb, rx_bytes, tx_bytes, billable_bytes, price_label, archived_at) VALUES ('node-alpha', '2026-01-01', 'monthly', 'bidirectional', 1024, 500, 100, 200, 300, '', ?)"
+      )
+      .bind(nowSec - 100),
+    db
+      .prepare(
+        "INSERT INTO billing_cycle_history (server_id, cycle_key, cycle_type, billing_mode, unit_base, quota_gb, rx_bytes, tx_bytes, billable_bytes, price_label, archived_at) VALUES ('node-beta', '2026-01-01', 'monthly', 'bidirectional', 1024, 500, 400, 500, 900, '', ?)"
+      )
+      .bind(nowSec - 100),
+  ]);
+
+  // Admin login and issue a scoped qpro_ token restricted ONLY to `node-alpha`
+  const loginResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/login", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: JSON.stringify({ password: env.ADMIN_PASSWORD }),
+    }),
+    env
+  );
+  const cookiePair = (loginResp.headers.get("Set-Cookie") || "").split(";")[0];
+
+  const issueResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/ro-tokens", {
+      method: "POST",
+      headers: { Cookie: cookiePair, Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        label: "Alpha-Only-Widget",
+        include_notes: false,
+        allowed_server_ids: [sA.id, "INVALID!ID", sA.id], // tests sanitize + dedupe
+        current_password: env.ADMIN_PASSWORD,
+      }),
+    }),
+    env
+  );
+  assert.equal(issueResp.status, 200);
+  const issued = await issueResp.json();
+  assert.deepEqual(issued.item.allowed_server_ids, ["node-alpha"]);
+  const roHeader = { Authorization: `Bearer ${issued.token}` };
+
+  // 1. /overview returns ONLY node-alpha (node-beta completely absent, token_hint & notes redacted)
+  const ovResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/overview", { headers: roHeader }),
+    env
+  );
+  assert.equal(ovResp.status, 200);
+  const ov = await ovResp.json();
+  assert.equal(ov.servers.length, 1);
+  assert.equal(ov.servers[0].id, "node-alpha");
+  assert.equal(ov.servers[0].notes, "");
+  assert.equal(ov.servers[0].token_hint, "");
+
+  // 2. /events returns ONLY node-alpha events (excludes node-beta AND global 'system' events!)
+  for (const cat of ["all", "offline", "system"]) {
+    const evResp = await workerEntry.fetch(
+      new Request(`https://pulse.example.com/api/v1/events?category=${cat}`, { headers: roHeader }),
+      env
+    );
+    assert.equal(evResp.status, 200);
+    const evData = await evResp.json();
+    assert.ok(
+      evData.events.every((e) => e.server_id === "node-alpha"),
+      `Scoped token leaked non-alpha event on category=${cat}: ${JSON.stringify(evData.events)}`
+    );
+  }
+
+  // 3. Allowed node /history and /billing-history succeed (200)
+  const okHist = await workerEntry.fetch(
+    new Request(`https://pulse.example.com/api/v1/servers/${sA.id}/history?range=24h`, { headers: roHeader }),
+    env
+  );
+  assert.equal(okHist.status, 200);
+  const okBill = await workerEntry.fetch(
+    new Request(`https://pulse.example.com/api/v1/servers/${sA.id}/billing-history`, { headers: roHeader }),
+    env
+  );
+  assert.equal(okBill.status, 200);
+  const okBillJson = await okBill.json();
+  assert.equal(okBillJson.cycles.length, 1);
+
+  // 4. Denied node /history and /billing-history fail closed with 403 and ZERO metrics/billing D1 reads!
+  queryLog.length = 0;
+  const denyHist = await workerEntry.fetch(
+    new Request(`https://pulse.example.com/api/v1/servers/${sB.id}/history?range=24h`, { headers: roHeader }),
+    env
+  );
+  assert.equal(denyHist.status, 403);
+  assert.equal(
+    queryLog.some((q) => /metrics_raw|metrics_hourly/i.test(q)),
+    false,
+    "denied /history must not touch time-series tables"
+  );
+
+  queryLog.length = 0;
+  const denyBill = await workerEntry.fetch(
+    new Request(`https://pulse.example.com/api/v1/servers/${sB.id}/billing-history`, { headers: roHeader }),
+    env
+  );
+  assert.equal(denyBill.status, 403);
+  assert.equal(
+    queryLog.some((q) => /billing_cycle_history/i.test(q)),
+    false,
+    "denied /billing-history must not touch billing_cycle_history table"
+  );
+});

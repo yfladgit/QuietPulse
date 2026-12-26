@@ -40,12 +40,16 @@ export const OPTIONAL_FREEBSD_BINARIES = [
   "qp-agent-freebsd-amd64",
   "qp-agent-freebsd-arm64",
 ];
+export const OPTIONAL_EXTRA_BINARIES = [
+  "qp-agent-linux-armv7",
+];
 
-const ELF_EXPECTED_MACHINE = {
-  "qp-agent-linux-amd64": 62, // EM_X86_64
-  "qp-agent-linux-arm64": 183, // EM_AARCH64
-  "qp-agent-freebsd-amd64": 62,
-  "qp-agent-freebsd-arm64": 183,
+const ELF_EXPECTED_SPEC = {
+  "qp-agent-linux-amd64": { classByte: 2, machine: 62 }, // ELF64, EM_X86_64
+  "qp-agent-linux-arm64": { classByte: 2, machine: 183 }, // ELF64, EM_AARCH64
+  "qp-agent-linux-armv7": { classByte: 1, machine: 40 }, // ELF32, EM_ARM
+  "qp-agent-freebsd-amd64": { classByte: 2, machine: 62 },
+  "qp-agent-freebsd-arm64": { classByte: 2, machine: 183 },
 };
 
 /**
@@ -164,16 +168,23 @@ export function validateElfBinary(buf, binName) {
   if (buf[0] !== 0x7f || buf[1] !== 0x45 || buf[2] !== 0x4c || buf[3] !== 0x46) {
     return { ok: false, reason: `${binName} 不是合法的 ELF 可执行文件` };
   }
-  if (buf[4] !== 2 || buf[5] !== 1) {
-    return { ok: false, reason: `${binName} 不是 64 位小端 ELF64 二进制` };
+  const spec = ELF_EXPECTED_SPEC[binName];
+  const expectedClass = spec ? spec.classByte : 2;
+  if (buf[4] !== expectedClass || buf[5] !== 1) {
+    return {
+      ok: false,
+      reason:
+        expectedClass === 1
+          ? `${binName} 不是 32 位小端 ELF32 二进制`
+          : `${binName} 不是 64 位小端 ELF64 二进制`,
+    };
   }
-  const expectedMachine = ELF_EXPECTED_MACHINE[binName];
-  if (expectedMachine) {
+  if (spec?.machine) {
     const actualMachine = buf.readUInt16LE(18);
-    if (actualMachine !== expectedMachine) {
+    if (actualMachine !== spec.machine) {
       return {
         ok: false,
-        reason: `${binName} ELF e_machine 不匹配 (expected ${expectedMachine}, got ${actualMachine})`,
+        reason: `${binName} ELF e_machine 不匹配 (expected ${spec.machine}, got ${actualMachine})`,
       };
     }
   }
@@ -586,7 +597,7 @@ export async function downloadAndVerifyBinaries({
   for (const binName of REQUIRED_LINUX_BINARIES) {
     await ensureBinary(binName, false);
   }
-  for (const optBin of OPTIONAL_FREEBSD_BINARIES) {
+  for (const optBin of [...OPTIONAL_FREEBSD_BINARIES, ...OPTIONAL_EXTRA_BINARIES]) {
     await ensureBinary(optBin, true);
   }
 
@@ -647,7 +658,7 @@ export function checkStaticReleaseAssets({ workerRoot, jsoncRaw }) {
     }
   }
 
-  for (const optBin of OPTIONAL_FREEBSD_BINARIES) {
+  for (const optBin of [...OPTIONAL_FREEBSD_BINARIES, ...OPTIONAL_EXTRA_BINARIES]) {
     const p = resolve(relDir, optBin);
     if (!existsSync(p)) continue;
     const expected = sumsMap.get(optBin);
