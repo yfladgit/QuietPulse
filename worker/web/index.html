@@ -225,6 +225,9 @@
           </div>
         </div>
 
+        <!-- Tag Group Filter Strip (shown automatically when any node has tags) -->
+        <div id="tag-filter-bar" class="qp-tag-bar" role="group" aria-label="标签分组筛选" data-en-aria="Filter by tag" hidden></div>
+
         <!-- Empty State -->
         <div id="empty-state" class="qp-empty-card" hidden>
           <h2 id="empty-title">尚未添加监控节点</h2>
@@ -366,6 +369,10 @@
               <label class="qp-field">
                 <span id="enroll-preset-lbl">节点名称（可选）</span>
                 <input type="text" id="enroll-preset-name" placeholder="例如：Oracle-Seoul-ARM / OpenWrt-Home" maxlength="48" />
+              </label>
+              <label class="qp-field">
+                <span id="enroll-tags-lbl">预设标签（可选）</span>
+                <input type="text" id="enroll-preset-tags" placeholder="如：prod, 落地, jp" maxlength="120" />
               </label>
               <label class="qp-field qp-enroll-ttl">
                 <span id="enroll-ttl-lbl">有效期</span>
@@ -1085,10 +1092,14 @@
                       <input type="number" id="cfg-res-cpu-min" name="cpuAlertMinutes" min="2" max="30" step="1" value="5" />
                     </label>
                   </div>
-                  <div class="qp-field-row">
+                  <div class="qp-field-row-3">
                     <label class="qp-field">
                       <span id="lbl-res-disk-pct">磁盘空间告警阈值 (%)</span>
                       <input type="number" id="cfg-res-disk-pct" name="diskAlertPct" min="60" max="99" step="1" value="90" />
+                    </label>
+                    <label class="qp-field">
+                      <span id="lbl-res-inode-pct">Inode 告警阈值 (%)</span>
+                      <input type="number" id="cfg-res-inode-pct" name="inodeAlertPct" min="50" max="99" step="1" value="90" />
                     </label>
                     <label class="qp-field">
                       <span id="lbl-res-swap-pct">Swap 压力阈值 (%, 需同步内存≥80%)</span>
@@ -1106,6 +1117,43 @@
                     </label>
                   </div>
                   <span id="hint-res-alerts" class="qp-field-hint">CPU 告警需连续多分钟超阈值才触发，屏蔽瞬时编译/备份尖峰；Swap 告警配合内存 ≥ 80% 过滤，屏蔽闲置冷 Swap 误报；TCP 阈值填 0 表示关闭，需连续 3 次采样超阈值触发、降至 80% 以下恢复。</span>
+                </div>
+              </fieldset>
+
+              <!-- Section 3.5: Quiet Hours (Do-Not-Disturb Window) -->
+              <fieldset class="qp-notify-group">
+                <legend id="legend-quiet-hours" class="qp-notify-legend">夜间免打扰 (Quiet Hours)</legend>
+                <div class="qp-form-stack">
+                  <label class="qp-field-inline">
+                    <input type="checkbox" id="cfg-quiet-enabled" name="quietHoursEnabled" />
+                    <span id="lbl-quiet-enable">启用免打扰静默窗口（期间仍记录事件日志，不外发普通/警告通知）</span>
+                  </label>
+                  <div class="qp-field-row-3">
+                    <label class="qp-field">
+                      <span id="lbl-quiet-start">开始时间</span>
+                      <input type="time" id="cfg-quiet-start" name="quietHoursStart" value="01:00" />
+                    </label>
+                    <label class="qp-field">
+                      <span id="lbl-quiet-end">结束时间</span>
+                      <input type="time" id="cfg-quiet-end" name="quietHoursEnd" value="07:00" />
+                    </label>
+                    <label class="qp-field">
+                      <span id="lbl-quiet-tz">免打扰时区</span>
+                      <select id="cfg-quiet-tz" name="quietHoursTzOffsetMin">
+                        <option value="480">UTC+8</option>
+                        <option value="0">UTC+0</option>
+                        <option value="540">UTC+9</option>
+                        <option value="60">UTC+1</option>
+                        <option value="-300">UTC-5</option>
+                        <option value="-480">UTC-8</option>
+                      </select>
+                    </label>
+                  </div>
+                  <label class="qp-field-inline qp-field-indent" id="wrap-quiet-allow-critical">
+                    <input type="checkbox" id="cfg-quiet-allow-critical" name="quietHoursAllowCritical" checked />
+                    <span id="lbl-quiet-allow-critical">允许严重告警穿透免打扰（节点离线 / OOM / 只读文件系统 / 95% 流量）</span>
+                  </label>
+                  <span id="hint-quiet-hours" class="qp-field-hint">支持跨午夜窗口（如 23:00 → 07:00）。手动「发送测试」与「立即发送周报」不受免打扰影响。</span>
                 </div>
               </fieldset>
 
@@ -1208,7 +1256,12 @@
                 <div class="qp-cmd-mini">
                   <div class="qp-cmd-mini-head">
                     <span id="cheatsheet-batch-upg-lbl">批量滚动升级（本机 SSH，零远控）</span>
-                    <button type="button" id="btn-sys-copy-batch-upgrade" class="qp-mini-action">复制</button>
+                    <div class="qp-cmd-mini-actions">
+                      <select id="sys-batch-tag-filter" class="qp-select-compact" aria-label="按标签筛选批量升级主机" data-en-aria="Filter batch upgrade hosts by tag">
+                        <option value="" data-en="Sample hosts">示例主机</option>
+                      </select>
+                      <button type="button" id="btn-sys-copy-batch-upgrade" class="qp-mini-action">复制</button>
+                    </div>
                   </div>
                   <pre id="sys-batch-upgrade-pre" class="qp-code-block qp-code-compact"></pre>
                 </div>
@@ -1666,10 +1719,67 @@
 
       <section class="qp-ed-section">
         <label class="qp-field">
+          <span data-en="Tags (optional, comma-separated, max 8)">分组标签（可选，逗号分隔，最多 8 个）</span>
+          <input type="text" id="ed-tags" data-en-ph="e.g. prod, proxy, web" placeholder="如：prod, 落地, 建站" maxlength="160" />
+        </label>
+        <label class="qp-field">
           <span data-en="Notes (dashboard only, searchable)">备注（仅面板可见，可搜索）</span>
           <input type="text" id="ed-notes" data-en-ph="e.g. Main proxy exit" placeholder="如：主力落地机" />
         </label>
       </section>
+
+      <details id="ed-overrides-details" class="qp-ed-advanced">
+        <summary data-en="Per-node alert overrides (empty = global · 0 = off)">单节点告警阈值覆写（留空沿用全局 · 0 关闭）</summary>
+        <div class="qp-form-stack">
+          <div class="qp-field-row-3">
+            <label class="qp-field">
+              <span data-en="CPU threshold (%)">CPU 阈值 (%)</span>
+              <input type="number" id="ed-ov-cpu" min="0" max="100" step="1" data-en-ph="Global" placeholder="沿用全局" />
+            </label>
+            <label class="qp-field">
+              <span data-en="Disk threshold (%)">磁盘阈值 (%)</span>
+              <input type="number" id="ed-ov-disk" min="0" max="99" step="1" data-en-ph="Global" placeholder="沿用全局" />
+            </label>
+            <label class="qp-field">
+              <span data-en="Swap threshold (%)">Swap 阈值 (%)</span>
+              <input type="number" id="ed-ov-swap" min="0" max="99" step="1" data-en-ph="Global" placeholder="沿用全局" />
+            </label>
+          </div>
+          <div class="qp-field-row-3">
+            <label class="qp-field">
+              <span data-en="Inode threshold (%)">Inode 阈值 (%)</span>
+              <input type="number" id="ed-ov-inode" min="0" max="99" step="1" data-en-ph="Global" placeholder="沿用全局" />
+            </label>
+            <label class="qp-field">
+              <span data-en="TCP active">TCP 活跃连接</span>
+              <input type="number" id="ed-ov-tcp-inuse" min="0" max="500000" step="100" data-en-ph="Global" placeholder="沿用全局" />
+            </label>
+            <label class="qp-field">
+              <span data-en="TCP TIME_WAIT">TCP TIME_WAIT</span>
+              <input type="number" id="ed-ov-tcp-tw" min="0" max="500000" step="100" data-en-ph="Global" placeholder="沿用全局" />
+            </label>
+          </div>
+          <div class="qp-field-row">
+            <label class="qp-field">
+              <span data-en="Read-only FS alert">只读文件系统告警</span>
+              <select id="ed-ov-rofs">
+                <option value="" data-en="Inherit global (on)">沿用全局（开启）</option>
+                <option value="0" data-en="Disabled on this node">此节点关闭</option>
+                <option value="1" data-en="Enabled">开启</option>
+              </select>
+            </label>
+            <label class="qp-field">
+              <span data-en="Kernel OOM alert">内核 OOM 告警</span>
+              <select id="ed-ov-oom">
+                <option value="" data-en="Inherit global (on)">沿用全局（开启）</option>
+                <option value="0" data-en="Disabled on this node">此节点关闭</option>
+                <option value="1" data-en="Enabled">开启</option>
+              </select>
+            </label>
+          </div>
+          <span class="qp-field-hint" data-en="Leave a field empty to inherit global settings. Enter 0 to disable that resource alert for this host (e.g. a build runner or backup node).">留空则继承全局「资源告警」阈值；填 <code>0</code> 表示关闭此节点的该项告警（适合编译机、备份盘等高负载节点）。</span>
+        </div>
+      </details>
 
       <details class="qp-ed-advanced">
         <summary data-en="Advanced">高级设置</summary>

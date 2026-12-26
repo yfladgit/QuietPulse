@@ -16,6 +16,33 @@ export interface DiskMountItem {
   path: string;
   used_bytes: number;
   total_bytes: number;
+  inode_pct?: number;
+  read_only?: boolean;
+}
+
+export interface ServerAlertOverrides {
+  cpu_pct?: number | null;
+  disk_pct?: number | null;
+  swap_pct?: number | null;
+  inode_pct?: number | null;
+  rofs_enabled?: boolean | null;
+  tcp_inuse?: number | null;
+  tcp_tw?: number | null;
+  oom_enabled?: boolean | null;
+}
+
+export interface BillingCycleHistoryRow {
+  server_id: string;
+  cycle_key: string;
+  cycle_type: BillingCycleType;
+  billing_mode: BillingMode;
+  unit_base: number;
+  quota_gb: number;
+  rx_bytes: number;
+  tx_bytes: number;
+  billable_bytes: number;
+  price_label: string;
+  archived_at: number;
 }
 
 export interface SendEmailBinding {
@@ -107,6 +134,8 @@ export interface ServerRow {
   offline_threshold_sec: number;
   report_interval_sec: number;
   notes: string;
+  tags_json?: string;
+  alert_overrides_json?: string;
 
   status: ServerStatus;
   os_info: string;
@@ -120,6 +149,7 @@ export interface ServerRow {
   uptime_sec: number;
   cpu_pct: number;
   cpu_steal_pct?: number;
+  cpu_iowait_pct?: number;
   cpu_high_streak?: number;
   tcp_high_streak?: number;
   resource_alert_mask?: number;
@@ -133,6 +163,9 @@ export interface ServerRow {
   disk_used_bytes: number;
   disk_total_bytes: number;
   disk_mounts_json?: string;
+  disk_inode_pct?: number;
+  disk_ro_mounts_json?: string;
+  temp_c?: number | null;
   rx_rate_bps: number;
   tx_rate_bps: number;
   last_raw_rx_bytes: number;
@@ -167,6 +200,7 @@ export interface AgentSamplePoint {
   uptime_sec: number;
   cpu_pct: number;
   cpu_steal_pct?: number;
+  cpu_iowait_pct?: number;
   load_1: number;
   load_5?: number;
   load_15?: number;
@@ -177,6 +211,9 @@ export interface AgentSamplePoint {
   disk_used_bytes: number;
   disk_total_bytes: number;
   disk_mounts?: DiskMountItem[];
+  disk_inode_pct?: number;
+  disk_ro_mounts?: string[];
+  temp_c?: number | null;
   rx_total_bytes: number;
   tx_total_bytes: number;
   rx_rate_bps?: number;

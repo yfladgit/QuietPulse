@@ -194,10 +194,39 @@ export function buildUpgradeCommand(origin: string): string {
   return `curl -fsSL ${cleanOrigin}/install-agent.sh | sudo sh -s -- --upgrade-only`;
 }
 
-export function buildBatchUpgradeCommand(origin: string): string {
+export function parseTagInput(raw: string): string[] {
+  const parts = String(raw || "").split(/[,，;；\n]+/);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of parts) {
+    const cleaned = part.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+    if (!cleaned) continue;
+    const truncated = cleaned.length > 20 ? cleaned.slice(0, 20).trim() : cleaned;
+    if (!truncated) continue;
+    const key = truncated.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(truncated);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+function quoteShellToken(raw: string): string {
+  const s = raw.replace(/[\r\n\u0000-\u001f\u007f]/g, "").trim();
+  if (!s) return "";
+  if (/^[A-Za-z0-9._@-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+export function buildBatchUpgradeCommand(origin: string, hosts?: string[]): string {
   const cleanOrigin = origin.replace(/\/+$/, "");
+  const normalizedHosts = (hosts || [])
+    .map(quoteShellToken)
+    .filter(Boolean);
+  const hostList = normalizedHosts.length > 0 ? normalizedHosts.join(" ") : "host1 host2";
   return `(
-  for h in host1 host2; do
+  for h in ${hostList}; do
     echo "==> $h"
     ssh "$h" 'script=$(curl -fsSL ${cleanOrigin}/install-agent.sh) && test -n "$script" && printf "%s\\n" "$script" | sudo sh -s -- --upgrade-only' || exit 1
   done

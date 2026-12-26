@@ -9,6 +9,30 @@ export interface DiskMountItem {
   path: string;
   used_bytes: number;
   total_bytes: number;
+  inode_pct?: number;
+  read_only?: boolean;
+}
+
+export interface ServerAlertOverrides {
+  cpu_pct?: number;
+  disk_pct?: number;
+  swap_pct?: number;
+  inode_pct?: number;
+  tcp_inuse?: number;
+  tcp_tw?: number;
+  rofs_enabled?: boolean;
+  oom_enabled?: boolean;
+}
+
+export interface BillingCycleHistoryItem {
+  cycle_key: string;
+  rx_bytes: number;
+  tx_bytes: number;
+  billable_bytes: number;
+  quota_gb: number;
+  billing_mode: string;
+  traffic_unit_base: number;
+  archived_at: number;
 }
 
 export interface ClientServer {
@@ -43,6 +67,8 @@ export interface ClientServer {
   offline_threshold_sec: number;
   report_interval_sec: number;
   notes: string;
+  tags?: string[];
+  alert_overrides?: ServerAlertOverrides;
   muted_until?: number;
   status: "pending" | "online" | "offline";
   os_info: string;
@@ -56,6 +82,7 @@ export interface ClientServer {
   uptime_sec: number;
   cpu_pct: number;
   cpu_steal_pct?: number;
+  cpu_iowait_pct?: number;
   resource_alert_mask?: number;
   oom_kills?: number;
   tcp_inuse?: number;
@@ -70,6 +97,9 @@ export interface ClientServer {
   swap_total_bytes: number;
   disk_used_bytes: number;
   disk_total_bytes: number;
+  disk_inode_pct?: number;
+  disk_ro_mounts?: string[];
+  temp_c?: number | null;
   disk_mounts?: DiskMountItem[];
   rx_rate_bps: number;
   tx_rate_bps: number;
@@ -105,6 +135,7 @@ export interface NotifySummary {
   ntfy_enabled?: boolean;
   custom_webhook_enabled?: boolean;
   weekly_digest_enabled?: boolean;
+  quiet_hours_enabled?: boolean;
   config_ready?: boolean;
   config_issue?: string;
 }
@@ -144,6 +175,7 @@ export interface EnrollTokenItem {
   id: string;
   hint: string;
   preset_name: string;
+  preset_tags?: string[];
   created_at: number;
   expires_at: number;
 }
@@ -224,6 +256,7 @@ export interface ReadOnlyTokenItem {
   label: string;
   hint: string;
   include_notes: boolean;
+  allowed_server_ids?: string[];
   created_at: number;
 }
 
@@ -329,8 +362,14 @@ export interface SettingsResponse {
     cpuAlertMinutes?: number;
     diskAlertPct?: number;
     swapAlertPct?: number;
+    inodeAlertPct?: number;
     tcpInuseAlertThreshold?: number;
     tcpTwAlertThreshold?: number;
+    quietHoursEnabled?: boolean;
+    quietHoursStart?: string;
+    quietHoursEnd?: string;
+    quietHoursTzOffsetMin?: number;
+    quietHoursAllowCritical?: boolean;
     customReportOrigin?: string;
   };
   notify_status?: {

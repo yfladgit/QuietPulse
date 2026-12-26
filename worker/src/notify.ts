@@ -1,4 +1,6 @@
 import { decryptVaultSecret, readBoundedPrefixText } from "./auth";
+import { normalizeTzOffsetMin, toOffsetParts } from "./billing";
+import { normalizeClockHHMM, parseClockHHMM } from "./governance";
 import {
   normalizeSmtpSecurity,
   sendSmtpMail,
@@ -105,8 +107,14 @@ export interface RuntimeNotifySettings {
   cpuAlertMinutes: number;
   diskAlertPct: number;
   swapAlertPct: number;
+  inodeAlertPct: number;
   tcpInuseAlertThreshold: number;
   tcpTwAlertThreshold: number;
+  quietHoursEnabled: boolean;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  quietHoursTzOffsetMin: number;
+  quietHoursAllowCritical: boolean;
   customReportOrigin: string;
 }
 
@@ -910,8 +918,14 @@ export function defaultNotifySettings(env: Env): RuntimeNotifySettings {
     cpuAlertMinutes: 5,
     diskAlertPct: 90,
     swapAlertPct: 85,
+    inodeAlertPct: 90,
     tcpInuseAlertThreshold: 0,
     tcpTwAlertThreshold: 0,
+    quietHoursEnabled: false,
+    quietHoursStart: "01:00",
+    quietHoursEnd: "07:00",
+    quietHoursTzOffsetMin: 480,
+    quietHoursAllowCritical: true,
     customReportOrigin: "",
   };
 }
@@ -953,8 +967,15 @@ export function extractPublicNotifySettings(s: StoredNotifySettings): RuntimeNot
     cpuAlertMinutes: clampThreshold(s.cpuAlertMinutes, 5, 2, 30),
     diskAlertPct: clampThreshold(s.diskAlertPct, 90, 60, 99),
     swapAlertPct: clampThreshold(s.swapAlertPct, 85, 50, 99),
+    inodeAlertPct: clampThreshold(s.inodeAlertPct, 90, 50, 99),
     tcpInuseAlertThreshold: clampOptionalTcpThreshold(s.tcpInuseAlertThreshold, 0),
     tcpTwAlertThreshold: clampOptionalTcpThreshold(s.tcpTwAlertThreshold, 0),
+    quietHoursEnabled: Boolean(s.quietHoursEnabled),
+    quietHoursStart: normalizeClockHHMM(s.quietHoursStart, "01:00"),
+    quietHoursEnd: normalizeClockHHMM(s.quietHoursEnd, "07:00"),
+    quietHoursTzOffsetMin: normalizeTzOffsetMin(s.quietHoursTzOffsetMin),
+    quietHoursAllowCritical:
+      typeof s.quietHoursAllowCritical === "boolean" ? s.quietHoursAllowCritical : true,
     customReportOrigin: s.customReportOrigin || "",
   };
 }
@@ -1032,6 +1053,7 @@ export function mergeStoredNotifySettings(
       cpuAlertMinutes: clampThreshold(parsed.cpuAlertMinutes, defaults.cpuAlertMinutes, 2, 30),
       diskAlertPct: clampThreshold(parsed.diskAlertPct, defaults.diskAlertPct, 60, 99),
       swapAlertPct: clampThreshold(parsed.swapAlertPct, defaults.swapAlertPct, 50, 99),
+      inodeAlertPct: clampThreshold(parsed.inodeAlertPct, defaults.inodeAlertPct, 50, 99),
       tcpInuseAlertThreshold: clampOptionalTcpThreshold(
         parsed.tcpInuseAlertThreshold,
         defaults.tcpInuseAlertThreshold
@@ -1040,6 +1062,20 @@ export function mergeStoredNotifySettings(
         parsed.tcpTwAlertThreshold,
         defaults.tcpTwAlertThreshold
       ),
+      quietHoursEnabled:
+        typeof parsed.quietHoursEnabled === "boolean"
+          ? parsed.quietHoursEnabled
+          : defaults.quietHoursEnabled,
+      quietHoursStart: normalizeClockHHMM(parsed.quietHoursStart, defaults.quietHoursStart),
+      quietHoursEnd: normalizeClockHHMM(parsed.quietHoursEnd, defaults.quietHoursEnd),
+      quietHoursTzOffsetMin:
+        parsed.quietHoursTzOffsetMin !== undefined
+          ? normalizeTzOffsetMin(parsed.quietHoursTzOffsetMin)
+          : defaults.quietHoursTzOffsetMin,
+      quietHoursAllowCritical:
+        typeof parsed.quietHoursAllowCritical === "boolean"
+          ? parsed.quietHoursAllowCritical
+          : defaults.quietHoursAllowCritical,
       customReportOrigin:
         typeof parsed.customReportOrigin === "string" ? parsed.customReportOrigin.trim() : "",
     };
@@ -2634,6 +2670,43 @@ async function sendCustomWebhookAlert(
   }
 }
 
+export function isWithinQuietHours(
+  epochSec: number,
+  cfg: Pick<
+    RuntimeNotifySettings,
+    "quietHoursEnabled" | "quietHoursStart" | "quietHoursEnd" | "quietHoursTzOffsetMin"
+  >
+): boolean {
+  if (!cfg.quietHoursEnabled) return false;
+  const startMin = parseClockHHMM(cfg.quietHoursStart);
+  const endMin = parseClockHHMM(cfg.quietHoursEnd);
+  if (startMin === null || endMin === null || startMin === endMin) return false;
+  const parts = toOffsetParts(epochSec, cfg.quietHoursTzOffsetMin);
+  const curMin = parts.hour * 60 + parts.minute;
+  if (startMin < endMin) {
+    return curMin >= startMin && curMin < endMin;
+  }
+  // Midnight-wrapping window (e.g. 23:00 -> 07:00)
+  return curMin >= startMin || curMin < endMin;
+}
+
+export function shouldSuppressByQuietHours(
+  cfg: Pick<
+    RuntimeNotifySettings,
+    | "quietHoursEnabled"
+    | "quietHoursStart"
+    | "quietHoursEnd"
+    | "quietHoursTzOffsetMin"
+    | "quietHoursAllowCritical"
+  >,
+  severity: EventSeverity,
+  epochSec: number
+): boolean {
+  if (!isWithinQuietHours(epochSec, cfg)) return false;
+  if (cfg.quietHoursAllowCritical && severity === "critical") return false;
+  return true;
+}
+
 /**
  * Dispatches alert notifications across all enabled channels in parallel:
  * - Primary Email driver (cf_email / smtp / resend / brevo / console / none)
@@ -2648,6 +2721,13 @@ export async function dispatchAlert(
   const cfg = state.publicSettings;
   if (!cfg.enabled && !forceSend) {
     return { sent: false, channel: "disabled" };
+  }
+  const eventSec =
+    typeof msg.occurredAtSec === "number" && Number.isFinite(msg.occurredAtSec) && msg.occurredAtSec > 0
+      ? msg.occurredAtSec
+      : Math.floor(Date.now() / 1000);
+  if (!forceSend && shouldSuppressByQuietHours(cfg, msg.severity, eventSec)) {
+    return { sent: false, channel: "quiet_hours" };
   }
 
   const loc = normalizeAlertLocale(cfg.alertLocale);

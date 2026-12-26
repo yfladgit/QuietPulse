@@ -8,6 +8,8 @@ import {
   billing,
   createTestD1,
   cron,
+  enroll,
+  governance,
   ingest,
   notify,
   root,
@@ -1886,4 +1888,434 @@ test("v1.5.0 M3: TCP sustained alerts, Custom Template Webhook escaping/SSRF, Di
   const compactText = notify.formatAlertCompactText(evilMsg, "en");
   assert.ok(compactText.includes("Node: "));
   assert.ok(compactText.includes("\r\n"));
+});
+
+test("v1.6.0 M1: Node tags, Quick Enroll preset_tags, per-node alert_overrides, Quiet Hours & backup roundtrip", async () => {
+  const db = createTestD1();
+  const env = {
+    DB: db,
+    ALERT_EMAIL_PROVIDER: "console",
+  };
+
+  // 1. Governance helpers: tag sanitization, alert_overrides validation, batch upgrade quoting
+  const tagsClean = governance.sanitizeServerTags([
+    "Prod",
+    "prod",
+    " 落地\x00 ",
+    "a".repeat(25),
+    "t4",
+    "t5",
+    "t6",
+    "t7",
+    "t8",
+    "t9",
+  ]);
+  assert.deepEqual(tagsClean, ["Prod", "落地", "a".repeat(20), "t4", "t5", "t6", "t7", "t8"]);
+  assert.deepEqual(webFormat.parseTagInput("Prod, prod， 建站; web"), ["Prod", "建站", "web"]);
+
+  const strippedOv = governance.sanitizeAlertOverrides({ unknown_key: 10 });
+  assert.equal(strippedOv.ok, true);
+  assert.deepEqual(strippedOv.value, {});
+  assert.equal(governance.sanitizeAlertOverrides({ cpu_pct: 101 }).ok, false);
+  assert.equal(governance.sanitizeAlertOverrides({ tcp_inuse: 50 }).ok, false);
+  assert.equal(governance.sanitizeAlertOverrides({ cpu_pct: 0, disk_pct: 95, oom_enabled: false }).ok, true);
+
+  const batchWithHosts = webFormat.buildBatchUpgradeCommand("https://pulse.example.com", [
+    "tokyo-edge-01",
+    "sg-node-02",
+  ]);
+  assert.ok(batchWithHosts.includes("for h in tokyo-edge-01 sg-node-02; do"));
+  const batchEscaped = webFormat.buildBatchUpgradeCommand("https://pulse.example.com", ["host;rm -rf /"]);
+  assert.ok(batchEscaped.includes("'host;rm -rf /'"));
+
+  // 2. Server CRUD with tags & alert_overrides + invalid override returns 400
+  const badOvResp = await api.handleCreateServer(
+    new Request("https://pulse.example.com/api/v1/servers", {
+      method: "POST",
+      body: JSON.stringify({ name: "BadOv", alert_overrides: { disk_pct: 120 } }),
+    }),
+    env
+  );
+  assert.equal(badOvResp.status, 400);
+
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({
+          name: "Build-Runner-01",
+          tags: ["CI", "ci", "prod", "build"],
+          alert_overrides: {
+            cpu_pct: 0, // disabled on build runner
+            disk_pct: 95, // raised from global 80%
+            oom_enabled: false, // OOM suppressed on this host
+          },
+        }),
+      }),
+      env
+    )
+  ).json();
+  assert.equal(cr.ok, true);
+
+  const ov1 = await (await api.handleOverview(env)).json();
+  const s1 = ov1.servers.find((s) => s.id === cr.id);
+  assert.deepEqual(s1.tags, ["CI", "prod", "build"]);
+  assert.deepEqual(s1.alert_overrides, { cpu_pct: 0, disk_pct: 95, oom_enabled: false });
+
+  // 3. Quick Enroll with preset_tags carries tags onto auto-registered server
+  const enTokResp = await enroll.handleCreateEnrollToken(
+    new Request("https://pulse.example.com/api/v1/enroll-tokens", {
+      method: "POST",
+      body: JSON.stringify({ ttl_minutes: 30, preset_name: "Enrolled-Edge", preset_tags: ["Edge", "JP", "edge"] }),
+    }),
+    env
+  );
+  assert.equal(enTokResp.status, 200);
+  const enTok = await enTokResp.json();
+  assert.deepEqual(enTok.preset_tags, ["Edge", "JP"]);
+
+  const enResp = await enroll.handleAgentEnroll(
+    new Request("https://pulse.example.com/api/v1/enroll", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${enTok.enroll_key}` },
+      body: JSON.stringify({ hostname: "edge-host", os: "Debian 12", arch: "amd64", nic: "eth0" }),
+    }),
+    env
+  );
+  assert.equal(enResp.status, 200);
+  const enrolled = await enResp.json();
+  assert.deepEqual(enrolled.tags, ["Edge", "JP"]);
+
+  // 4. Per-node alert_overrides runtime behavior in ingest:
+  //    Global resource alerts: CPU 80% / 2m, Disk 80%, enabled.
+  //    Build-Runner-01 has cpu_pct=0, disk_pct=95, oom_enabled=false:
+  //    -> 95% CPU + 88% Disk + oom_kills=2 must NOT trigger any resource alert;
+  //    -> 96% Disk MUST trigger disk alert!
+  await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: true,
+        provider: "console",
+        resourceAlertsEnabled: true,
+        cpuAlertPct: 80,
+        cpuAlertMinutes: 2,
+        diskAlertPct: 80,
+        inodeAlertPct: 90,
+      }),
+    }),
+    env
+  );
+
+  const GB = 1024 ** 3;
+  const t0 = Math.floor(Date.now() / 1000) - 300;
+  // Baseline sample (boot b1, oom_kills=0)
+  await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cr.token}` },
+      body: JSON.stringify({
+        samples: [
+          {
+            ts: t0,
+            boot_id: "b-ov-1",
+            uptime_sec: 100,
+            cpu_pct: 95,
+            load_1: 2,
+            mem_used_bytes: 200,
+            mem_total_bytes: 1000,
+            disk_used_bytes: 88 * GB,
+            disk_total_bytes: 100 * GB,
+            rx_total_bytes: 1000,
+            tx_total_bytes: 1000,
+            nic: "eth0",
+            oom_kills: 0,
+          },
+          {
+            ts: t0 + 60,
+            boot_id: "b-ov-1",
+            uptime_sec: 160,
+            cpu_pct: 96,
+            load_1: 2,
+            mem_used_bytes: 200,
+            mem_total_bytes: 1000,
+            disk_used_bytes: 88 * GB,
+            disk_total_bytes: 100 * GB,
+            rx_total_bytes: 2000,
+            tx_total_bytes: 2000,
+            nic: "eth0",
+            oom_kills: 2,
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  let resEvs = (
+    await db
+      .prepare("SELECT * FROM events WHERE server_id=? AND category='resource' ORDER BY id ASC")
+      .bind(cr.id)
+      .all()
+  ).results;
+  assert.equal(
+    resEvs.length,
+    1,
+    "cpu_pct=0 and disk_pct=95 (>88%) must produce zero CPU/Disk events; OOM is audit-logged silently"
+  );
+  assert.ok(resEvs[0].title.includes("OOM Kill"));
+  assert.equal(resEvs[0].notified, 0, "oom_enabled=false must suppress external push");
+  assert.ok(resEvs[0].detail.includes("关闭 OOM 告警推送"));
+
+  // Push disk to 96% -> exceeds per-node override 95%
+  await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cr.token}` },
+      body: JSON.stringify({
+        samples: [
+          {
+            ts: t0 + 120,
+            boot_id: "b-ov-1",
+            uptime_sec: 220,
+            cpu_pct: 97,
+            load_1: 2,
+            mem_used_bytes: 200,
+            mem_total_bytes: 1000,
+            disk_used_bytes: 96 * GB,
+            disk_total_bytes: 100 * GB,
+            rx_total_bytes: 3000,
+            tx_total_bytes: 3000,
+            nic: "eth0",
+            oom_kills: 2,
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  resEvs = (
+    await db
+      .prepare("SELECT * FROM events WHERE server_id=? AND category='resource' ORDER BY id ASC")
+      .bind(cr.id)
+      .all()
+  ).results;
+  assert.equal(resEvs.length, 2);
+  assert.ok(resEvs[1].title.includes("磁盘空间预警"));
+  assert.equal(resEvs[1].notified, 1);
+
+  // 5. Quiet Hours window math (same-day and cross-midnight) + dispatchAlert suppression & critical breakthrough
+  // 2026-06-15T18:30:00Z -> UTC+8 is 2026-06-16 02:30 (inside 01:00..07:00)
+  const utcAt0230CN = Math.floor(Date.UTC(2026, 5, 15, 18, 30, 0) / 1000);
+  // 2026-06-15T15:30:00Z -> UTC+8 is 2026-06-15 23:30 (inside 23:00..07:00, outside 01:00..07:00)
+  const utcAt2330CN = Math.floor(Date.UTC(2026, 5, 15, 15, 30, 0) / 1000);
+  // 2026-06-16T02:00:00Z -> UTC+8 is 2026-06-16 10:00 (outside both)
+  const utcAt1000CN = Math.floor(Date.UTC(2026, 5, 16, 2, 0, 0) / 1000);
+
+  const qSameDay = {
+    quietHoursEnabled: true,
+    quietHoursStart: "01:00",
+    quietHoursEnd: "07:00",
+    quietHoursTzOffsetMin: 480,
+  };
+  const qOvernight = {
+    quietHoursEnabled: true,
+    quietHoursStart: "23:00",
+    quietHoursEnd: "07:00",
+    quietHoursTzOffsetMin: 480,
+  };
+  assert.equal(notify.isWithinQuietHours(utcAt0230CN, qSameDay), true);
+  assert.equal(notify.isWithinQuietHours(utcAt2330CN, qSameDay), false);
+  assert.equal(notify.isWithinQuietHours(utcAt2330CN, qOvernight), true);
+  assert.equal(notify.isWithinQuietHours(utcAt0230CN, qOvernight), true);
+  assert.equal(notify.isWithinQuietHours(utcAt1000CN, qOvernight), false);
+
+  // Enable Quiet Hours 23:00 -> 07:00 UTC+8 with allowCritical=true
+  const qSave = await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        quietHoursEnabled: true,
+        quietHoursStart: "23:00",
+        quietHoursEnd: "07:00",
+        quietHoursTzOffsetMin: 480,
+        quietHoursAllowCritical: true,
+      }),
+    }),
+    env
+  );
+  assert.equal(qSave.status, 200);
+
+  // warn alert during Quiet Hours -> suppressed (channel: quiet_hours), forceSend=false
+  const warnSuppressed = await notify.dispatchAlert(
+    env,
+    {
+      serverId: cr.id,
+      serverName: "Build-Runner-01",
+      severity: "warn",
+      subject: "Disk 90%",
+      summary: "Disk high",
+      details: [],
+      occurredAtSec: utcAt2330CN,
+    },
+    false
+  );
+  assert.equal(warnSuppressed.sent, false);
+  assert.equal(warnSuppressed.channel, "quiet_hours");
+
+  // critical alert during Quiet Hours with allowCritical=true -> breaks through!
+  const critAllowed = await notify.dispatchAlert(
+    env,
+    {
+      serverId: cr.id,
+      serverName: "Build-Runner-01",
+      severity: "critical",
+      subject: "Node Offline",
+      summary: "Offline",
+      details: [],
+      occurredAtSec: utcAt2330CN,
+    },
+    false
+  );
+  assert.equal(critAllowed.sent, true);
+
+  // Manual test (forceSend=true) bypasses Quiet Hours even for info severity
+  const testBypass = await notify.dispatchAlert(
+    env,
+    {
+      serverId: "test",
+      serverName: "QuietPulse",
+      severity: "info",
+      subject: "Manual Test",
+      summary: "Test",
+      details: [],
+      occurredAtSec: utcAt2330CN,
+    },
+    true
+  );
+  assert.equal(testBypass.sent, true);
+
+  // With quietHoursAllowCritical=false -> even critical is suppressed during Quiet Hours
+  await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({ quietHoursAllowCritical: false }),
+    }),
+    env
+  );
+  const critBlocked = await notify.dispatchAlert(
+    env,
+    {
+      serverId: cr.id,
+      serverName: "Build-Runner-01",
+      severity: "critical",
+      subject: "Node Offline",
+      summary: "Offline",
+      details: [],
+      occurredAtSec: utcAt0230CN,
+    },
+    false
+  );
+  assert.equal(critBlocked.sent, false);
+  assert.equal(critBlocked.channel, "quiet_hours");
+
+  // End-to-end ingest during Quiet Hours: set 00:00..23:59 UTC+8 (always quiet),
+  // trigger warn Disk alert on Enrolled-Edge -> event logged with notified=0, notify_channel='quiet_hours',
+  // and resource_alert_mask advances without retry storm.
+  await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        quietHoursEnabled: true,
+        quietHoursStart: "00:00",
+        quietHoursEnd: "23:59",
+        quietHoursTzOffsetMin: 480,
+        quietHoursAllowCritical: true,
+      }),
+    }),
+    env
+  );
+  await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${enrolled.token}` },
+      body: JSON.stringify({
+        samples: [
+          {
+            ts: t0 + 180,
+            boot_id: "b-quiet-1",
+            uptime_sec: 300,
+            cpu_pct: 10,
+            load_1: 0.2,
+            mem_used_bytes: 200,
+            mem_total_bytes: 1000,
+            disk_used_bytes: 92 * GB,
+            disk_total_bytes: 100 * GB,
+            rx_total_bytes: 1000,
+            tx_total_bytes: 1000,
+            nic: "eth0",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  const quietSrv = await db
+    .prepare("SELECT resource_alert_mask, notify_retry_at FROM servers WHERE id=?")
+    .bind(enrolled.id)
+    .first();
+  assert.equal((quietSrv.resource_alert_mask & 2) !== 0, true, "disk alert bit must advance under Quiet Hours");
+  assert.equal(quietSrv.notify_retry_at, 0, "Quiet Hours suppression must not schedule failure retry");
+  const quietEv = await db
+    .prepare("SELECT notified, notify_channel FROM events WHERE server_id=? AND category='resource' ORDER BY id DESC LIMIT 1")
+    .bind(enrolled.id)
+    .first();
+  assert.equal(quietEv.notified, 0);
+  assert.equal(quietEv.notify_channel, "quiet_hours");
+
+  // Restore 23:00..07:00 + allowCritical=false before backup roundtrip check
+  await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        quietHoursEnabled: true,
+        quietHoursStart: "23:00",
+        quietHoursEnd: "07:00",
+        quietHoursTzOffsetMin: 480,
+        quietHoursAllowCritical: false,
+      }),
+    }),
+    env
+  );
+
+  // 6. Backup export/import preserves tags, alert_overrides, inodeAlertPct, and Quiet Hours
+  const expJson = await (await api.handleBackupExport(env)).json();
+  const expSrv = expJson.servers.find((s) => s.id === cr.id);
+  assert.deepEqual(expSrv.tags, ["CI", "prod", "build"]);
+  assert.deepEqual(expSrv.alert_overrides, { cpu_pct: 0, disk_pct: 95, oom_enabled: false });
+  assert.equal(expJson.notify.quietHoursEnabled, true);
+  assert.equal(expJson.notify.quietHoursStart, "23:00");
+  assert.equal(expJson.notify.quietHoursEnd, "07:00");
+  assert.equal(expJson.notify.quietHoursAllowCritical, false);
+  assert.equal(expJson.notify.inodeAlertPct, 90);
+
+  // Restore into a brand-new DB and verify lossless roundtrip
+  const db2 = createTestD1();
+  const env2 = { DB: db2, ALERT_EMAIL_PROVIDER: "console" };
+  const impResp = await api.handleBackupImport(
+    new Request("https://pulse.example.com/api/v1/backup/import", {
+      method: "POST",
+      body: JSON.stringify(expJson),
+    }),
+    env2
+  );
+  assert.equal(impResp.status, 200);
+  const ov2 = await (await api.handleOverview(env2)).json();
+  const restoredSrv = ov2.servers.find((s) => s.id === cr.id);
+  assert.deepEqual(restoredSrv.tags, ["CI", "prod", "build"]);
+  assert.deepEqual(restoredSrv.alert_overrides, { cpu_pct: 0, disk_pct: 95, oom_enabled: false });
+  const set2 = await (await api.handleGetSettings(env2)).json();
+  assert.equal(set2.notify.quietHoursEnabled, true);
+  assert.equal(set2.notify.quietHoursStart, "23:00");
+  assert.equal(set2.notify.quietHoursAllowCritical, false);
+  assert.equal(set2.notify.inodeAlertPct, 90);
 });

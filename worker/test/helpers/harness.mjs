@@ -19,6 +19,7 @@ await build({
   entryPoints: [
     resolve(root, "src/index.ts"),
     resolve(root, "src/billing.ts"),
+    resolve(root, "src/governance.ts"),
     resolve(root, "src/auth.ts"),
     resolve(root, "src/passkey.ts"),
     resolve(root, "src/ro-tokens.ts"),
@@ -46,6 +47,7 @@ await build({
 
 export const workerEntry = (await import(pathToFileURL(join(tmp, "src/index.js")).href)).default;
 export const billing = await import(pathToFileURL(join(tmp, "src/billing.js")).href);
+export const governance = await import(pathToFileURL(join(tmp, "src/governance.js")).href);
 export const auth = await import(pathToFileURL(join(tmp, "src/auth.js")).href);
 export const passkey = await import(pathToFileURL(join(tmp, "src/passkey.js")).href);
 export const roTokens = await import(pathToFileURL(join(tmp, "src/ro-tokens.js")).href);

@@ -93,6 +93,14 @@ import {
   loadStoredReadOnlyTokens,
   toPublicReadOnlyTokens,
 } from "./ro-tokens";
+import {
+  normalizeClockHHMM,
+  parseClockHHMM,
+  parseStoredAlertOverrides,
+  parseStoredTags,
+  sanitizeAlertOverrides,
+  sanitizeServerTags,
+} from "./governance";
 import { queryCloudflareRealUsage, updateCfUsageConfig } from "./cf-usage";
 import {
   HISTORY_CACHE_EMPTY_TTL_MS,
@@ -299,6 +307,8 @@ function serializeServerForClient(s: ServerRow, nowSec: number) {
     offline_threshold_sec: s.offline_threshold_sec,
     report_interval_sec: s.report_interval_sec,
     notes: s.notes,
+    tags: parseStoredTags(s.tags_json),
+    alert_overrides: parseStoredAlertOverrides(s.alert_overrides_json),
     muted_until: activeMutedUntil,
 
     status: s.status,
@@ -673,6 +683,7 @@ export async function handleOverview(
       ntfy_enabled: notifySettings.ntfyEnabled,
       custom_webhook_enabled: notifySettings.customWebhookEnabled,
       weekly_digest_enabled: notifySettings.weeklyDigestEnabled,
+      quiet_hours_enabled: notifySettings.quietHoursEnabled,
       config_ready: notifyStatus.ready,
       config_issue: notifyStatus.issue,
       wecom_reserved: notifyState.bindings.has_wecom,
@@ -889,6 +900,8 @@ interface UpsertServerBody {
   offline_threshold_sec?: number;
   report_interval_sec?: number;
   notes?: string;
+  tags?: unknown;
+  alert_overrides?: unknown;
   manual_used_gb?: number;
 }
 
@@ -1042,6 +1055,12 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
     fallbackCreatedAtSec: nowSec,
   });
 
+  const tags = sanitizeServerTags(body.tags);
+  const overridesRes = sanitizeAlertOverrides(body.alert_overrides);
+  if (!overridesRes.ok) {
+    return Response.json({ ok: false, error: overridesRes.error }, { status: 400 });
+  }
+
   if (sortOrder === null) {
     const maxRow = await env.DB.prepare("SELECT MAX(sort_order) AS m FROM servers").first<{ m: number | null }>();
     sortOrder = maxRow && maxRow.m !== null ? maxRow.m + 10 : 0;
@@ -1055,8 +1074,9 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
       monthly_quota_gb, traffic_unit_base, billing_tz_offset_min, exclude_from_total,
       current_cycle_key, cycle_rx_bytes, cycle_tx_bytes, traffic_alert_level,
       expiry_date, price_label, auto_renew, auto_renew_months,
-      offline_threshold_sec, report_interval_sec, notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      offline_threshold_sec, report_interval_sec, notes, tags_json, alert_overrides_json,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   )
     .bind(
       finalId,
@@ -1088,6 +1108,8 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
       thresholdRes.value,
       intervalRes.value,
       (typeof body.notes === "string" ? body.notes : "").trim().slice(0, 200),
+      JSON.stringify(tags),
+      JSON.stringify(overridesRes.value),
       nowSec,
       nowSec
     )
@@ -1360,6 +1382,19 @@ export async function handleUpdateServer(
           .slice(0, 8) || existing.region_code
       : existing.region_code;
 
+  const nextTagsJson =
+    body.tags !== undefined
+      ? JSON.stringify(sanitizeServerTags(body.tags))
+      : JSON.stringify(parseStoredTags(existing.tags_json));
+  let nextOverridesJson = JSON.stringify(parseStoredAlertOverrides(existing.alert_overrides_json));
+  if (body.alert_overrides !== undefined) {
+    const ovRes = sanitizeAlertOverrides(body.alert_overrides);
+    if (!ovRes.ok) {
+      return Response.json({ ok: false, error: ovRes.error }, { status: 400 });
+    }
+    nextOverridesJson = JSON.stringify(ovRes.value);
+  }
+
   // Every save writes billing settings. A concurrent rule change invalidates
   // that snapshot, while a heartbeat conflicts only with billing edits.
   const saved = await env.DB.prepare(
@@ -1391,6 +1426,8 @@ export async function handleUpdateServer(
       offline_threshold_sec = ?,
       report_interval_sec = ?,
       notes = ?,
+      tags_json = ?,
+      alert_overrides_json = ?,
       updated_at = ?
      WHERE id = ? AND billing_reset_day = ? AND billing_tz_offset_min = ?
        AND billing_cycle_type = ? AND billing_cycle_days = ? AND billing_anchor_date = ?
@@ -1433,6 +1470,8 @@ export async function handleUpdateServer(
       thresholdRes.value,
       intervalRes.value,
       (typeof body.notes === "string" ? body.notes : existing.notes).trim().slice(0, 200),
+      nextTagsJson,
+      nextOverridesJson,
       nowSec,
       serverId,
       existing.billing_reset_day,
@@ -1744,8 +1783,14 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     cpuAlertMinutes?: unknown;
     diskAlertPct?: unknown;
     swapAlertPct?: unknown;
+    inodeAlertPct?: unknown;
     tcpInuseAlertThreshold?: unknown;
     tcpTwAlertThreshold?: unknown;
+    quietHoursEnabled?: unknown;
+    quietHoursStart?: unknown;
+    quietHoursEnd?: unknown;
+    quietHoursTzOffsetMin?: unknown;
+    quietHoursAllowCritical?: unknown;
     customReportOrigin?: unknown;
   };
   const allowDevKey = isLocalRequest(req);
@@ -2008,6 +2053,39 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
   if (!diskAlertRes.ok) return Response.json({ ok: false, error: diskAlertRes.error }, { status: 400 });
   const swapAlertRes = parseValidatedNumber(body.swapAlertPct, cur.swapAlertPct, 50, 99, "Swap 告警阈值", true);
   if (!swapAlertRes.ok) return Response.json({ ok: false, error: swapAlertRes.error }, { status: 400 });
+  const inodeAlertRes = parseValidatedNumber(
+    body.inodeAlertPct,
+    cur.inodeAlertPct ?? 90,
+    50,
+    99,
+    "Inode 告警阈值",
+    true
+  );
+  if (!inodeAlertRes.ok) return Response.json({ ok: false, error: inodeAlertRes.error }, { status: 400 });
+
+  let nextQuietStart = normalizeClockHHMM(cur.quietHoursStart, "01:00");
+  if (body.quietHoursStart !== undefined) {
+    if (typeof body.quietHoursStart !== "string" || parseClockHHMM(body.quietHoursStart) === null) {
+      return Response.json({ ok: false, error: "静默开始时间格式无效，应为 HH:MM（如 01:00）" }, { status: 400 });
+    }
+    nextQuietStart = body.quietHoursStart.trim();
+  }
+  let nextQuietEnd = normalizeClockHHMM(cur.quietHoursEnd, "07:00");
+  if (body.quietHoursEnd !== undefined) {
+    if (typeof body.quietHoursEnd !== "string" || parseClockHHMM(body.quietHoursEnd) === null) {
+      return Response.json({ ok: false, error: "静默结束时间格式无效，应为 HH:MM（如 07:00）" }, { status: 400 });
+    }
+    nextQuietEnd = body.quietHoursEnd.trim();
+  }
+  const quietTzRes = parseValidatedNumber(
+    body.quietHoursTzOffsetMin,
+    normalizeTzOffsetMin(cur.quietHoursTzOffsetMin),
+    -720,
+    840,
+    "静默时段时区偏移",
+    true
+  );
+  if (!quietTzRes.ok) return Response.json({ ok: false, error: quietTzRes.error }, { status: 400 });
 
   const parseOptionalTcpThresh = (
     raw: unknown,
@@ -2281,8 +2359,22 @@ export async function handlePutSettings(req: Request, env: Env): Promise<Respons
     cpuAlertMinutes: cpuMinRes.value,
     diskAlertPct: diskAlertRes.value,
     swapAlertPct: swapAlertRes.value,
+    inodeAlertPct: inodeAlertRes.value,
     tcpInuseAlertThreshold: tcpInuseRes.value,
     tcpTwAlertThreshold: tcpTwRes.value,
+    quietHoursEnabled:
+      typeof body.quietHoursEnabled === "boolean"
+        ? body.quietHoursEnabled
+        : Boolean(cur.quietHoursEnabled),
+    quietHoursStart: nextQuietStart,
+    quietHoursEnd: nextQuietEnd,
+    quietHoursTzOffsetMin: quietTzRes.value,
+    quietHoursAllowCritical:
+      typeof body.quietHoursAllowCritical === "boolean"
+        ? body.quietHoursAllowCritical
+        : typeof cur.quietHoursAllowCritical === "boolean"
+          ? cur.quietHoursAllowCritical
+          : true,
     customReportOrigin: nextCustomReportOrigin,
     ...(nextSmtpPassEnc ? { smtpPassEnc: nextSmtpPassEnc, smtpPassHint: nextSmtpPassHint || "" } : {}),
     ...(nextWecomEnc ? { wecomWebhookEnc: nextWecomEnc, wecomWebhookHint: nextWecomHint || "" } : {}),
@@ -2403,6 +2495,8 @@ export async function handleBackupExport(env: Env, req?: Request): Promise<Respo
     offline_threshold_sec: s.offline_threshold_sec,
     report_interval_sec: s.report_interval_sec,
     notes: s.notes,
+    tags: parseStoredTags(s.tags_json),
+    alert_overrides: parseStoredAlertOverrides(s.alert_overrides_json),
   }));
 
   const pub = notifyState.publicSettings;
@@ -2437,8 +2531,14 @@ export async function handleBackupExport(env: Env, req?: Request): Promise<Respo
     cpuAlertMinutes: pub.cpuAlertMinutes,
     diskAlertPct: pub.diskAlertPct,
     swapAlertPct: pub.swapAlertPct,
+    inodeAlertPct: pub.inodeAlertPct,
     tcpInuseAlertThreshold: pub.tcpInuseAlertThreshold,
     tcpTwAlertThreshold: pub.tcpTwAlertThreshold,
+    quietHoursEnabled: pub.quietHoursEnabled,
+    quietHoursStart: pub.quietHoursStart,
+    quietHoursEnd: pub.quietHoursEnd,
+    quietHoursTzOffsetMin: pub.quietHoursTzOffsetMin,
+    quietHoursAllowCritical: pub.quietHoursAllowCritical,
     customReportOrigin: pub.customReportOrigin,
   };
 
@@ -2559,6 +2659,10 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
     const primaryNic = sanitizeNicList(typeof item.primary_nic === "string" ? item.primary_nic : "");
     const priceLabel = (typeof item.price_label === "string" ? item.price_label : "").trim().slice(0, 48);
     const notes = (typeof item.notes === "string" ? item.notes : "").trim().slice(0, 200);
+    const tagsJson = JSON.stringify(sanitizeServerTags(item.tags));
+    const ovRes = sanitizeAlertOverrides(item.alert_overrides);
+    if (!ovRes.ok) return invalidNode(`的告警阈值覆写无效：${ovRes.error}`);
+    const overridesJson = JSON.stringify(ovRes.value);
     const cycleKey = computeBillingCycleKey(nowSec, resetRes.value, tzRes.value, {
       cycleType,
       cycleDays,
@@ -2586,7 +2690,7 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
               THEN COALESCE(?, current_cycle_key) END,
             expiry_date = ?, price_label = ?, auto_renew = ?, auto_renew_months = ?,
             offline_threshold_sec = ?, report_interval_sec = ?,
-            notes = ?, updated_at = ?
+            notes = ?, tags_json = ?, alert_overrides_json = ?, updated_at = ?
            WHERE id = ?`
         ).bind(
           name,
@@ -2618,6 +2722,8 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
           thRes.value,
           intRes.value,
           notes,
+          tagsJson,
+          overridesJson,
           nowSec,
           id
         )
@@ -2635,8 +2741,9 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
             billing_cycle_type, billing_cycle_days, billing_anchor_date,
             monthly_quota_gb, traffic_unit_base, billing_tz_offset_min, exclude_from_total,
             current_cycle_key, expiry_date, price_label, auto_renew, auto_renew_months,
-            offline_threshold_sec, report_interval_sec, notes, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            offline_threshold_sec, report_interval_sec, notes, tags_json, alert_overrides_json,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).bind(
           id,
           name,
@@ -2664,6 +2771,8 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
           thRes.value,
           intRes.value,
           notes,
+          tagsJson,
+          overridesJson,
           nowSec,
           nowSec
         )
@@ -2693,6 +2802,15 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
     const cpuM = parseValidatedNumber(n.cpuAlertMinutes, cur.cpuAlertMinutes, 2, 30, "CPU分钟", true);
     const diskP = parseValidatedNumber(n.diskAlertPct, cur.diskAlertPct, 60, 99, "磁盘", true);
     const swapP = parseValidatedNumber(n.swapAlertPct, cur.swapAlertPct, 50, 99, "Swap", true);
+    const inodeP = parseValidatedNumber(n.inodeAlertPct, cur.inodeAlertPct ?? 90, 50, 99, "Inode", true);
+    const quietTzP = parseValidatedNumber(
+      n.quietHoursTzOffsetMin,
+      normalizeTzOffsetMin(cur.quietHoursTzOffsetMin),
+      -720,
+      840,
+      "静默时区",
+      true
+    );
     const parseImportTcp = (raw: unknown, fb: number): number => {
       if (raw === undefined || raw === null || raw === "") return fb;
       const num = Math.round(Number(raw));
@@ -2800,8 +2918,24 @@ export async function handleBackupImport(req: Request, env: Env): Promise<Respon
       cpuAlertMinutes: cpuM.ok ? cpuM.value : cur.cpuAlertMinutes,
       diskAlertPct: diskP.ok ? diskP.value : cur.diskAlertPct,
       swapAlertPct: swapP.ok ? swapP.value : cur.swapAlertPct,
+      inodeAlertPct: inodeP.ok ? inodeP.value : (cur.inodeAlertPct ?? 90),
       tcpInuseAlertThreshold: parseImportTcp(n.tcpInuseAlertThreshold, cur.tcpInuseAlertThreshold || 0),
       tcpTwAlertThreshold: parseImportTcp(n.tcpTwAlertThreshold, cur.tcpTwAlertThreshold || 0),
+      quietHoursEnabled:
+        typeof n.quietHoursEnabled === "boolean"
+          ? n.quietHoursEnabled
+          : Boolean(cur.quietHoursEnabled),
+      quietHoursStart: normalizeClockHHMM(n.quietHoursStart, cur.quietHoursStart || "01:00"),
+      quietHoursEnd: normalizeClockHHMM(n.quietHoursEnd, cur.quietHoursEnd || "07:00"),
+      quietHoursTzOffsetMin: quietTzP.ok
+        ? quietTzP.value
+        : normalizeTzOffsetMin(cur.quietHoursTzOffsetMin),
+      quietHoursAllowCritical:
+        typeof n.quietHoursAllowCritical === "boolean"
+          ? n.quietHoursAllowCritical
+          : typeof cur.quietHoursAllowCritical === "boolean"
+            ? cur.quietHoursAllowCritical
+            : true,
       customReportOrigin: originRes?.ok ? originRes.value : cur.customReportOrigin,
     };
     stmts.push(

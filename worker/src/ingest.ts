@@ -1,4 +1,5 @@
 import { extractBearerToken, readBoundedJson, sha256Hex } from "./auth";
+import { parseStoredAlertOverrides, resolveEffectiveThreshold } from "./governance";
 import { invalidateServerHistoryCache } from "./history-cache";
 import {
   bytesPerTrafficGB,
@@ -335,6 +336,9 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         } else if (alertRes.channel === "disabled") {
           notifiedFlag = 0;
           detailMsg += "（全局告警推送已关闭，恢复事件静默归档）";
+        } else if (alertRes.channel === "quiet_hours") {
+          notifiedFlag = 0;
+          detailMsg += "（处于夜间免打扰时段，恢复事件静默归档）";
         } else {
           notifiedFlag = -1;
           console.error(`[QuietPulse Alert Error][recovery][${server.id}]`, alertRes.error);
@@ -719,14 +723,35 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     details: string[];
   }
   const pendingResourceAlerts: PendingResourceAlert[] = [];
+  const nodeOverrides = parseStoredAlertOverrides(server.alert_overrides_json);
+  const cpuCheckFloor =
+    typeof nodeOverrides.cpu_pct === "number" && nodeOverrides.cpu_pct > 0
+      ? Math.min(50, nodeOverrides.cpu_pct)
+      : 50;
+  const diskCheckFloor =
+    typeof nodeOverrides.disk_pct === "number" && nodeOverrides.disk_pct > 0
+      ? Math.min(60, nodeOverrides.disk_pct)
+      : 60;
+  const swapCheckFloor =
+    typeof nodeOverrides.swap_pct === "number" && nodeOverrides.swap_pct > 0
+      ? Math.min(50, nodeOverrides.swap_pct)
+      : 50;
+  const tcpInuseFloor =
+    typeof nodeOverrides.tcp_inuse === "number" && nodeOverrides.tcp_inuse > 0
+      ? Math.min(200, nodeOverrides.tcp_inuse)
+      : 200;
+  const tcpTwFloor =
+    typeof nodeOverrides.tcp_tw === "number" && nodeOverrides.tcp_tw > 0
+      ? Math.min(200, nodeOverrides.tcp_tw)
+      : 200;
 
   const needsResourceCheck =
     oomDeltaCount > 0 ||
-    latestRaw.cpuPct >= 50 ||
-    latestRaw.diskPct >= 60 ||
-    (latestSwapTotal >= MIN_SWAP_BYTES_FOR_ALERT && latestRaw.swapPct >= 50) ||
-    latestTcpInuse >= 200 ||
-    latestTcpTw >= 200 ||
+    latestRaw.cpuPct >= cpuCheckFloor ||
+    latestRaw.diskPct >= diskCheckFloor ||
+    (latestSwapTotal >= MIN_SWAP_BYTES_FOR_ALERT && latestRaw.swapPct >= swapCheckFloor) ||
+    latestTcpInuse >= tcpInuseFloor ||
+    latestTcpTw >= tcpTwFloor ||
     curResourceMask !== 0 ||
     nextCpuHighStreak > 0 ||
     nextTcpHighStreak > 0;
@@ -734,7 +759,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   if (needsResourceCheck) {
     const notifyCfg = await loadRuntimeNotifySettings(env);
     const isEn = notifyCfg.alertLocale === "en";
-    // Always record kernel/cgroup OOM kill events; external push honors resourceAlertsEnabled & maintenance mute
+    // Always record kernel/cgroup OOM kill events; external push honors resourceAlertsEnabled, per-node oom_enabled & maintenance mute
     if (oomDeltaCount > 0) {
       pendingResourceAlerts.push({
         bit: 0,
@@ -763,26 +788,30 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     }
 
     if (notifyCfg.resourceAlertsEnabled) {
-      const cpuThresh = notifyCfg.cpuAlertPct;
-      const diskThresh = notifyCfg.diskAlertPct;
-      const swapThresh = notifyCfg.swapAlertPct;
+      const cpuThresh = resolveEffectiveThreshold(nodeOverrides.cpu_pct, notifyCfg.cpuAlertPct);
+      const diskThresh = resolveEffectiveThreshold(nodeOverrides.disk_pct, notifyCfg.diskAlertPct);
+      const swapThresh = resolveEffectiveThreshold(nodeOverrides.swap_pct, notifyCfg.swapAlertPct);
       const reqCpuTicks = Math.max(
         2,
         Math.ceil((notifyCfg.cpuAlertMinutes * 60) / Math.max(30, server.report_interval_sec || 60))
       );
 
-      for (const pt of fresh) {
-        const c = clampPct(pt.cpu_pct);
-        if (c >= cpuThresh) {
-          nextCpuHighStreak = Math.min(1000, nextCpuHighStreak + 1);
-        } else if (c < Math.max(0, cpuThresh - 10)) {
-          nextCpuHighStreak = 0;
+      if (cpuThresh > 0) {
+        for (const pt of fresh) {
+          const c = clampPct(pt.cpu_pct);
+          if (c >= cpuThresh) {
+            nextCpuHighStreak = Math.min(1000, nextCpuHighStreak + 1);
+          } else if (c < Math.max(0, cpuThresh - 10)) {
+            nextCpuHighStreak = 0;
+          }
         }
+      } else {
+        nextCpuHighStreak = 0;
       }
 
       // 1. Sustained high CPU (anti-cryptominer / runaway process)
       const cpuActive = (curResourceMask & RES_ALERT_CPU_BIT) !== 0;
-      if (!cpuActive && nextCpuHighStreak >= reqCpuTicks && !isMuted && !inRetryCooldown) {
+      if (cpuThresh > 0 && !cpuActive && nextCpuHighStreak >= reqCpuTicks && !isMuted && !inRetryCooldown) {
         pendingResourceAlerts.push({
           bit: RES_ALERT_CPU_BIT,
           isRecovery: false,
@@ -807,7 +836,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
                 `持续次数: 连续 ${nextCpuHighStreak} 次上报超过 ${cpuThresh}% 阈值`,
               ],
         });
-      } else if (cpuActive && latestRaw.cpuPct <= Math.max(0, cpuThresh - 15)) {
+      } else if (cpuActive && (cpuThresh === 0 || latestRaw.cpuPct <= Math.max(0, cpuThresh - 15))) {
         nextCpuHighStreak = 0;
         pendingResourceAlerts.push({
           bit: RES_ALERT_CPU_BIT,
@@ -833,7 +862,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       const mountLabelEn = hottestMount ? `Mount ${hottestMount.path}` : "Filesystem";
       const mountUsedBytes = hottestMount ? hottestMount.used : latest.disk_used_bytes || 0;
       const mountTotalBytes = hottestMount ? hottestMount.total : latest.disk_total_bytes || 0;
-      if (!diskActive && latestRaw.diskPct >= diskThresh && !isMuted && !inRetryCooldown) {
+      if (diskThresh > 0 && !diskActive && latestRaw.diskPct >= diskThresh && !isMuted && !inRetryCooldown) {
         pendingResourceAlerts.push({
           bit: RES_ALERT_DISK_BIT,
           isRecovery: false,
@@ -856,7 +885,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
                 `已用/可用池: ${formatBytesGB(mountUsedBytes, 1024)} / ${formatBytesGB(mountTotalBytes, 1024)} GiB`,
               ],
         });
-      } else if (diskActive && latestRaw.diskPct <= Math.max(0, diskThresh - 8)) {
+      } else if (diskActive && (diskThresh === 0 || latestRaw.diskPct <= Math.max(0, diskThresh - 8))) {
         pendingResourceAlerts.push({
           bit: RES_ALERT_DISK_BIT,
           isRecovery: true,
@@ -878,6 +907,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       // 3. Memory + Swap pressure warning (requires RAM >= 80% AND Swap >= threshold to avoid idle-swap noise)
       const swapActive = (curResourceMask & RES_ALERT_SWAP_BIT) !== 0;
       if (
+        swapThresh > 0 &&
         !swapActive &&
         latestSwapTotal >= MIN_SWAP_BYTES_FOR_ALERT &&
         latestRaw.memPct >= 80 &&
@@ -911,7 +941,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         });
       } else if (
         swapActive &&
-        (latestRaw.memPct < 70 || latestRaw.swapPct <= Math.max(0, swapThresh - 15))
+        (swapThresh === 0 || latestRaw.memPct < 70 || latestRaw.swapPct <= Math.max(0, swapThresh - 15))
       ) {
         pendingResourceAlerts.push({
           bit: RES_ALERT_SWAP_BIT,
@@ -932,8 +962,14 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       }
 
       // 4. Sustained TCP connection storm / TIME_WAIT exhaustion alerts (bits 8 & 16)
-      const tcpInuseThresh = Math.max(0, Math.floor(notifyCfg.tcpInuseAlertThreshold || 0));
-      const tcpTwThresh = Math.max(0, Math.floor(notifyCfg.tcpTwAlertThreshold || 0));
+      const tcpInuseThresh = resolveEffectiveThreshold(
+        nodeOverrides.tcp_inuse,
+        Math.max(0, Math.floor(notifyCfg.tcpInuseAlertThreshold || 0))
+      );
+      const tcpTwThresh = resolveEffectiveThreshold(
+        nodeOverrides.tcp_tw,
+        Math.max(0, Math.floor(notifyCfg.tcpTwAlertThreshold || 0))
+      );
       const tcpInuseActive = (curResourceMask & RES_ALERT_TCP_INUSE_BIT) !== 0;
       const tcpTwActive = (curResourceMask & RES_ALERT_TCP_TW_BIT) !== 0;
 
@@ -1318,6 +1354,9 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       } else if (alertRes.channel === "disabled") {
         notifiedFlag = 0;
         detailMsg += "（全局告警推送已关闭，恢复事件静默归档）";
+      } else if (alertRes.channel === "quiet_hours") {
+        notifiedFlag = 0;
+        detailMsg += "（处于夜间免打扰时段，恢复事件静默归档）";
       } else {
         notifiedFlag = -1;
         console.error(`[QuietPulse Alert Error][recovery][${server.id}]`, alertRes.error);
@@ -1388,12 +1427,15 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     });
 
     const isDisabled = alertRes.channel === "disabled";
-    const notifiedFlag = alertRes.sent ? 1 : isDisabled ? 0 : -1;
+    const isQuiet = alertRes.channel === "quiet_hours";
+    const notifiedFlag = alertRes.sent ? 1 : isDisabled || isQuiet ? 0 : -1;
     let detailMsg = isRolling
       ? `本账单周期已消耗 ${usedGB} / ${server.monthly_quota_gb} ${unitGbLabel} (${pctStr}%)，按每 ${rollingDays} 天滚动重置还有 ${leftDays} 天。`
       : `本账单周期已消耗 ${usedGB} / ${server.monthly_quota_gb} ${unitGbLabel} (${pctStr}%)，距每月 ${server.billing_reset_day} 日重置还有 ${leftDays} 天。`;
     if (isDisabled) {
       detailMsg += "（全局告警推送已关闭，静默归档）";
+    } else if (isQuiet) {
+      detailMsg += "（处于夜间免打扰时段，静默归档）";
     } else if (alertRes.sent) {
       if (alertRes.error) {
         detailMsg += `（${alertRes.error}）`;
@@ -1419,7 +1461,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       ),
     ];
 
-    if (alertRes.sent || isDisabled) {
+    if (alertRes.sent || isDisabled || isQuiet) {
       postTrafficStmts.push(
         env.DB.prepare(
           `UPDATE servers SET traffic_alert_level = ?, notify_retry_at = 0, updated_at = ? WHERE id = ? AND current_cycle_key = ?`
@@ -1445,7 +1487,11 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     const notifyCfgForOom = await loadRuntimeNotifySettings(env);
 
     for (const item of pendingResourceAlerts) {
-      const shouldPush = !isMuted && (item.bit !== 0 || notifyCfgForOom.resourceAlertsEnabled);
+      const oomDisabledByNode = item.bit === 0 && nodeOverrides.oom_enabled === false;
+      const shouldPush =
+        !isMuted &&
+        !oomDisabledByNode &&
+        (item.bit !== 0 || notifyCfgForOom.resourceAlertsEnabled);
       let notifiedFlag = 0;
       let notifyChannel = "";
       let detailMsg = item.detail;
@@ -1456,6 +1502,8 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
           if (item.isRecovery && item.bit !== 0) {
             updatedMask = updatedMask & ~item.bit;
           }
+        } else if (oomDisabledByNode) {
+          detailMsg += "（该节点已关闭 OOM 告警推送，事件已静默记录）";
         } else {
           detailMsg += "（资源异常推送未启用，事件已静默记录）";
         }
@@ -1472,9 +1520,12 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
 
         notifyChannel = alertRes.channel;
         const isDisabled = alertRes.channel === "disabled";
-        notifiedFlag = alertRes.sent ? 1 : isDisabled ? 0 : -1;
+        const isQuiet = alertRes.channel === "quiet_hours";
+        notifiedFlag = alertRes.sent ? 1 : isDisabled || isQuiet ? 0 : -1;
         if (isDisabled) {
           detailMsg += "（全局告警推送已关闭，静默归档）";
+        } else if (isQuiet) {
+          detailMsg += "（处于夜间免打扰时段，静默归档）";
         } else if (alertRes.sent) {
           if (alertRes.error) {
             detailMsg += `（${alertRes.error}）`;
@@ -1487,7 +1538,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
           detailMsg += `（投递失败原因: ${alertRes.error || "未知错误"}${item.bit !== 0 ? "；将在冷却后自动重试" : ""}）`;
         }
 
-        if (item.bit !== 0 && (alertRes.sent || isDisabled)) {
+        if (item.bit !== 0 && (alertRes.sent || isDisabled || isQuiet)) {
           updatedMask = item.isRecovery ? updatedMask & ~item.bit : updatedMask | item.bit;
         }
       }

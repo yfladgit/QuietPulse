@@ -225,15 +225,16 @@ export async function dispatchWeeklyHealthDigest(
   );
 
   const isDisabled = res.channel === "disabled";
-  const notifiedVal = res.sent ? 1 : isDisabled ? 0 : -1;
+  const isQuiet = res.channel === "quiet_hours";
+  const notifiedVal = res.sent ? 1 : isDisabled || isQuiet ? 0 : -1;
   await env.DB.prepare(
     `INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel)
      VALUES (?, 'system', 'QuietPulse 周报', 'system', ?, '每周健康与续费摘要周报', ?, ?, ?)`
   )
     .bind(
       nowSec,
-      res.sent ? "info" : "warn",
-      `${summary}。${res.sent ? `已通过 [${res.channel}] 投递。` : `投递未完成 (${res.error || res.channel})。`}`,
+      res.sent || isQuiet ? "info" : "warn",
+      `${summary}。${res.sent ? `已通过 [${res.channel}] 投递。` : isQuiet ? "处于夜间免打扰时段，静默归档。" : `投递未完成 (${res.error || res.channel})。`}`,
       notifiedVal,
       res.channel
     )
@@ -280,10 +281,13 @@ async function dispatchPairedRecoveryAfterRace(
   });
 
   const isDisabled = recRes.channel === "disabled";
-  const notifiedVal = recRes.sent ? 1 : isDisabled ? 0 : -1;
+  const isQuiet = recRes.channel === "quiet_hours";
+  const notifiedVal = recRes.sent ? 1 : isDisabled || isQuiet ? 0 : -1;
   let detailMsg = "离线告警发出期间节点已抢先恢复在线，Cron 自动补发成对恢复通知以闭合告警闭环。";
   if (isDisabled) {
     detailMsg += "（全局告警推送已关闭，恢复事件静默归档）";
+  } else if (isQuiet) {
+    detailMsg += "（处于夜间免打扰时段，恢复事件静默归档）";
   } else if (recRes.sent) {
     if (recRes.error) {
       detailMsg += `（${recRes.error}）`;
@@ -427,6 +431,9 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
           } else if (res.channel === "disabled") {
             sent = 0;
             eventDetail += "（全局告警推送已关闭，静默归档）";
+          } else if (res.channel === "quiet_hours") {
+            sent = 0;
+            eventDetail += "（处于夜间免打扰时段，静默归档）";
           } else {
             sent = -1;
             console.error(`[QuietPulse Alert Error][offline][${s.id}]`, res.error);
@@ -460,8 +467,8 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
           if ((mark.meta?.changes ?? 0) === 0) {
             await dispatchPairedRecoveryAfterRace(env, s, nowSec, mins);
           }
-        } else if (!isMuted && (sent === -1 || channel === "disabled")) {
-          // Record attempt timestamp so failed/disabled delivery backs off for `cooldownSec` before retrying
+        } else if (!isMuted && (sent === -1 || channel === "disabled" || channel === "quiet_hours")) {
+          // Record attempt timestamp so failed/disabled/quiet delivery backs off for `cooldownSec` before retrying
           await env.DB.prepare(
             `UPDATE servers SET last_alert_at = ?, updated_at = ? WHERE id = ? AND status = 'offline'`
           )
@@ -509,12 +516,15 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
         });
 
         const isDisabled = res.channel === "disabled";
-        const sent = res.sent ? 1 : isDisabled ? 0 : -1;
+        const isQuiet = res.channel === "quiet_hours";
+        const sent = res.sent ? 1 : isDisabled || isQuiet ? 0 : -1;
         let detailMsg = `节点持续失联 ${mins} 分钟，自动补发离线告警。`;
         if (res.sent) {
           if (res.error) {
             detailMsg += `（${res.error}）`;
           }
+        } else if (isQuiet) {
+          detailMsg += "（处于夜间免打扰时段，将在时段结束后自动补发）";
         } else if (!isDisabled) {
           console.error(`[QuietPulse Alert Error][offline-retry][${s.id}]`, res.error);
           detailMsg += `（投递失败原因: ${res.error || "未知错误"}；将在下次冷却后重试）`;
@@ -737,10 +747,13 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
         });
 
         const isDisabled = res.channel === "disabled";
-        const notifiedVal = res.sent ? 1 : isDisabled ? 0 : -1;
+        const isQuiet = res.channel === "quiet_hours";
+        const notifiedVal = res.sent ? 1 : isDisabled || isQuiet ? 0 : -1;
         let detailMsg = `到期日 ${s.expiry_date}${s.price_label ? `，续费参考 ${s.price_label}` : ""}。`;
         if (isDisabled) {
           detailMsg += "（全局告警推送已关闭，静默归档）";
+        } else if (isQuiet) {
+          detailMsg += "（处于夜间免打扰时段，静默归档）";
         } else if (res.sent) {
           if (res.error) {
             detailMsg += `（${res.error}）`;
@@ -766,8 +779,8 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
           ),
         ];
 
-        // Only advance expiry_alert_level if delivery succeeded or notifications are disabled
-        if (res.sent || isDisabled) {
+        // Only advance expiry_alert_level if delivery succeeded or notifications are disabled/quiet
+        if (res.sent || isDisabled || isQuiet) {
           expiryStmts.push(
             env.DB.prepare(
               "UPDATE servers SET expiry_alert_level = ?, updated_at = ? WHERE id = ?"

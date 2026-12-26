@@ -30,6 +30,7 @@ import {
   gaugeStrokeColor,
   hasNicDrift,
   needsAttention,
+  parseTagInput,
   regionEmblemClass,
   shortOsName,
   trafficUnitLabel,
@@ -56,6 +57,7 @@ import type {
   PasskeyPublicItem,
   ProjectMeta,
   ReadOnlyTokenItem,
+  ServerAlertOverrides,
   SettingsResponse,
   UpdateCheckResponse,
 } from "./types";
@@ -86,6 +88,8 @@ let lastOverviewFetchedAtMs = 0;
 let activeTab: "overview" | "events" | "manage" = "overview";
 let activeManageSubtab: "nodes" | "notify" | "system" = "nodes";
 let activeFilter: "all" | "overseas" | "domestic" | "attention" = "all";
+let activeTag = "";
+let activeBatchUpgradeTag = "";
 let searchQuery = "";
 let manageSearchQuery = "";
 let viewMode: "cards" | "table" = "cards";
@@ -99,6 +103,7 @@ let freshEnrollToken: {
   key: string;
   hint: string;
   presetName: string;
+  presetTags?: string[];
   expiresAt: number;
 } | null = null;
 let pendingEnrollTokens: EnrollTokenItem[] = [];
@@ -390,7 +395,58 @@ function loadCustomFxRates(): Record<CurrencyCode, number> {
   return base;
 }
 
-function renderFinOpsStrip(servers: ClientServer[]): void {
+function collectUniqueTags(servers: ClientServer[]): Array<{ tag: string; key: string; count: number }> {
+  const map = new Map<string, { tag: string; key: string; count: number }>();
+  for (const s of servers) {
+    const seenOnNode = new Set<string>();
+    for (const raw of s.tags || []) {
+      const tag = String(raw || "").trim();
+      if (!tag) continue;
+      const key = tag.toLowerCase();
+      if (seenOnNode.has(key)) continue;
+      seenOnNode.add(key);
+      const cur = map.get(key);
+      if (cur) cur.count += 1;
+      else map.set(key, { tag, key, count: 1 });
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+}
+
+function serverHasTag(s: ClientServer, tagKey: string): boolean {
+  if (!tagKey) return true;
+  return (s.tags || []).some((t) => t.toLowerCase() === tagKey);
+}
+
+function getActiveTagLabel(servers: ClientServer[]): string {
+  if (!activeTag) return "";
+  const match = collectUniqueTags(servers).find((item) => item.key === activeTag);
+  return match ? match.tag : "";
+}
+
+function renderTagFilterBar(servers: ClientServer[]): void {
+  const bar = $("tag-filter-bar");
+  const tags = collectUniqueTags(servers);
+  if (tags.length === 0) {
+    activeTag = "";
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+  if (activeTag && !tags.some((t) => t.key === activeTag)) {
+    activeTag = "";
+  }
+  bar.hidden = false;
+  bar.innerHTML = [
+    `<button type="button" class="qp-tag-pill ${activeTag === "" ? "active" : ""}" data-tag-key="">${tr("全部标签", "All tags")} <span class="qp-pill-count">${servers.length}</span></button>`,
+    ...tags.map(
+      (t) =>
+        `<button type="button" class="qp-tag-pill ${activeTag === t.key ? "active" : ""}" data-tag-key="${esc(t.key)}">#${esc(t.tag)} <span class="qp-pill-count">${t.count}</span></button>`
+    ),
+  ].join("");
+}
+
+function renderFinOpsStrip(servers: ClientServer[], tagScopeLabel = ""): void {
   const strip = $("finops-strip");
   if (!servers || servers.length === 0) {
     strip.hidden = true;
@@ -433,6 +489,7 @@ function renderFinOpsStrip(servers: ClientServer[]): void {
   strip.hidden = false;
   strip.innerHTML = `
     <div class="qp-finops-metrics">
+      ${tagScopeLabel ? `<span class="qp-kpi-scope-tag">#${esc(tagScopeLabel)}</span>` : ""}
       <span class="qp-finops-item">
         <span>${tr("月均成本", "Monthly cost")}</span>
         <strong>¥${fin.monthlyTotalCny.toFixed(2)}</strong>
@@ -492,8 +549,13 @@ async function setServerMuteMinutes(serverId: string, minutes: number): Promise<
 // ---------------- Rendering Overview Dashboard ----------------
 
 function renderHeroKpis(data: OverviewResponse): void {
-  const srvs = data.servers;
-  renderFinOpsStrip(srvs);
+  const allSrvs = data.servers;
+  const tagScopeLabel = getActiveTagLabel(allSrvs);
+  if (activeTag && !tagScopeLabel) {
+    activeTag = "";
+  }
+  const srvs = activeTag ? allSrvs.filter((s) => serverHasTag(s, activeTag)) : allSrvs;
+  renderFinOpsStrip(srvs, tagScopeLabel);
   const total = srvs.length;
   const online = srvs.filter((s) => s.status === "online").length;
   const offline = srvs.filter((s) => s.status === "offline").length;
@@ -554,7 +616,7 @@ function renderHeroKpis(data: OverviewResponse): void {
 
   $("kpi-strip").innerHTML = `
     <div class="qp-kpi-card">
-      <span class="qp-kpi-label">${tr("在线", "Online")}</span>
+      <span class="qp-kpi-label">${tr("在线", "Online")}${tagScopeLabel ? `<span class="qp-kpi-scope-tag">#${esc(tagScopeLabel)}</span>` : ""}</span>
       <div class="qp-kpi-val">${online}<span class="qp-kpi-unit">/ ${total}</span></div>
       <div class="qp-mini-track">
         <div class="qp-mini-fill" style="inline-size: ${onlineRatio}%; background: var(--c-emerald);"></div>
@@ -610,6 +672,7 @@ function matchesSearchQuery(s: ClientServer, q: string): boolean {
     s.region_code,
     s.region_label,
     s.notes,
+    ...(s.tags || []),
     s.price_label,
     s.os_info,
     s.is_domestic ? "国内 中国" : "海外 境外",
@@ -623,26 +686,29 @@ function renderServersView(): void {
   const savedFocus = captureServersFocusSelector();
 
   const all = serversCache;
-  const overseas = all.filter((s) => !s.is_domestic);
-  const domestic = all.filter((s) => s.is_domestic);
-  const attention = all.filter(needsAttention);
+  renderTagFilterBar(all);
+  const tagScoped = activeTag ? all.filter((s) => serverHasTag(s, activeTag)) : all;
+  const overseas = tagScoped.filter((s) => !s.is_domestic);
+  const domestic = tagScoped.filter((s) => s.is_domestic);
+  const attention = tagScoped.filter(needsAttention);
+  const fleetAttention = all.filter(needsAttention);
 
   $("nav-badge-nodes").textContent = String(all.length);
-  $("cnt-all").textContent = String(all.length);
+  $("cnt-all").textContent = String(tagScoped.length);
   $("cnt-overseas").textContent = String(overseas.length);
   $("cnt-domestic").textContent = String(domestic.length);
   $("cnt-attention").textContent = String(attention.length);
 
   const alertBadge = $("nav-badge-alerts");
-  if (attention.length > 0) {
+  if (fleetAttention.length > 0) {
     alertBadge.hidden = false;
-    alertBadge.textContent = String(attention.length);
+    alertBadge.textContent = String(fleetAttention.length);
     alertBadge.style.color = "var(--c-amber)";
   } else {
     alertBadge.hidden = true;
   }
 
-  let list = all;
+  let list = tagScoped;
   if (activeFilter === "overseas") list = overseas;
   else if (activeFilter === "domestic") list = domestic;
   else if (activeFilter === "attention") list = attention;
@@ -775,6 +841,15 @@ function renderServersView(): void {
       const resAlertStripHtml =
         chipParts.length > 0 ? `<div class="qp-res-alert-strip">${chipParts.join("")}</div>` : "";
 
+      const nodeTags = (s.tags || []).filter(Boolean);
+      const nodeTagsHtml =
+        nodeTags.length > 0
+          ? `<div class="qp-node-tags">${nodeTags
+              .slice(0, 4)
+              .map((tg) => `<span class="qp-node-tag">#${esc(tg)}</span>`)
+              .join("")}${nodeTags.length > 4 ? `<span class="qp-node-tag">+${nodeTags.length - 4}</span>` : ""}</div>`
+          : "";
+
       const ring = (title: string, pct: number, sub: string, tip = "") => `
         <div class="qp-ring-item"${tip ? ` title="${esc(tip)}"` : ""}>
           ${buildRadialGaugeSvg(noData ? 0 : pct, gaugeStrokeColor(pct))}
@@ -802,6 +877,7 @@ function renderServersView(): void {
               <span class="qp-node-loc ${regionEmblemClass(s.region_code)}" title="${regionText}">${regionText}</span>
               <span class="qp-node-sub" title="${subInfo}">${subInfo}</span>
             </div>
+            ${nodeTagsHtml}
           </div>
 
           <div class="qp-rings-row">
@@ -867,6 +943,14 @@ function renderServersView(): void {
             <div class="qp-td-main">
               <strong>${esc(s.name)}</strong>
               <span class="qp-muted-xs"> ${esc(s.region_code)}${s.region_label ? ` · ${esc(s.region_label)}` : ""}</span>
+              ${
+                (s.tags || []).length > 0
+                  ? `<div class="qp-node-tags">${(s.tags || [])
+                      .slice(0, 3)
+                      .map((tg) => `<span class="qp-node-tag">#${esc(tg)}</span>`)
+                      .join("")}</div>`
+                  : ""
+              }
             </div>
           </td>
           <td data-label="${tr("状态", "Status")}" class="qp-nowrap-cell">
@@ -964,6 +1048,9 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
         : tr(`在线 · ${fmtAgo(srv.last_seen_at, serverTimeSec)}`, `Online · ${fmtAgo(srv.last_seen_at, serverTimeSec)}`);
 
   const subParts = [`ID: ${srv.id}`];
+  if (srv.tags && srv.tags.length > 0) {
+    subParts.push(srv.tags.map((tg) => `#${tg}`).join(" "));
+  }
   if (srv.notes) subParts.push(srv.notes);
   $("detail-subtitle").textContent = subParts.join(" · ");
 
@@ -1335,7 +1422,9 @@ async function loadAndRenderEvents(): Promise<void> {
           ? `<span class="qp-txt-ok" title="${esc(e.notify_channel)}">${tr("已推送", "Sent")}</span> <span class="qp-muted-xs">${esc(e.notify_channel.split(/[,\s]+/).filter(Boolean).join(" · "))}</span>`
           : e.notified === -1
             ? `<span class="qp-txt-bad" title="${esc(e.notify_channel)}">${tr("失败", "Failed")}</span>`
-            : `<span class="qp-muted-xs">${tr("仅记录", "Logged")}</span>`;
+            : e.notify_channel === "quiet_hours"
+              ? `<span class="qp-muted-xs" title="${tr("免打扰时段内仅记日志不外发", "Suppressed by Quiet Hours (logged only)")}">${tr("免打扰", "Quiet")}</span>`
+              : `<span class="qp-muted-xs">${tr("仅记录", "Logged")}</span>`;
 
       const pair = catLabel[e.category] || [e.category, e.category];
       const sevClass =
@@ -1891,7 +1980,38 @@ async function loadAndRenderCfUsage(force = false): Promise<void> {
 function renderSystemCheatsheet(): void {
   const origin = getScriptOrigin();
   $("sys-upgrade-pre").textContent = buildUpgradeCommand(origin);
-  $("sys-batch-upgrade-pre").textContent = buildBatchUpgradeCommand(origin);
+
+  const sel = $("sys-batch-tag-filter") as HTMLSelectElement;
+  const tags = collectUniqueTags(serversCache);
+  const opts = [
+    `<option value="">${tr("示例主机 (host1 host2)", "Sample (host1 host2)")}</option>`,
+    ...(serversCache.length > 0
+      ? [`<option value="__all__">${tr(`全部节点 (${serversCache.length})`, `All nodes (${serversCache.length})`)}</option>`]
+      : []),
+    ...tags.map(
+      (t) =>
+        `<option value="tag:${esc(t.key)}">#${esc(t.tag)} (${t.count})</option>`
+    ),
+  ];
+  sel.innerHTML = opts.join("");
+  if (
+    activeBatchUpgradeTag &&
+    Array.from(sel.options).some((opt) => opt.value === activeBatchUpgradeTag)
+  ) {
+    sel.value = activeBatchUpgradeTag;
+  } else {
+    activeBatchUpgradeTag = "";
+    sel.value = "";
+  }
+
+  let targetHosts: string[] | undefined;
+  if (activeBatchUpgradeTag === "__all__") {
+    targetHosts = serversCache.map((s) => s.id);
+  } else if (activeBatchUpgradeTag.startsWith("tag:")) {
+    const tagKey = activeBatchUpgradeTag.slice(4);
+    targetHosts = serversCache.filter((s) => serverHasTag(s, tagKey)).map((s) => s.id);
+  }
+  $("sys-batch-upgrade-pre").textContent = buildBatchUpgradeCommand(origin, targetHosts);
   $("sys-uninstall-pre").textContent = buildUninstallCommand(origin);
   renderSystemVersionStatus();
 }
@@ -2144,7 +2264,7 @@ function renderManagePanel(): void {
   const q = manageSearchQuery.trim().toLowerCase();
   const visible = q
     ? serversCache.filter((s) => {
-        const hay = `${s.name} ${s.id} ${s.region_code} ${s.region_label} ${s.agent_version || ""} ${s.notes || ""}`.toLowerCase();
+        const hay = `${s.name} ${s.id} ${s.region_code} ${s.region_label} ${s.agent_version || ""} ${(s.tags || []).join(" ")} ${s.notes || ""}`.toLowerCase();
         return hay.includes(q);
       })
     : serversCache;
@@ -2179,6 +2299,7 @@ function renderManagePanel(): void {
                 <span class="qp-mini-pill">${esc(s.region_code)}</span>
                 ${verBadge}
                 ${freshBadge}
+                ${(s.tags || []).slice(0, 3).map((tg) => `<span class="qp-node-tag">#${esc(tg)}</span>`).join("")}
               </div>
               <div class="qp-manage-meta qp-mono">
                 <span>${esc(s.id)}</span>
@@ -2236,9 +2357,13 @@ function renderEnrollSection(): void {
     const presetInfo = freshEnrollToken.presetName
       ? tr(` · 预设名: ${freshEnrollToken.presetName}`, ` · Name: ${freshEnrollToken.presetName}`)
       : "";
+    const tagInfo =
+      freshEnrollToken.presetTags && freshEnrollToken.presetTags.length > 0
+        ? ` · ${freshEnrollToken.presetTags.map((tg) => `#${tg}`).join(" ")}`
+        : "";
     $("enroll-cmd-meta").textContent = tr(
-      `指纹 ${freshEnrollToken.hint}${presetInfo} · 有效至 ${expStr}`,
-      `Key ${freshEnrollToken.hint}${presetInfo} · Expires ${expStr}`
+      `指纹 ${freshEnrollToken.hint}${presetInfo}${tagInfo} · 有效至 ${expStr}`,
+      `Key ${freshEnrollToken.hint}${presetInfo}${tagInfo} · Expires ${expStr}`
     );
 
     $("enroll-cmd-pre").textContent =
@@ -2261,11 +2386,15 @@ function renderEnrollSection(): void {
     .map((t) => {
       const remMin = Math.max(1, Math.ceil((t.expires_at - serverTimeSec) / 60));
       const label = t.preset_name ? `${esc(t.preset_name)} · ` : "";
+      const tagSuffix =
+        t.preset_tags && t.preset_tags.length > 0
+          ? ` · ${t.preset_tags.map((tg) => `#${esc(tg)}`).join(" ")}`
+          : "";
       return `
         <div class="qp-manage-row">
           <div>
             <strong class="qp-mono">${esc(t.hint)}</strong>
-            <span class="qp-muted-xs"> (${label}${tr(`剩 ${remMin} 分钟`, `${remMin}m left`)})</span>
+            <span class="qp-muted-xs"> (${label}${tr(`剩 ${remMin} 分钟`, `${remMin}m left`)}${tagSuffix})</span>
           </div>
           <div class="qp-btn-row">
             <button type="button" class="qp-mini-action" data-revoke-enroll="${esc(t.id)}">${tr("作废", "Revoke")}</button>
@@ -2509,12 +2638,20 @@ function renderNotifyBindingWarning(): void {
     "cfg-res-cpu-pct",
     "cfg-res-cpu-min",
     "cfg-res-disk-pct",
+    "cfg-res-inode-pct",
     "cfg-res-swap-pct",
     "cfg-res-tcp-inuse",
     "cfg-res-tcp-tw",
   ] as const).forEach((id) => {
     ($(id) as HTMLInputElement).disabled = !resEnabled;
   });
+
+  const quietEnabled = ($("cfg-quiet-enabled") as HTMLInputElement).checked;
+  (["cfg-quiet-start", "cfg-quiet-end", "cfg-quiet-tz", "cfg-quiet-allow-critical"] as const).forEach(
+    (id) => {
+      ($(id) as HTMLInputElement | HTMLSelectElement).disabled = !quietEnabled;
+    }
+  );
 
   const notifySubBadge = document.getElementById("subtab-notify-badge");
   const dirtyBadge = document.getElementById("notify-dirty-badge");
@@ -2547,6 +2684,11 @@ function renderNotifyBindingWarning(): void {
       if (discordEnabled) activeNames.push("Discord");
       if (ntfyEnabled) activeNames.push("Ntfy");
       if (webhookEnabled) activeNames.push(tr("自定义 Webhook", "Custom Webhook"));
+      if (quietEnabled) {
+        const qs = ($("cfg-quiet-start") as HTMLInputElement).value || "01:00";
+        const qe = ($("cfg-quiet-end") as HTMLInputElement).value || "07:00";
+        activeNames.push(tr(`免打扰 ${qs}-${qe}`, `Quiet ${qs}-${qe}`));
+      }
       asideSummary.innerHTML =
         activeNames.length > 0
           ? activeNames.map((n) => `<span class="qp-aside-chip">${esc(n)}</span>`).join("")
@@ -2888,6 +3030,7 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
         ($("cfg-res-cpu-pct") as HTMLInputElement).value = String(data.notify.cpuAlertPct ?? 90);
         ($("cfg-res-cpu-min") as HTMLInputElement).value = String(data.notify.cpuAlertMinutes ?? 5);
         ($("cfg-res-disk-pct") as HTMLInputElement).value = String(data.notify.diskAlertPct ?? 90);
+        ($("cfg-res-inode-pct") as HTMLInputElement).value = String(data.notify.inodeAlertPct ?? 90);
         ($("cfg-res-swap-pct") as HTMLInputElement).value = String(data.notify.swapAlertPct ?? 85);
         ($("cfg-res-tcp-inuse") as HTMLInputElement).value = String(
           data.notify.tcpInuseAlertThreshold ?? 0
@@ -2895,6 +3038,26 @@ async function loadNotifySettingsForm(force = false): Promise<void> {
         ($("cfg-res-tcp-tw") as HTMLInputElement).value = String(
           data.notify.tcpTwAlertThreshold ?? 0
         );
+        ($("cfg-quiet-enabled") as HTMLInputElement).checked = Boolean(
+          data.notify.quietHoursEnabled
+        );
+        ($("cfg-quiet-start") as HTMLInputElement).value = data.notify.quietHoursStart || "01:00";
+        ($("cfg-quiet-end") as HTMLInputElement).value = data.notify.quietHoursEnd || "07:00";
+        const qTzSel = $("cfg-quiet-tz") as HTMLSelectElement;
+        const qTzVal = String(
+          typeof data.notify.quietHoursTzOffsetMin === "number"
+            ? data.notify.quietHoursTzOffsetMin
+            : 480
+        );
+        if (!Array.from(qTzSel.options).some((opt) => opt.value === qTzVal)) {
+          const customOpt = document.createElement("option");
+          customOpt.value = qTzVal;
+          customOpt.textContent = `${fmtTzOffset(Number(qTzVal))} ${tr("(自定义)", "(custom)")}`;
+          qTzSel.appendChild(customOpt);
+        }
+        qTzSel.value = qTzVal;
+        ($("cfg-quiet-allow-critical") as HTMLInputElement).checked =
+          data.notify.quietHoursAllowCritical !== false;
         ($("cfg-custom-report-origin") as HTMLInputElement).value =
           data.notify.customReportOrigin || "";
         [
@@ -3014,8 +3177,28 @@ function openEditorDialog(serverId = ""): void {
     Math.max(1, Math.round((existing?.offline_threshold_sec ?? 180) / 60))
   );
   ($("ed-nic") as HTMLInputElement).value = existing?.primary_nic || "";
+  ($("ed-tags") as HTMLInputElement).value = (existing?.tags || []).join(", ");
   ($("ed-notes") as HTMLInputElement).value = existing?.notes || "";
   ($("ed-sort-order") as HTMLInputElement).value = existing ? String(existing.sort_order ?? 0) : "";
+
+  const ov: ServerAlertOverrides = existing?.alert_overrides || {};
+  ($("ed-ov-cpu") as HTMLInputElement).value =
+    typeof ov.cpu_pct === "number" ? String(ov.cpu_pct) : "";
+  ($("ed-ov-disk") as HTMLInputElement).value =
+    typeof ov.disk_pct === "number" ? String(ov.disk_pct) : "";
+  ($("ed-ov-swap") as HTMLInputElement).value =
+    typeof ov.swap_pct === "number" ? String(ov.swap_pct) : "";
+  ($("ed-ov-inode") as HTMLInputElement).value =
+    typeof ov.inode_pct === "number" ? String(ov.inode_pct) : "";
+  ($("ed-ov-tcp-inuse") as HTMLInputElement).value =
+    typeof ov.tcp_inuse === "number" ? String(ov.tcp_inuse) : "";
+  ($("ed-ov-tcp-tw") as HTMLInputElement).value =
+    typeof ov.tcp_tw === "number" ? String(ov.tcp_tw) : "";
+  ($("ed-ov-rofs") as HTMLSelectElement).value =
+    typeof ov.rofs_enabled === "boolean" ? (ov.rofs_enabled ? "1" : "0") : "";
+  ($("ed-ov-oom") as HTMLSelectElement).value =
+    typeof ov.oom_enabled === "boolean" ? (ov.oom_enabled ? "1" : "0") : "";
+  ($("ed-overrides-details") as HTMLDetailsElement).open = Object.keys(ov).length > 0;
   syncEditorBillingFields();
 
   $("btn-delete-node").hidden = !existing;
@@ -3161,6 +3344,8 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   cachedBindings = null;
   scriptServerId = "";
   detailServerId = "";
+  activeTag = "";
+  activeBatchUpgradeTag = "";
   notifyFormDirty = false;
   notifySettingsLoaded = false;
   savedTgApiBase = "";
@@ -3181,6 +3366,8 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   $("cf-usage-bars").hidden = true;
   $("cf-usage-bars").innerHTML = "";
   $("cards-grid").innerHTML = "";
+  $("tag-filter-bar").innerHTML = "";
+  $("tag-filter-bar").hidden = true;
   $("finops-strip").innerHTML = "";
   $("finops-strip").hidden = true;
   $("servers-tbody").innerHTML = "";
@@ -4026,6 +4213,22 @@ async function bootstrap(): Promise<void> {
     });
   });
 
+  // Tag group filter bar delegation
+  $("tag-filter-bar").addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("[data-tag-key]");
+    if (!btn) return;
+    const key = btn.dataset.tagKey || "";
+    activeTag = activeTag === key ? "" : key;
+    if (lastOverviewData) renderHeroKpis(lastOverviewData);
+    renderServersView();
+  });
+
+  // Batch upgrade tag group selector in System cheatsheet
+  $("sys-batch-tag-filter").addEventListener("change", () => {
+    activeBatchUpgradeTag = ($("sys-batch-tag-filter") as HTMLSelectElement).value;
+    renderSystemCheatsheet();
+  });
+
   // Search by node name, region, ID, or notes (IME-safe)
   const searchInput = $("node-search") as HTMLInputElement;
   const clearSearchBtn = $("btn-clear-search");
@@ -4056,9 +4259,11 @@ async function bootstrap(): Promise<void> {
     searchQuery = "";
     clearSearchBtn.hidden = true;
     activeFilter = "all";
+    activeTag = "";
     document
       .querySelectorAll("[data-filter]")
       .forEach((b) => b.classList.toggle("active", (b as HTMLElement).dataset.filter === "all"));
+    if (lastOverviewData) renderHeroKpis(lastOverviewData);
     renderServersView();
   });
 
@@ -4093,11 +4298,16 @@ async function bootstrap(): Promise<void> {
     btn.disabled = true;
     try {
       const presetName = ($("enroll-preset-name") as HTMLInputElement).value.trim();
+      const presetTags = parseTagInput(($("enroll-preset-tags") as HTMLInputElement).value);
       const ttlMinutes = Number(($("enroll-ttl") as HTMLSelectElement).value || "30");
       const resp = await fetch("/api/v1/enroll-tokens", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ttl_minutes: ttlMinutes, preset_name: presetName }),
+        body: JSON.stringify({
+          ttl_minutes: ttlMinutes,
+          preset_name: presetName,
+          preset_tags: presetTags,
+        }),
       });
       const res = (await resp.json()) as {
         ok: boolean;
@@ -4105,6 +4315,7 @@ async function bootstrap(): Promise<void> {
         enroll_key?: string;
         hint?: string;
         preset_name?: string;
+        preset_tags?: string[];
         expires_at?: number;
       };
       if (resp.ok && res.ok && res.id && res.enroll_key) {
@@ -4113,9 +4324,11 @@ async function bootstrap(): Promise<void> {
           key: res.enroll_key,
           hint: res.hint || "",
           presetName: res.preset_name || "",
+          presetTags: res.preset_tags || [],
           expiresAt: res.expires_at || Math.floor(Date.now() / 1000) + ttlMinutes * 60,
         };
         ($("enroll-preset-name") as HTMLInputElement).value = "";
+        ($("enroll-preset-tags") as HTMLInputElement).value = "";
         await loadEnrollTokens();
       }
     } finally {
@@ -4208,8 +4421,29 @@ async function bootstrap(): Promise<void> {
       report_interval_sec: Number(($("ed-interval-sec") as HTMLInputElement).value),
       offline_threshold_sec: Number(($("ed-threshold-min") as HTMLInputElement).value) * 60,
       primary_nic: ($("ed-nic") as HTMLInputElement).value.trim(),
+      tags: parseTagInput(($("ed-tags") as HTMLInputElement).value),
       notes: ($("ed-notes") as HTMLInputElement).value.trim(),
     };
+    const alertOverrides: ServerAlertOverrides = {};
+    const numOvFields: Array<[string, keyof ServerAlertOverrides]> = [
+      ["ed-ov-cpu", "cpu_pct"],
+      ["ed-ov-disk", "disk_pct"],
+      ["ed-ov-swap", "swap_pct"],
+      ["ed-ov-inode", "inode_pct"],
+      ["ed-ov-tcp-inuse", "tcp_inuse"],
+      ["ed-ov-tcp-tw", "tcp_tw"],
+    ];
+    for (const [elId, key] of numOvFields) {
+      const raw = ($(elId) as HTMLInputElement).value.trim();
+      if (raw !== "") {
+        (alertOverrides as Record<string, unknown>)[key] = Number(raw);
+      }
+    }
+    const rofsOv = ($("ed-ov-rofs") as HTMLSelectElement).value;
+    if (rofsOv === "0" || rofsOv === "1") alertOverrides.rofs_enabled = rofsOv === "1";
+    const oomOv = ($("ed-ov-oom") as HTMLSelectElement).value;
+    if (oomOv === "0" || oomOv === "1") alertOverrides.oom_enabled = oomOv === "1";
+    payload.alert_overrides = alertOverrides;
     const sortOrderRaw = ($("ed-sort-order") as HTMLInputElement).value.trim();
     if (sortOrderRaw !== "") payload.sort_order = Number(sortOrderRaw);
     if (manualRaw !== "") payload.manual_used_gb = Number(manualRaw);
@@ -4418,9 +4652,15 @@ async function bootstrap(): Promise<void> {
     "cfg-res-cpu-pct",
     "cfg-res-cpu-min",
     "cfg-res-disk-pct",
+    "cfg-res-inode-pct",
     "cfg-res-swap-pct",
     "cfg-res-tcp-inuse",
     "cfg-res-tcp-tw",
+    "cfg-quiet-enabled",
+    "cfg-quiet-start",
+    "cfg-quiet-end",
+    "cfg-quiet-tz",
+    "cfg-quiet-allow-critical",
     "cfg-custom-report-origin",
   ].forEach((id) => {
     const el = $(id);
@@ -4789,9 +5029,15 @@ async function bootstrap(): Promise<void> {
       cpuAlertPct: Number(($("cfg-res-cpu-pct") as HTMLInputElement).value),
       cpuAlertMinutes: Number(($("cfg-res-cpu-min") as HTMLInputElement).value),
       diskAlertPct: Number(($("cfg-res-disk-pct") as HTMLInputElement).value),
+      inodeAlertPct: Number(($("cfg-res-inode-pct") as HTMLInputElement).value),
       swapAlertPct: Number(($("cfg-res-swap-pct") as HTMLInputElement).value),
       tcpInuseAlertThreshold: Number(($("cfg-res-tcp-inuse") as HTMLInputElement).value || "0"),
       tcpTwAlertThreshold: Number(($("cfg-res-tcp-tw") as HTMLInputElement).value || "0"),
+      quietHoursEnabled: ($("cfg-quiet-enabled") as HTMLInputElement).checked,
+      quietHoursStart: ($("cfg-quiet-start") as HTMLInputElement).value || "01:00",
+      quietHoursEnd: ($("cfg-quiet-end") as HTMLInputElement).value || "07:00",
+      quietHoursTzOffsetMin: Number(($("cfg-quiet-tz") as HTMLSelectElement).value || "480"),
+      quietHoursAllowCritical: ($("cfg-quiet-allow-critical") as HTMLInputElement).checked,
       customReportOrigin: ($("cfg-custom-report-origin") as HTMLInputElement).value.trim(),
     };
     if (provider !== "none") {
@@ -4899,6 +5145,7 @@ async function bootstrap(): Promise<void> {
         ($("cfg-res-cpu-pct") as HTMLInputElement).value = String(res.notify?.cpuAlertPct ?? 90);
         ($("cfg-res-cpu-min") as HTMLInputElement).value = String(res.notify?.cpuAlertMinutes ?? 5);
         ($("cfg-res-disk-pct") as HTMLInputElement).value = String(res.notify?.diskAlertPct ?? 90);
+        ($("cfg-res-inode-pct") as HTMLInputElement).value = String(res.notify?.inodeAlertPct ?? 90);
         ($("cfg-res-swap-pct") as HTMLInputElement).value = String(res.notify?.swapAlertPct ?? 85);
         ($("cfg-res-tcp-inuse") as HTMLInputElement).value = String(
           res.notify?.tcpInuseAlertThreshold ?? 0
@@ -4906,6 +5153,18 @@ async function bootstrap(): Promise<void> {
         ($("cfg-res-tcp-tw") as HTMLInputElement).value = String(
           res.notify?.tcpTwAlertThreshold ?? 0
         );
+        ($("cfg-quiet-enabled") as HTMLInputElement).checked = Boolean(
+          res.notify?.quietHoursEnabled
+        );
+        ($("cfg-quiet-start") as HTMLInputElement).value = res.notify?.quietHoursStart || "01:00";
+        ($("cfg-quiet-end") as HTMLInputElement).value = res.notify?.quietHoursEnd || "07:00";
+        ($("cfg-quiet-tz") as HTMLSelectElement).value = String(
+          typeof res.notify?.quietHoursTzOffsetMin === "number"
+            ? res.notify.quietHoursTzOffsetMin
+            : 480
+        );
+        ($("cfg-quiet-allow-critical") as HTMLInputElement).checked =
+          res.notify?.quietHoursAllowCritical !== false;
         ($("cfg-custom-report-origin") as HTMLInputElement).value =
           res.notify?.customReportOrigin || "";
         notifyFormDirty = false;

@@ -1,5 +1,6 @@
 import { extractBearerToken, randomHex, readBoundedJson, sha256Hex } from "./auth";
 import { computeBillingCycleKey } from "./billing";
+import { sanitizeServerTags } from "./governance";
 import type { Env } from "./types";
 
 const ENROLL_KEY_PREFIX = "qpe_";
@@ -17,6 +18,7 @@ export interface EnrollTokenRecord {
   id: string;
   hint: string;
   preset_name: string;
+  preset_tags?: string[];
   created_at: number;
   expires_at: number;
 }
@@ -163,14 +165,15 @@ export async function handleCreateEnrollToken(req: Request, env: Env): Promise<R
   if (!parsed.ok) {
     return Response.json({ ok: false, error: parsed.error }, { status: parsed.status });
   }
-  const body: { ttl_minutes?: number; preset_name?: string } =
+  const body: { ttl_minutes?: number; preset_name?: string; preset_tags?: unknown } =
     parsed.data && typeof parsed.data === "object" && !Array.isArray(parsed.data)
-      ? (parsed.data as { ttl_minutes?: number; preset_name?: string })
+      ? (parsed.data as { ttl_minutes?: number; preset_name?: string; preset_tags?: unknown })
       : {};
 
   const nowSec = Math.floor(Date.now() / 1000);
   const ttlMinutes = Math.max(5, Math.min(120, Math.floor(Number(body.ttl_minutes) || 30)));
   const presetName = (body.preset_name || "").trim().slice(0, 48);
+  const presetTags = sanitizeServerTags(body.preset_tags);
 
   const rawKey = `${ENROLL_KEY_PREFIX}${randomHex(20)}`;
   const keyHash = await sha256Hex(rawKey);
@@ -182,6 +185,7 @@ export async function handleCreateEnrollToken(req: Request, env: Env): Promise<R
     id,
     hint,
     preset_name: presetName,
+    ...(presetTags.length > 0 ? { preset_tags: presetTags } : {}),
     created_at: nowSec,
     expires_at: expiresAt,
   };
@@ -198,6 +202,7 @@ export async function handleCreateEnrollToken(req: Request, env: Env): Promise<R
     enroll_key: rawKey, // Shown ONCE on creation; burned immediately on first use
     hint,
     preset_name: presetName,
+    preset_tags: presetTags,
     ttl_minutes: ttlMinutes,
     created_at: nowSec,
     expires_at: expiresAt,
@@ -372,15 +377,17 @@ export async function handleAgentEnroll(req: Request, env: Env): Promise<Respons
   }>();
   const nextSortOrder = maxSortRow && maxSortRow.m !== null ? maxSortRow.m + 10 : 0;
 
+  const presetTags = sanitizeServerTags(tokenRec.preset_tags);
+
   await env.DB.batch([
     env.DB.prepare(
       `INSERT INTO servers (
         id, name, region_code, region_label, is_domestic, token_hash, token_hint,
         sort_order, primary_nic, billing_mode, billing_reset_day, monthly_quota_gb,
         current_cycle_key, expiry_date, price_label, offline_threshold_sec,
-        report_interval_sec, notes, os_info, kernel_info, arch, cpu_cores,
+        report_interval_sec, notes, tags_json, os_info, kernel_info, arch, cpu_cores,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'bidirectional', ?, 1000, ?, '', '', ?, ?, '', ?, ?, ?, ?, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'bidirectional', ?, 1000, ?, '', '', ?, ?, '', ?, ?, ?, ?, ?, ?, ?)`
     ).bind(
       finalId,
       displayName,
@@ -395,6 +402,7 @@ export async function handleAgentEnroll(req: Request, env: Env): Promise<Respons
       cycleKey,
       geo.offlineThresholdSec,
       reportIntervalSec,
+      JSON.stringify(presetTags),
       (body.os_info || "").trim().slice(0, 80),
       (body.kernel_info || "").trim().slice(0, 64),
       (body.arch || "").trim().slice(0, 16),
@@ -409,7 +417,7 @@ export async function handleAgentEnroll(req: Request, env: Env): Promise<Respons
       nowSec,
       finalId,
       displayName,
-      `已通过单次接入码 (${tokenRec.hint}) 自动识别并建档：${groupLabel} (${geo.regionCode} · ${geo.regionLabel})，推荐离线阈值已设为 ${thresholdMin} 分钟；该接入码已立即作废，全部参数均可在面板修改。`
+      `已通过单次接入码 (${tokenRec.hint}) 自动识别并建档：${groupLabel} (${geo.regionCode} · ${geo.regionLabel})，推荐离线阈值已设为 ${thresholdMin} 分钟${presetTags.length > 0 ? `，预设标签：${presetTags.join(", ")}` : ""}；该接入码已立即作废，全部参数均可在面板修改。`
     ),
   ]);
 
@@ -424,5 +432,6 @@ export async function handleAgentEnroll(req: Request, env: Env): Promise<Respons
     is_domestic: geo.isDomestic,
     offline_threshold_sec: geo.offlineThresholdSec,
     report_interval_sec: reportIntervalSec,
+    tags: presetTags,
   });
 }
