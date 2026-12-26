@@ -1,6 +1,6 @@
 # 跨平台只读 Agent 接入、升级与管理
 
-QuietPulse 的只读 Agent（`qp-agent`）为纯 Go 标准库编译的静态二进制（`CGO_ENABLED=0`），支持 `linux/amd64`、`linux/arm64`、`freebsd/amd64`、`freebsd/arm64`，安装脚本采用纯 POSIX `/bin/sh`（零 bash 依赖，自动兼容 `curl / wget / uclient-fetch / fetch`），运行在 `qpagent` 无登录低权账号与 32MB 只读沙箱中，零入站监听端口。
+QuietPulse 的只读 Agent（`qp-agent`）为纯 Go 标准库编译的静态二进制（`CGO_ENABLED=0`），支持 `linux/amd64`、`linux/arm64`、`freebsd/amd64`、`freebsd/arm64` 及可选 32 位 `linux/armv7`（树莓派 / ARMv7 软路由），安装脚本采用纯 POSIX `/bin/sh`（零 bash 依赖，自动兼容 `curl / wget / uclient-fetch / fetch`），运行在 `qpagent` 无登录低权账号与 32MB 只读沙箱中，零入站监听端口。主机端可直接执行 `/usr/local/bin/qp-agent --version` 或 `--dry-sample` 离线核对采集到的网卡、挂载点、Inode、ROFS 与温度指标（零外联、零密钥暴露）。
 
 ## 1. 方式一（推荐）：一键接入新节点（用过即焚）
 
@@ -102,7 +102,15 @@ sudo systemctl restart qp-agent.service
 | `--upgrade-only` | — | 无感原地升级二进制与服务文件，保留 `agent.env` | 关闭 |
 | `--uninstall` | — | 彻底卸载服务（systemd / OpenRC / procd / FreeBSD rc.d）、二进制与配置 | 关闭 |
 
-## 8. 彻底卸载 Agent
+## 8. 只读生态小组件与 Dashboard 集成
+
+在面板 **「设置 → 系统 → 只读 API 令牌」** 中可签发可随时吊销的 `qpro_` 只读令牌（支持限定**节点白名单** `allowed_server_ids`，仅暴露指定分组节点），配合仓库内置模板开箱即用：
+
+- **iOS 桌面小组件**：`docs/widgets/quietpulse-scriptable.js`（Scriptable，支持中/小/大号尺寸）
+- **macOS 菜单栏插件**：`docs/widgets/quietpulse-swiftbar.1m.sh`（SwiftBar，1 分钟刷新）
+- **Homepage Dashboard**：`docs/widgets/homepage-customapi.yaml`（`customapi` 卡片，支持按节点范围令牌独立展示单组/单机）
+
+## 9. 彻底卸载 Agent
 
 ```bash
 curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- --uninstall

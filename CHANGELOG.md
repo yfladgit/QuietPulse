@@ -2,6 +2,14 @@
 
 > 写作风格：简短、少术语、面向用户易懂。每次发布新版本前在此新增 `## vX.Y.Z (YYYY-MM-DD)` 小节，推送对应标签后 GitHub Actions 会自动提取为 Release 更新说明。
 
+## v1.6.0 (2026-12-26)
+
+- **节点标签、单节点告警覆盖与夜间静默窗口**：支持为节点配置多标签（支持一键接入预置标签 `preset_tags`），总览页顶部标签栏可按分组联动筛选卡片、KPI、持机成本条与按标签定向的 SSH 批量升级命令；支持按节点覆写 CPU/磁盘/Swap/Inode/TCP 阈值或单独关闭 OOM/只读文件系统告警；新增全局夜间静默窗口（Quiet Hours），静默期间屏蔽非紧急告警，失联/OOM/只读文件系统等紧急告警默认穿透不漏报。
+- **探针深度系统观测与硬件温度**：Go 探针新增 `CPU IO Wait %`、多挂载点 `Inode %`、只读文件系统（`ROFS`）瞬态检测与可选硬件温度（`temp_c`，仅物理机/支持传感器的宿主机上报，云机自动省略）；后端新增 Inode 爆满（带 5% 迟滞防抖）与只读挂载紧急告警，保持每分钟健康心跳零额外 D1 写。
+- **24 期账单周期归档、CSV 报表与 `.ics` 续费日历**：每次月度或滚动账单周期重置时，在同一 D1 原子批次中将上期实测流量归档至 `billing_cycle_history`（保留最近 24 期）；节点详情页支持按需展开历史账单表并导出防公式注入的 CSV，总览成本条新增纯前端生成的 RFC 5545 `.ics` 续费日历导出（含提前 7 天/1 天提醒，零备注与零敏感字段）。
+- **细粒度 `qpro_` 只读令牌、可选 `linux-armv7` 与生态小组件**：`qpro_` 只读令牌新增可选节点白名单（`allowed_server_ids`），在 `/overview`、`/events`、`/history` 与 `/billing-history` 严格隔离授权范围；安装器、发布流水线与校验脚本支持可选 32 位 `linux/armv7`（ELF32 强校验）；新增 [macOS SwiftBar](docs/widgets/quietpulse-swiftbar.1m.sh) 与 [Homepage CustomAPI](docs/widgets/homepage-customapi.yaml) 只读小组件模板。
+- **升级说明**：本版本包含 `0010` 号数据库升级（`0010_v160_governance_and_archive.sql`），请**先执行远程 D1 迁移**（`pnpm run db:migrate:remote`），再部署新版 Worker（或直接运行 `pnpm run upgrade` 自动按序完成）；已有 `v1.5.x` 探针 100% 兼容，按需在主机执行 `install-agent.sh --upgrade-only` 即可获取 IO Wait / Inode / ROFS / 温度指标。
+
 ## v1.5.4 (2026-12-26)
 
 - 部署与升级脚本优化：自动识别代理环境并优先走支持代理的下载通道，将探针二进制下载超时放宽至 120 秒，加入 24 MiB 响应体上限、curl 参数安全隔离与 SHA-256 瞬态损坏自动重试，并在 Windows 未配置终端代理时给出清晰的 PowerShell 代理提示。

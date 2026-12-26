@@ -1,6 +1,6 @@
 # QuietPulse 部署与运维排障手册（小白 & AI 实施版）
 
-> **适用版本**：QuietPulse Worker `v1.5.4`（D1 Migrations `0001`–`0009`） / Go Agent `v1.5.4`
+> **适用版本**：QuietPulse Worker `v1.6.0`（D1 Migrations `0001`–`0010`） / Go Agent `v1.6.0`
 > **适用对象**：零基础运维小白（按步骤复制执行即可） & 接手本项目的 AI Coding Agent（附机器可执行规范、约束红线与验收断言）  
 > **文档范围**：覆盖从 0 到 1 部署、节点接入/升级/轮换/卸载、日常发版与备份回滚、12 类高频故障排查与速查命令。  
 > **安全声明**：本文档不含任何密码、Token、私钥、真实域名或个人邮箱；首次部署前请先执行 `cp worker/wrangler.example.jsonc worker/wrangler.jsonc` 并按实际环境替换其中的 `<YOUR_DOMAIN>` / `<YOUR_D1_DATABASE_ID>`（`worker/wrangler.jsonc` 已被 `.gitignore` 忽略，切勿提交个人生产配置）。
@@ -38,6 +38,7 @@
    │     ├── servers        (热快照表：在线状态、CPU/内存/Swap/磁盘、月流量、硬件规格)
    │     ├── metrics_raw    (1m 原始采样，保留 8 天，支撑 24h 图表与实时尾段/回溯重算)
    │     ├── metrics_hourly (1h 聚合归档，保留 180 天，配合实时尾段支撑 7d/30d/90d 图表)
+   │     ├── billing_cycle_history (账单周期历史归档，保留 24 期，支撑明细查看与 CSV 导出)
    │     ├── events         (告警与系统事件流，保留 365 天)
    │     └── kv_meta        (告警配置、Cron 游标、单次接入码 SHA-256 哈希)
    └── 告警推送 (notify.ts + smtp.ts) ──► Cloudflare 原生 SEND_EMAIL / 通用直连 SMTP / Resend / Brevo + 企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy / 自定义模板 Webhook 并行推送
@@ -58,10 +59,12 @@
 | `worker/migrations/0007_v140_telemetry_mute_and_channels.sql` | 新增 OOM 累计计数、双栈 TCP 计数、多挂载点磁盘、维护静音窗与多通道通知状态 |
 | `worker/migrations/0008_v150_billing_and_alerts.sql` | 新增固定 N 天滚动计费周期、自动顺延到期日与持续 TCP 连接异常连击计数 |
 | `worker/migrations/0009_report_reliability.sql` | 新增网卡有效计数基线、启动周期样本游标与报告并发修订号 |
-| `worker/src/index.ts` | Worker 路由入口、同源 CSRF 防护、`qpro_` 只读令牌 3 路由白名单、`Cache-Control: no-store` 安全响应头、`/releases/*` 边缘代理分发与 `scheduled` Cron 入口 |
+| `worker/migrations/0010_v160_governance_and_archive.sql` | 新增节点标签、单节点告警覆盖、`cpu_iowait_pct` / `disk_inode_pct` / `disk_ro_mounts_json` / `temp_c` 列，以及 24 期账单周期归档表 `billing_cycle_history` |
+| `worker/src/index.ts` | Worker 路由入口、同源 CSRF 防护、`qpro_` 只读令牌 4 路由白名单与节点范围隔离、`Cache-Control: no-store` 安全响应头、`/releases/*` 边缘代理分发与 `scheduled` Cron 入口 |
+| `worker/src/governance.ts` | 节点标签规范化、单节点告警阈值覆盖解析与夜间静默窗口（Quiet Hours）跨日区间判定 |
 | `worker/src/auth.ts` | HMAC-SHA256 签名 Cookie 鉴权、内存态 IP 登录与 Passkey 挑战限流、生产 fail-closed 保护 |
 | `worker/src/passkey.ts` | 零依赖原生 WebAuthn / Passkey 硬件免密注册与登录验签（Web Crypto ES256 / Ed25519、防克隆） |
-| `worker/src/ro-tokens.ts` | 可吊销只读 API 令牌（`qpro_` 前缀 0 D1 读快速拦截、SHA-256 哈希、读取零 D1 写、独立防爆破限流） |
+| `worker/src/ro-tokens.ts` | 可吊销只读 API 令牌（`qpro_` 前缀 0 D1 读快速拦截、可选节点白名单 `allowed_server_ids`、SHA-256 哈希、读取零 D1 写、独立防爆破限流） |
 | `worker/src/cf-usage.ts` | 可选 Cloudflare GraphQL 真实 UTC 日 D1/Workers 用量自观测（AES-256-GCM 密文库 + 5 分钟 Isolate 缓存） |
 | `worker/src/api.ts` | 管理端 REST API（总览含只读脱敏投影、历史曲线、节点增删改排序/维护静音、Token 轮换、多通道通知、只读令牌与 CF 用量管理） |
 | `worker/src/ingest.ts` | Agent 心跳写入、HTTP `Date` 快钟回调兼容、NTP 回拨恢复、启动周期样本去重、碰撞时间戳合并、网卡变更重设基线、流量/资源/OOM/TCP 持续边沿告警与恢复通知 |
@@ -70,7 +73,7 @@
 | `worker/src/billing.ts` | 自然月与固定 N 天滚动周期计算、开机重启 `boot_id` 续算、换网卡重设基线、单/双向计费与历史增量回溯重算 |
 | `worker/src/notify.ts` | 多路并行告警驱动（`cf_email` / 直连 `smtp` / `resend` / `brevo` / 企微 / Telegram / Bark / 飞书 / 钉钉 / Discord / Ntfy / 自定义模板 Webhook）与 3 套邮件模板 |
 | `worker/src/smtp.ts` | 零依赖 `cloudflare:sockets` 直连 SMTP 客户端（仅 `465`/`587`/`2525`、反 SSRF、`AUTH PLAIN`/`LOGIN`、RFC 5321 点填充与 12s 超时） |
-| `worker/src/releases.ts` | `/releases/*` 静态资产优先 + 可选版本锁定 GitHub Release 边缘缓存代理（`AGENT_RELEASE_EDGE_PROXY=true`，严格 5 文件白名单与 ELF 校验） |
+| `worker/src/releases.ts` | `/releases/*` 静态资产优先 + 可选版本锁定 GitHub Release 边缘缓存代理（`AGENT_RELEASE_EDGE_PROXY=true`，严格白名单含可选 `linux-armv7` 与 ELF 校验） |
 | `worker/src/updates.ts` | 隐私优先的 GitHub 稳定版只读检测（边缘匿名代理、10 分钟 Isolate 内存缓存、防 SSRF 与可禁用开关） |
 | `worker/src/installer.ts` | 动态生成纯 POSIX `/bin/sh` 安装脚本（systemd/LXC、OpenRC、OpenWrt procd、FreeBSD rc.d、Fail-Closed ELF + SHA-256 校验） |
 | `worker/web/*` | 模块化前端源码（`index.html`、`styles.css`、`types.ts`、`format.ts`、`charts.ts`、`reorder.ts`、`i18n.ts`、`app.ts`、`manifest.webmanifest`、`_headers`） |
@@ -85,11 +88,13 @@
 | `worker/public/releases/` | 同源托管的静态 Agent 二进制（Linux/FreeBSD × `amd64`/`arm64` 与 `SHA256SUMS.txt`，已被 `.gitignore` 忽略） |
 | `worker/test/*.test.mjs` | 模块化单测与 `node:sqlite` 集成测试套件（共享 `test/helpers/harness.mjs`，自动按序加载全部迁移 SQL，覆盖可靠性、计费上报、鉴权安全、多通道通知、安装器/部署与 UI 完整性校验） |
 | `docs/widgets/quietpulse-scriptable.js` | 官方零依赖 iOS Scriptable 桌面小组件脚本（配合 `qpro_` 只读令牌使用） |
+| `docs/widgets/quietpulse-swiftbar.1m.sh` | 官方 macOS SwiftBar 菜单栏监控插件模板（配合 `qpro_` 只读令牌使用） |
+| `docs/widgets/homepage-customapi.yaml` | 官方 Homepage Dashboard `customapi` 卡片配置模板（配合节点范围 `qpro_` 只读令牌使用） |
 | `agent/cmd/qp-agent/main.go` | Go Agent 主程序（无 Keep-Alive 短连接、HTTP `Date` 零外联校时、停机信号排空补采、`--version`/`--dry-sample` 本地只读自检、多优选 IP 故障切换与 120–180 点内存缓冲） |
-| `agent/internal/collector/collector.go` | Linux/FreeBSD 只读采集器（sysfs 虚拟网卡过滤、嵌套 cgroup 核数/内存配额、ZFS 同池去重、`CPU Steal %`、OOM Kill、双栈 TCP 与多挂载点磁盘） |
+| `agent/internal/collector/collector.go` | Linux/FreeBSD 只读采集器（sysfs 虚拟网卡过滤、嵌套 cgroup 核数/内存配额、ZFS 同池去重、`CPU Steal / IO Wait %`、Inode / 只读挂载 `ROFS`、可选硬件温度、OOM Kill、双栈 TCP 与多挂载点磁盘） |
 | `agent/deploy/qp-agent.service` | 参考 systemd 最小权限沙箱服务单元文件 |
 | `.github/workflows/ci.yml` | PR / Push 全栈自动化 CI（Worker/Web `typecheck` + `test`、Linux/FreeBSD Go 交叉编译与 `test -race`、Website 构建） |
-| `.github/workflows/build-agent.yml` | GitHub Actions 自动校验、交叉编译 4 平台静态二进制并随 `v*` Tag 发布 GitHub Release |
+| `.github/workflows/build-agent.yml` | GitHub Actions 自动校验、交叉编译 4 平台（及可选 `linux-armv7`）静态二进制并随 `v*` Tag 发布 GitHub Release |
 | `.github/workflows/deploy-cloudflare.yml` | 手动触发的云端零本机环境部署/升级工作流（Fork 后配置 Cloudflare Secrets 即可在网页一键迁移、测试并发布） |
 
 ### 1.3 核心安全与业务红线（绝对不可违背）
@@ -176,7 +181,7 @@ npx wrangler d1 create quietpulse-db --location apac
 
 > 将终端输出的 `database_id` 填入 `worker/wrangler.jsonc` 的 `d1_databases[0].database_id`。
 
-3. **对远程与本地 D1 执行全部表结构迁移**（当前包含 `0001_init.sql`–`0009_report_reliability.sql` 共 9 份）：
+3. **对远程与本地 D1 执行全部表结构迁移**（当前包含 `0001_init.sql`–`0010_v160_governance_and_archive.sql` 共 10 份）：
 
 ```powershell
 Set-Location "<PROJECT_DIR>\worker"
@@ -185,7 +190,7 @@ pnpm run db:migrate:remote
 pnpm run db:migrate:local
 ```
 
-> **预期结果**：9 份迁移均已应用。升级已有库时，Wrangler 只执行新增的迁移。
+> **预期结果**：10 份迁移均已应用。升级已有库时，Wrangler 只执行新增的迁移。
 
 ### 2.4 配置域名、变量与生产 Secret
 
@@ -455,7 +460,7 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- \
 
 ### 3.3 已有节点无感原地升级 Agent（不更换 Token，通用一条命令）
 
-升级到 `v1.5.4` 时，先确认 D1 已应用迁移 `0009`，部署 Worker 并完成冒烟验收，再按需升级 Agent（已有 `v1.5.2` / `v1.5.3` Agent 完全兼容；升级至 `v1.5.4` 后可在主机直接执行 `/usr/local/bin/qp-agent --version` 或 `--dry-sample` 进行离线自检）。静态托管时，请确认 `worker/public/releases/` 中的二进制和校验清单来自本次构建或同一版本的 Release。
+升级到 `v1.6.0` 时，**先执行远程 D1 迁移 `0010`**（`pnpm run db:migrate:remote`），再部署 Worker 并完成冒烟验收，最后按需升级 Agent（已有 `v1.5.x` Agent 100% 兼容；升级至 `v1.6.0` 后即可上报 IO Wait、Inode %、ROFS 只读挂载与可选硬件温度，并可在主机直接执行 `/usr/local/bin/qp-agent --version` 或 `--dry-sample` 进行离线自检）。静态托管时，请确认 `worker/public/releases/` 中的二进制和校验清单来自本次构建或同一版本的 Release。
 
 在已接入的 `amd64` 或 `arm64` 主机执行以下命令。安装器会校验 ELF 与 SHA-256，沿用 `/etc/quietpulse/agent.env` 中的 Token、优选 IP 和挂载点配置。流量累计保存在 D1。
 
@@ -675,7 +680,7 @@ sudo ls -la /etc/quietpulse/agent.env
 - **排查**：点击节点卡片打开详情弹窗，查看右栏 **「网卡」**，或在 D1 查 `detected_nic`：
   - 若看到类似 `eth0,safeline-ce`、`eth0,xxx-br` 等多个网卡名，说明宿主机装了自定义命名的容器/WAF 网桥或 TUN 接口，且 Agent 仍是旧版本 `v1.0`。
 - **修复**：
-  1. 先按 **3.3 节**将主机 Agent 升级到 `v1.5.4`（已内置 Linux sysfs `/bridge`、`/tun_flags` 与 `uevent` 虚拟接口自动排除，覆盖自定义网桥、TUN 与 WireGuard/VXLAN 接口；亦可用 `/usr/local/bin/qp-agent --dry-sample` 离线核对采集到的网卡与挂载点）。
+  1. 先按 **3.3 节**将主机 Agent 升级到 `v1.6.0`（已内置 Linux sysfs `/bridge`、`/tun_flags` 与 `uevent` 虚拟接口自动排除，覆盖自定义网桥、TUN 与 WireGuard/VXLAN 接口；亦可用 `/usr/local/bin/qp-agent --dry-sample` 离线核对采集到的网卡与挂载点）。
   2. 若仍有双物理网卡（如公网 `eth0` + 内网 `eth1`）只想采公网口，在 `/etc/quietpulse/agent.env` 设置 `QP_IFACE=eth0` 并执行 `sudo systemctl restart qp-agent.service`。
   3. 后端检测到 `detected_nic` 变化会自动静默重设基线（不叠加历史流量），最后在面板编辑弹窗 **「高级设置 → 校准已用流量」** 按云商后台对齐一次即可。
 
@@ -706,7 +711,7 @@ sudo ls -la /etc/quietpulse/agent.env
 ### 5.10 详情弹窗里处理器显示「待升级 Agent 获取」或版本为 `v1.0`
 
 - **原因**：该主机运行的是早期 `v1.0` 二进制（只读请求头识别出 `v1.0`，尚未上报 `cpu_model`、`virt_type`、`load_15`）。
-- **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.5.4`，1 分钟内字段全部补齐。
+- **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.6.0`，1 分钟内字段全部补齐。
 
 ### 5.11 7 天 / 30 天 / 90 天历史图表异常，或怀疑 Cron 未执行
 
@@ -739,7 +744,7 @@ sudo ls -la /etc/quietpulse/agent.env
 | 路径 | 方法 | 鉴权方式 | 用途 |
 | :--- | :--- | :--- | :--- |
 | `/install-agent.sh` | `GET` / `HEAD` | 公开（CF Access 可 Bypass 或用 Service Token） | 动态生成只读安装脚本（兼容 systemd/LXC、OpenRC、OpenWrt procd 与 FreeBSD rc.d） |
-| `/releases/*` | `GET` | 公开静态资产（CF Access 需 Bypass） | 托管 4 平台静态二进制（Linux/FreeBSD × `amd64`/`arm64`）与 `SHA256SUMS.txt` |
+| `/releases/*` | `GET` | 公开静态资产（CF Access 需 Bypass） | 托管 4 平台静态二进制（Linux/FreeBSD × `amd64`/`arm64` 及可选 `linux-armv7`）与 `SHA256SUMS.txt` |
 | `/api/v1/report` | `POST` | `Authorization: Bearer <节点Token>`（需 Bypass） | Agent 60s 心跳与批量补传 |
 | `/api/v1/enroll` | `POST` | `Authorization: Bearer <qpe_单次码>`（需 Bypass） | 单次自动注册建档（原子销毁） |
 | `/api/v1/auth/login` | `POST` | 管理员口令（生产 fail-closed） | 签发 `HttpOnly; SameSite=Strict` 会话 Cookie |
@@ -753,7 +758,8 @@ sudo ls -la /etc/quietpulse/agent.env
 | `/api/v1/overview` | `GET` | 会话 Cookie | 总览数据、全部节点快照、最近事件与 D1 预算 |
 | `/api/v1/servers` | `POST` | 会话 Cookie | 手动创建节点并签发独立 Token |
 | `/api/v1/servers/:id` | `PUT` / `DELETE` | 会话 Cookie | 编辑节点参数/校准流量/时区 / 删除节点及历史 |
-| `/api/v1/servers/:id/history?range=24h\|7d\|30d\|90d` | `GET` | 会话 Cookie | 读取 `metrics_raw`（24h）或 `metrics_hourly` + 实时未归档尾段（7d/30d/90d），含 Isolate 短期缓存 |
+| `/api/v1/servers/:id/history?range=24h\|7d\|30d\|90d` | `GET` | 会话 Cookie / `qpro_` 只读令牌（受范围约束） | 读取 `metrics_raw`（24h）或 `metrics_hourly` + 实时未归档尾段（7d/30d/90d），含 Isolate 短期缓存 |
+| `/api/v1/servers/:id/billing-history?limit=12` | `GET` | 会话 Cookie / `qpro_` 只读令牌（受范围约束） | 查询最近最多 24 期历史账单归档（`billing_cycle_history`），供详情抽屉展示与 CSV 导出 |
 | `/api/v1/servers/:id/mute` | `POST` | 会话 Cookie | 设置或取消节点维护静音窗口（`1h / 6h / 24h`） |
 | `/api/v1/servers/:id/rotate-token` | `POST` | 会话 Cookie | 轮换单机独立 Token |
 | `/api/v1/servers/reorder` | `POST` | 会话 Cookie | 持久化卡片自定义排序 |

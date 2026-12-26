@@ -23,7 +23,7 @@ QuietPulse 专为私有及对网络指纹高度敏感的 Linux VPS 机群打造�
 - **OpenRC（Alpine）/ procd（OpenWrt）/ FreeBSD `rc.d`**：纯 POSIX `/bin/sh` 服务管理，采用逐行白名单读取 `QP_*` 键值，杜绝 Shell `source` 注入风险。
 
 ### ⑤ Fail-Closed 安装校验
-- `install-agent.sh` 在替换 `/usr/local/bin/qp-agent` 前，强制校验 `\x7fELF` 魔数、64 位类别、`e_machine` 架构字节（`amd64` / `arm64`）及 `SHA256SUMS.txt` 完整摘要（离线 `--binary` 模式同样强校验）。
+- `install-agent.sh` 在替换 `/usr/local/bin/qp-agent` 前，强制校验 `\x7fELF` 魔数、ELF64/ELF32 类别、`e_machine` 架构字节（`amd64` / `arm64` / 可选 `armv7`）及 `SHA256SUMS.txt` 完整摘要（离线 `--binary` 模式同样强校验）。
 - 任何中间人劫持、Cloudflare Access 登录页 HTML 重定向或架构错配均直接中止，绝不破坏现有二进制。
 
 ### ⑥ 边缘鉴权、包体上限与配额隔离
@@ -42,7 +42,7 @@ QuietPulse 专为私有及对网络指纹高度敏感的 Linux VPS 机群打造�
 - Worker 使用从 `SESSION_SECRET` 派生的 **AES-256-GCM** 密钥与每次独立的 96-bit 随机 IV 加密落库。
 - API 严格**只写不回显**（页面仅返回末位掩码与凭证来源标记 `panel` / `env`）。
 - 后端强校验公网 HTTPS / 加密 SMTP（仅允许 `465 / 587 / 2525`，严禁明文 `25` 端口）、拒绝私网/环回 SSRF 地址、禁止重定向跟随；自定义 Webhook 模板按 `Content-Type` 自动执行上下文转义（防 JSON/表单注入）；且变更 `tgApiBase`、`smtpHost/smtpPort` 或 `customWebhookUrl` 时若存在已存密文，强制同次重填凭证，杜绝凭证重定向外带。
-- **可吊销 `qpro_` 只读 API 令牌**：仅以 SHA-256 哈希存库（上限 8 个），签发与吊销强制二次验证管理员口令并记入审计事件；非法前缀 `0` 次 D1 读、独立 IP 防爆破限流、只读请求 `0` 次 D1 写，且仅放行 `/overview`（自动脱敏邮箱、节点 Token 指纹与默认备注）、`/servers/:id/history` 与 `/events`，其余路由一律 `403`。
+- **可吊销与节点范围隔离的 `qpro_` 只读 API 令牌**：仅以 SHA-256 哈希存库（上限 8 个），支持可选**节点白名单**（`allowed_server_ids`，最多 64 台；留空表示全部节点）。签发与吊销强制二次验证管理员口令并记入审计事件；非法前缀 `0` 次 D1 读、独立 IP 防爆破限流、只读请求 `0` 次 D1 写，仅放行 `/overview`（自动按白名单过滤并脱敏邮箱、节点 Token 指纹与默认备注）、`/servers/:id/history`、`/servers/:id/billing-history` 与 `/events`（白名单令牌自动屏蔽未授权节点及全局 `system` 事件），越权节点在触达历史/账单查询前直接返回 `403`。
 
 ---
 

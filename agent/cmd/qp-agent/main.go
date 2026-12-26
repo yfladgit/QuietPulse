@@ -24,7 +24,7 @@ import (
 	"quietpulse/agent/internal/collector"
 )
 
-var agentVersion = "1.5.4"
+var agentVersion = "1.6.0"
 
 type drySampleOutput struct {
 	AgentVersion string                `json:"agent_version"`

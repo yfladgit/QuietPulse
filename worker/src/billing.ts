@@ -1,7 +1,7 @@
 import type { BillingCycleType, BillingMode, Env, ServerRow } from "./types";
 
 const DEFAULT_TZ_OFFSET_MIN = 480; // Asia/Shanghai (UTC+8)
-export const WORKER_VERSION = "1.5.4";
+export const WORKER_VERSION = "1.6.0";
 export const HOURLY_RETENTION_SEC = 180 * 86400;
 export const BILLING_ARCHIVE_RETENTION_SEC = 730 * 86400; // 24 months of archived billing cycles
 

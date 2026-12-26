@@ -1,6 +1,6 @@
 /* =========================================================================
    QuietPulse Zero-Backend Interactive Static Demo Shim
-   Intercepts /api/v1/* in browser memory so the authentic v1.5.4 QuietPulse
+   Intercepts /api/v1/* in browser memory so the authentic v1.6.0 QuietPulse
    dashboard runs with zero servers, zero secrets, and zero external requests.
    ========================================================================= */
 (function initQuietPulseDemo() {
@@ -10,7 +10,7 @@
   const GB_BIN = 1024 ** 3;
   const GB_DEC = 1_000_000_000;
   const MB = 1024 ** 2;
-  const WORKER_VERSION = "1.5.4";
+  const WORKER_VERSION = "1.6.0";
   const DEMO_ORIGIN = "https://pulse.example.com";
 
   // Allow explicit ?theme=dark or ?theme=light embed/link override (per Modern Web Guidance)
@@ -209,6 +209,8 @@
         offline_threshold_sec: 180,
         report_interval_sec: 60,
         notes: "AI 专属落地 · 30天滚动计费 + 到期自动顺延 · 十进制 GB + UTC+9",
+        tags: ["prod", "AI落地"],
+        alert_overrides: {},
         status: "online",
         os_info: "Debian GNU/Linux 12",
         kernel_info: "6.1.0-32-cloud-amd64",
@@ -221,6 +223,7 @@
         uptime_sec: 18 * 86400 + 14200,
         cpu_pct: 4.8,
         cpu_steal_pct: 0.4,
+        cpu_iowait_pct: 0.3,
         resource_alert_mask: 0,
         oom_kills: 0,
         tcp_inuse: 64,
@@ -235,6 +238,9 @@
         swap_total_bytes: 1024 * MB,
         disk_used_bytes: Math.round(1.18 * GB_BIN),
         disk_total_bytes: Math.round(9.7 * GB_BIN),
+        disk_inode_pct: 8.4,
+        disk_ro_mounts: [],
+        temp_c: null,
         rx_rate_bps: 432 * 1024,
         tx_rate_bps: 408 * 1024,
         detected_nic: "eth0",
@@ -263,6 +269,8 @@
         offline_threshold_sec: 180,
         report_interval_sec: 60,
         notes: "主力 Docker 容器服务机 (4C24G ARM64 · UTC+0 账单)",
+        tags: ["prod", "ARM容器"],
+        alert_overrides: { cpu_pct: 95, inode_pct: 85 },
         status: "online",
         os_info: "Ubuntu 24.04.1 LTS",
         kernel_info: "6.8.0-49-generic",
@@ -275,6 +283,7 @@
         uptime_sec: 146 * 86400 + 38100,
         cpu_pct: 19.4,
         cpu_steal_pct: 0.1,
+        cpu_iowait_pct: 2.1,
         resource_alert_mask: 0,
         oom_kills: 0,
         tcp_inuse: 248,
@@ -289,9 +298,12 @@
         swap_total_bytes: 2 * GB_BIN,
         disk_used_bytes: Math.round(138.5 * GB_BIN),
         disk_total_bytes: 298 * GB_BIN,
+        disk_inode_pct: 34.6,
+        disk_ro_mounts: [],
+        temp_c: 47.2,
         disk_mounts: [
-          { path: "/", used_bytes: Math.round(18.5 * GB_BIN), total_bytes: 98 * GB_BIN },
-          { path: "/data", used_bytes: Math.round(120 * GB_BIN), total_bytes: 200 * GB_BIN },
+          { path: "/", used_bytes: Math.round(18.5 * GB_BIN), total_bytes: 98 * GB_BIN, inode_pct: 18.2, read_only: false },
+          { path: "/data", used_bytes: Math.round(120 * GB_BIN), total_bytes: 200 * GB_BIN, inode_pct: 34.6, read_only: false },
         ],
         rx_rate_bps: Math.round(1.42 * MB),
         tx_rate_bps: 885 * 1024,
@@ -321,6 +333,8 @@
         offline_threshold_sec: 720,
         report_interval_sec: 60,
         notes: "国内主力业务 · 12m 晚高峰防抖缓存保护（83.4% 预警 + 6 天到期）",
+        tags: ["国内", "prod"],
+        alert_overrides: {},
         status: "online",
         os_info: "Debian GNU/Linux 12",
         kernel_info: "6.1.0-28-amd64",
@@ -333,6 +347,7 @@
         uptime_sec: 63 * 86400 + 8200,
         cpu_pct: 13.8,
         cpu_steal_pct: 1.2,
+        cpu_iowait_pct: 1.4,
         resource_alert_mask: 0,
         oom_kills: 0,
         tcp_inuse: 142,
@@ -347,6 +362,9 @@
         swap_total_bytes: 1024 * MB,
         disk_used_bytes: Math.round(16.4 * GB_BIN),
         disk_total_bytes: 40 * GB_BIN,
+        disk_inode_pct: 22.8,
+        disk_ro_mounts: [],
+        temp_c: null,
         rx_rate_bps: 224 * 1024,
         tx_rate_bps: 368 * 1024,
         detected_nic: "eth0",
@@ -375,6 +393,8 @@
         offline_threshold_sec: 180,
         report_interval_sec: 60,
         notes: "非特权 LXC + Alpine OpenRC · 已排除总流量池 · CPU Steal 超售观测",
+        tags: ["LXC", "中转"],
+        alert_overrides: {},
         status: "online",
         os_info: "Alpine Linux v3.21",
         kernel_info: "6.12.4-0-virt",
@@ -387,6 +407,7 @@
         uptime_sec: 31 * 86400 + 21600,
         cpu_pct: 7.6,
         cpu_steal_pct: 6.4,
+        cpu_iowait_pct: 0.8,
         resource_alert_mask: 0,
         oom_kills: 0,
         tcp_inuse: 38,
@@ -401,6 +422,9 @@
         swap_total_bytes: 512 * MB,
         disk_used_bytes: Math.round(2.1 * GB_BIN),
         disk_total_bytes: 10 * GB_BIN,
+        disk_inode_pct: 12.1,
+        disk_ro_mounts: [],
+        temp_c: null,
         rx_rate_bps: 108 * 1024,
         tx_rate_bps: 96 * 1024,
         detected_nic: "eth0",
@@ -429,6 +453,8 @@
         offline_threshold_sec: 180,
         report_interval_sec: 60,
         notes: "异地冷备节点（上游维护离线 & 旧版 Agent v1.2.1 升级提示演示）",
+        tags: ["冷备"],
+        alert_overrides: { disk_pct: 95 },
         status: "offline",
         os_info: "Debian GNU/Linux 12",
         kernel_info: "6.1.0-31-amd64",
@@ -441,6 +467,7 @@
         uptime_sec: 89 * 86400 + 3600,
         cpu_pct: 0,
         cpu_steal_pct: 0,
+        cpu_iowait_pct: 0,
         resource_alert_mask: 0,
         load_1: 0,
         load_5: 0,
@@ -451,6 +478,9 @@
         swap_total_bytes: 1024 * MB,
         disk_used_bytes: Math.round(8.4 * GB_BIN),
         disk_total_bytes: 20 * GB_BIN,
+        disk_inode_pct: 15.0,
+        disk_ro_mounts: [],
+        temp_c: null,
         rx_rate_bps: 0,
         tx_rate_bps: 0,
         detected_nic: "eth0",
@@ -479,6 +509,8 @@
         offline_threshold_sec: 720,
         report_interval_sec: 60,
         notes: "国内定时任务与备份辅助机（优选 CF IP 故障切换）",
+        tags: ["国内", "冷备"],
+        alert_overrides: {},
         status: "online",
         os_info: "Ubuntu 22.04.5 LTS",
         kernel_info: "5.15.0-126-generic",
@@ -491,6 +523,7 @@
         uptime_sec: 120 * 86400 + 5400,
         cpu_pct: 9.6,
         cpu_steal_pct: 0.6,
+        cpu_iowait_pct: 0.9,
         resource_alert_mask: 0,
         oom_kills: 0,
         tcp_inuse: 52,
@@ -505,6 +538,9 @@
         swap_total_bytes: 1024 * MB,
         disk_used_bytes: Math.round(19.8 * GB_BIN),
         disk_total_bytes: 50 * GB_BIN,
+        disk_inode_pct: 19.5,
+        disk_ro_mounts: [],
+        temp_c: null,
         rx_rate_bps: 156 * 1024,
         tx_rate_bps: 218 * 1024,
         detected_nic: "eth0",
@@ -562,6 +598,8 @@
         offline_threshold_sec: s.offline_threshold_sec,
         report_interval_sec: s.report_interval_sec,
         notes: s.notes,
+        tags: Array.isArray(s.tags) ? [...s.tags] : [],
+        alert_overrides: s.alert_overrides && typeof s.alert_overrides === "object" ? { ...s.alert_overrides } : {},
         status: s.status,
         os_info: s.os_info,
         kernel_info: s.kernel_info,
@@ -574,6 +612,7 @@
         uptime_sec: s.uptime_sec,
         cpu_pct: s.cpu_pct,
         cpu_steal_pct: s.cpu_steal_pct,
+        cpu_iowait_pct: s.cpu_iowait_pct || 0,
         resource_alert_mask: s.resource_alert_mask,
         oom_kills: s.oom_kills || 0,
         tcp_inuse: s.tcp_inuse || 0,
@@ -589,6 +628,9 @@
         swap_total_bytes: s.swap_total_bytes,
         disk_used_bytes: s.disk_used_bytes,
         disk_total_bytes: s.disk_total_bytes,
+        disk_inode_pct: s.disk_inode_pct || 0,
+        disk_ro_mounts: Array.isArray(s.disk_ro_mounts) ? [...s.disk_ro_mounts] : [],
+        temp_c: typeof s.temp_c === "number" ? s.temp_c : null,
         disk_mounts: s.disk_mounts || [],
         rx_rate_bps: s.rx_rate_bps,
         tx_rate_bps: s.tx_rate_bps,
@@ -726,7 +768,16 @@
           label: "iPhone Scriptable (Demo)",
           hint: "qpro_demo1...8a9b",
           include_notes: false,
+          allowed_server_ids: [],
           created_at: t - 5 * 86400,
+        },
+        {
+          id: "demo0002e6f70819",
+          label: "Homepage Prod Group (Demo)",
+          hint: "qpro_demo2...4c1e",
+          include_notes: false,
+          allowed_server_ids: ["tokyo-edge-01", "oracle-seoul"],
+          created_at: t - 2 * 86400,
         },
       ],
       cfUsage: {
@@ -769,8 +820,14 @@
         cpuAlertMinutes: 5,
         diskAlertPct: 90,
         swapAlertPct: 85,
+        inodeAlertPct: 90,
         tcpInuseAlertThreshold: 2000,
         tcpTwAlertThreshold: 5000,
+        quietHoursEnabled: true,
+        quietHoursStart: "01:00",
+        quietHoursEnd: "07:00",
+        quietHoursTzOffsetMin: 480,
+        quietHoursAllowCritical: true,
         customReportOrigin: DEMO_ORIGIN,
       },
       bindings: {
@@ -940,6 +997,76 @@
     return { ok: true, source, granularity, range, points };
   }
 
+  function generateBillingHistory(server, limit) {
+    const tNow = nowSec();
+    const tz = typeof server.billing_tz_offset_min === "number" ? server.billing_tz_offset_min : 480;
+    const unitBase = server.traffic_unit_base === 1000 ? 1000 : 1024;
+    const cycleType = server.billing_cycle_type || "monthly";
+    const cycleDays = server.billing_cycle_days || 30;
+    const seed = server._seed || 1;
+    const baseRx = Math.max(20 * GB_BIN, server.cycle_rx_bytes || 120 * GB_BIN);
+    const baseTx = Math.max(20 * GB_BIN, server.cycle_tx_bytes || 180 * GB_BIN);
+    const count = Math.min(Math.max(1, limit || 12), 6);
+    const cycles = [];
+    for (let i = 1; i <= count; i++) {
+      const approxStepDays = cycleType === "rolling_days" ? cycleDays : 31;
+      const sampleTs = tNow - i * approxStepDays * 86400;
+      const key = computeCycleKey(server.billing_reset_day || 1, sampleTs, tz, {
+        cycleType,
+        cycleDays,
+        anchorDate: server.billing_anchor_date || "",
+      });
+      if (cycles.some((c) => c.cycle_key === key)) continue;
+      const mul = Math.max(0.45, Math.min(1.25, 0.85 + Math.sin(i * 1.3 + seed) * 0.28));
+      const rx = Math.round(baseRx * mul);
+      const tx = Math.round(baseTx * (mul * 0.96 + 0.04));
+      const billable = computeBillable(server.billing_mode || "bidirectional", rx, tx);
+      cycles.push({
+        cycle_key: key,
+        cycle_type: cycleType,
+        billing_mode: server.billing_mode || "bidirectional",
+        unit_base: unitBase,
+        quota_gb: server.monthly_quota_gb || 1000,
+        rx_bytes: rx,
+        tx_bytes: tx,
+        billable_bytes: billable,
+        price_label: server.price_label || "",
+        archived_at: tNow - (i - 1) * approxStepDays * 86400 - 3600,
+      });
+    }
+    return { ok: true, server_id: server.id, cycles };
+  }
+
+  function sanitizeDemoTags(input) {
+    if (!Array.isArray(input)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const raw of input) {
+      const s = String(raw || "").trim().slice(0, 24);
+      if (!s) continue;
+      const key = s.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(s);
+      if (out.length >= 8) break;
+    }
+    return out;
+  }
+
+  function sanitizeDemoOverrides(input) {
+    if (!input || typeof input !== "object" || Array.isArray(input)) return {};
+    const out = {};
+    const numKeys = ["cpu_pct", "disk_pct", "swap_pct", "inode_pct", "tcp_inuse", "tcp_tw"];
+    numKeys.forEach((k) => {
+      if (typeof input[k] === "number" && Number.isFinite(input[k]) && input[k] >= 0) {
+        out[k] = Math.floor(input[k]);
+      }
+    });
+    if (typeof input.rofs_enabled === "boolean") out.rofs_enabled = input.rofs_enabled;
+    if (typeof input.oom_enabled === "boolean") out.oom_enabled = input.oom_enabled;
+    return out;
+  }
+
   function jsonResponse(data, status = 200) {
     return new Response(JSON.stringify(data), {
       status,
@@ -963,7 +1090,9 @@
       dingtalk_enabled: n.dingtalkEnabled,
       discord_enabled: n.discordEnabled,
       ntfy_enabled: n.ntfyEnabled,
+      custom_webhook_enabled: n.customWebhookEnabled,
       weekly_digest_enabled: n.weeklyDigestEnabled,
+      quiet_hours_enabled: n.quietHoursEnabled,
       config_ready: true,
       config_issue: "",
     };
@@ -1055,6 +1184,15 @@
       return jsonResponse(generateHistory(srv, range));
     }
 
+    const billHistMatch = /^\/api\/v1\/servers\/([^/]+)\/billing-history$/.exec(path);
+    if (billHistMatch && method === "GET") {
+      const id = decodeURIComponent(billHistMatch[1]);
+      const srv = state.servers.find((s) => s.id === id);
+      if (!srv) return jsonResponse({ ok: false, error: "节点不存在" }, 404);
+      const limit = Math.max(1, Math.min(24, Number(url.searchParams.get("limit")) || 12));
+      return jsonResponse(generateBillingHistory(srv, limit));
+    }
+
     if (path === "/api/v1/servers/reorder" && method === "POST") {
       const body = parseBody(init);
       const ids = Array.isArray(body.ids) ? body.ids : [];
@@ -1111,6 +1249,8 @@
         offline_threshold_sec: Number(body.offline_threshold_sec) || (body.is_domestic ? 720 : 180),
         report_interval_sec: Number(body.report_interval_sec) || 60,
         notes: String(body.notes || "").trim(),
+        tags: sanitizeDemoTags(body.tags),
+        alert_overrides: sanitizeDemoOverrides(body.alert_overrides),
         status: "pending",
         os_info: "待首次上报",
         kernel_info: "",
@@ -1123,6 +1263,7 @@
         uptime_sec: 0,
         cpu_pct: 0,
         cpu_steal_pct: 0,
+        cpu_iowait_pct: 0,
         resource_alert_mask: 0,
         load_1: 0,
         load_5: 0,
@@ -1133,6 +1274,9 @@
         swap_total_bytes: 0,
         disk_used_bytes: 0,
         disk_total_bytes: 0,
+        disk_inode_pct: 0,
+        disk_ro_mounts: [],
+        temp_c: null,
         rx_rate_bps: 0,
         tx_rate_bps: 0,
         detected_nic: "",
@@ -1220,6 +1364,10 @@
       if (Number.isFinite(Number(body.report_interval_sec))) srv.report_interval_sec = Number(body.report_interval_sec);
       if (typeof body.primary_nic === "string") srv.primary_nic = body.primary_nic.trim();
       if (typeof body.notes === "string") srv.notes = body.notes.trim();
+      if (Array.isArray(body.tags)) srv.tags = sanitizeDemoTags(body.tags);
+      if (body.alert_overrides && typeof body.alert_overrides === "object") {
+        srv.alert_overrides = sanitizeDemoOverrides(body.alert_overrides);
+      }
       if (typeof body.sort_order === "number" && Number.isFinite(body.sort_order)) srv.sort_order = body.sort_order;
       if (typeof body.manual_used_gb === "number" && Number.isFinite(body.manual_used_gb)) {
         const bytes = Math.round(Math.max(0, body.manual_used_gb) * bytesPerUnit(srv.traffic_unit_base));
@@ -1250,11 +1398,13 @@
       const body = parseBody(init);
       const ttlMin = Math.min(1440, Math.max(5, Number(body.ttl_minutes) || 30));
       const preset = String(body.preset_name || "").trim().slice(0, 64);
+      const presetTags = sanitizeDemoTags(body.preset_tags);
       const key = `qpe_demo_${randomHex(20)}`;
       const item = {
         id: `et_${randomHex(8)}`,
         hint: `${key.slice(0, 12)}...${key.slice(-4)}`,
         preset_name: preset,
+        preset_tags: presetTags,
         created_at: t,
         expires_at: t + ttlMin * 60,
       };
@@ -1265,6 +1415,7 @@
         enroll_key: key,
         hint: item.hint,
         preset_name: item.preset_name,
+        preset_tags: item.preset_tags,
         expires_at: item.expires_at,
       });
     }
@@ -1412,8 +1563,14 @@
         "cpuAlertMinutes",
         "diskAlertPct",
         "swapAlertPct",
+        "inodeAlertPct",
         "tcpInuseAlertThreshold",
         "tcpTwAlertThreshold",
+        "quietHoursEnabled",
+        "quietHoursStart",
+        "quietHoursEnd",
+        "quietHoursTzOffsetMin",
+        "quietHoursAllowCritical",
         "customReportOrigin",
       ];
       copyKeys.forEach((k) => {
@@ -1577,6 +1734,8 @@
           offline_threshold_sec: s.offline_threshold_sec,
           report_interval_sec: s.report_interval_sec,
           notes: s.notes,
+          tags: Array.isArray(s.tags) ? [...s.tags] : [],
+          alert_overrides: s.alert_overrides && typeof s.alert_overrides === "object" ? { ...s.alert_overrides } : {},
         }));
       const n = state.notify;
       return jsonResponse({
@@ -1609,8 +1768,14 @@
           cpuAlertMinutes: n.cpuAlertMinutes,
           diskAlertPct: n.diskAlertPct,
           swapAlertPct: n.swapAlertPct,
+          inodeAlertPct: n.inodeAlertPct,
           tcpInuseAlertThreshold: n.tcpInuseAlertThreshold,
           tcpTwAlertThreshold: n.tcpTwAlertThreshold,
+          quietHoursEnabled: n.quietHoursEnabled,
+          quietHoursStart: n.quietHoursStart,
+          quietHoursEnd: n.quietHoursEnd,
+          quietHoursTzOffsetMin: n.quietHoursTzOffsetMin,
+          quietHoursAllowCritical: n.quietHoursAllowCritical,
           customReportOrigin: n.customReportOrigin,
         },
       });
@@ -1659,6 +1824,10 @@
           if (item.region_code) existing.region_code = String(item.region_code).toUpperCase();
           if (typeof item.region_label === "string") existing.region_label = item.region_label;
           if (typeof item.notes === "string") existing.notes = item.notes;
+          if (Array.isArray(item.tags)) existing.tags = sanitizeDemoTags(item.tags);
+          if (item.alert_overrides && typeof item.alert_overrides === "object") {
+            existing.alert_overrides = sanitizeDemoOverrides(item.alert_overrides);
+          }
           if (typeof item.price_label === "string") existing.price_label = item.price_label;
           if (typeof item.expiry_date === "string") existing.expiry_date = item.expiry_date;
           if (typeof item.monthly_quota_gb === "number") existing.monthly_quota_gb = item.monthly_quota_gb;
@@ -1709,6 +1878,8 @@
             offline_threshold_sec: Number(item.offline_threshold_sec) || 180,
             report_interval_sec: Number(item.report_interval_sec) || 60,
             notes: String(item.notes || ""),
+            tags: sanitizeDemoTags(item.tags),
+            alert_overrides: sanitizeDemoOverrides(item.alert_overrides),
             status: "pending",
             os_info: "待首次上报",
             kernel_info: "",
@@ -1758,11 +1929,15 @@
         return jsonResponse({ ok: false, error: "最多仅支持同时保留 8 个只读令牌" }, 400);
       }
       const rawToken = `qpro_${randomHex(48)}`;
+      const allowedIds = Array.isArray(body.allowed_server_ids)
+        ? [...new Set(body.allowed_server_ids.map((x) => String(x || "").trim()).filter((x) => /^[a-z0-9-]{1,64}$/.test(x)))].slice(0, 64)
+        : [];
       const item = {
         id: randomHex(16),
         label: String(body.label || "iOS Scriptable").trim().slice(0, 40) || "iOS Scriptable",
         hint: `${rawToken.slice(0, 10)}...${rawToken.slice(-4)}`,
         include_notes: Boolean(body.include_notes),
+        allowed_server_ids: allowedIds,
         created_at: t,
       };
       state.roTokens.push(item);

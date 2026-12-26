@@ -74,7 +74,7 @@ let freshRoToken: { token: string; label: string } | null = null;
 let cfUsageCache: CfUsageResponse | null = null;
 const PASSKEY_HINT_STORAGE_KEY = "qp-passkey-bound";
 let serverTimeSec = Math.floor(Date.now() / 1000);
-let workerVersion = "1.5.4";
+let workerVersion = "1.6.0";
 let projectMeta: ProjectMeta = {
   update_check_enabled: true,
   repo: "yfladgit/QuietPulse",
