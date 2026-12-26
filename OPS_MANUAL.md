@@ -1,6 +1,6 @@
 # QuietPulse 部署与运维排障手册（小白 & AI 实施版）
 
-> **适用版本**：QuietPulse Worker `v1.5.3`（D1 Migrations `0001`–`0009`） / Go Agent `v1.5.3`
+> **适用版本**：QuietPulse Worker `v1.5.4`（D1 Migrations `0001`–`0009`） / Go Agent `v1.5.4`
 > **适用对象**：零基础运维小白（按步骤复制执行即可） & 接手本项目的 AI Coding Agent（附机器可执行规范、约束红线与验收断言）  
 > **文档范围**：覆盖从 0 到 1 部署、节点接入/升级/轮换/卸载、日常发版与备份回滚、12 类高频故障排查与速查命令。  
 > **安全声明**：本文档不含任何密码、Token、私钥、真实域名或个人邮箱；首次部署前请先执行 `cp worker/wrangler.example.jsonc worker/wrangler.jsonc` 并按实际环境替换其中的 `<YOUR_DOMAIN>` / `<YOUR_D1_DATABASE_ID>`（`worker/wrangler.jsonc` 已被 `.gitignore` 忽略，切勿提交个人生产配置）。
@@ -75,15 +75,17 @@
 | `worker/src/installer.ts` | 动态生成纯 POSIX `/bin/sh` 安装脚本（systemd/LXC、OpenRC、OpenWrt procd、FreeBSD rc.d、Fail-Closed ELF + SHA-256 校验） |
 | `worker/web/*` | 模块化前端源码（`index.html`、`styles.css`、`types.ts`、`format.ts`、`charts.ts`、`reorder.ts`、`i18n.ts`、`app.ts`、`manifest.webmanifest`、`_headers`） |
 | `worker/scripts/build-web.mjs` | 使用 esbuild 将 `worker/web/*` 构建并复制到 `worker/public/`（含 PWA 图标生成） |
-| `worker/scripts/deploy-lib.mjs` | 零依赖共享部署底座（JSONC 解析、带重试与代理兼容的 Release 拉取、ELF64/SHA-256 原子校验与 6 项线上冒烟检测） |
+| `worker/scripts/deploy-lib.mjs` | 零依赖共享部署底座（JSONC 解析、代理感知与 120s 限幅重试拉取、ELF64/SHA-256 原子校验、多测试套件执行与 6 项线上冒烟检测） |
+| `worker/scripts/check-version.mjs` | 跨模块版本号一致性校验（`pnpm run check:version`，校验 Worker/Web/Agent/官网/Demo 与可选 `CHANGELOG.md`） |
+| `worker/scripts/bump-version.mjs` | 一键跨模块版本号更新脚本（`pnpm run version:bump -- X.Y.Z`） |
 | `worker/scripts/setup.mjs` | 本机交互式首装向导（`pnpm run setup`：自动登录、建库、写配置、设 Secret、迁移、校验发布与线上冒烟） |
 | `worker/scripts/upgrade.mjs` | 一键跨平台版本升级助手（`pnpm run upgrade`：拉取 Tag、远程 D1 迁移、原子校验二进制、全量测试、发布与自动冒烟） |
 | `worker/scripts/predeploy-check.mjs` | `pnpm run deploy` 前置防呆守卫（确保 `database_id` 有效且静态托管模式下 `public/releases/` 资产完整未篡改） |
 | `worker/scripts/smoke-check.mjs` | 独立生产 6 项冒烟验收脚本（`pnpm run smoke`，本机与云端工作流复用） |
 | `worker/public/releases/` | 同源托管的静态 Agent 二进制（Linux/FreeBSD × `amd64`/`arm64` 与 `SHA256SUMS.txt`，已被 `.gitignore` 忽略） |
-| `worker/test/core.test.mjs` | 核心单测与 `node:sqlite` 集成测试（加载全部 9 份迁移 SQL，覆盖 Passkey/只读令牌/SMTP/Webhook/边缘代理/部署守卫/查询计划/i18n/DOM 完整性校验） |
+| `worker/test/*.test.mjs` | 模块化单测与 `node:sqlite` 集成测试套件（共享 `test/helpers/harness.mjs`，自动按序加载全部迁移 SQL，覆盖可靠性、计费上报、鉴权安全、多通道通知、安装器/部署与 UI 完整性校验） |
 | `docs/widgets/quietpulse-scriptable.js` | 官方零依赖 iOS Scriptable 桌面小组件脚本（配合 `qpro_` 只读令牌使用） |
-| `agent/cmd/qp-agent/main.go` | Go Agent 主程序（无 Keep-Alive 短连接、HTTP `Date` 零外联校时、停机信号排空补采、多优选 IP 故障切换与 120–180 点内存缓冲） |
+| `agent/cmd/qp-agent/main.go` | Go Agent 主程序（无 Keep-Alive 短连接、HTTP `Date` 零外联校时、停机信号排空补采、`--version`/`--dry-sample` 本地只读自检、多优选 IP 故障切换与 120–180 点内存缓冲） |
 | `agent/internal/collector/collector.go` | Linux/FreeBSD 只读采集器（sysfs 虚拟网卡过滤、嵌套 cgroup 核数/内存配额、ZFS 同池去重、`CPU Steal %`、OOM Kill、双栈 TCP 与多挂载点磁盘） |
 | `agent/deploy/qp-agent.service` | 参考 systemd 最小权限沙箱服务单元文件 |
 | `.github/workflows/ci.yml` | PR / Push 全栈自动化 CI（Worker/Web `typecheck` + `test`、Linux/FreeBSD Go 交叉编译与 `test -race`、Website 构建） |
@@ -453,7 +455,7 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- \
 
 ### 3.3 已有节点无感原地升级 Agent（不更换 Token，通用一条命令）
 
-升级到 `v1.5.3` 时，先应用 D1 迁移 `0009`，部署 Worker 并完成冒烟验收，再升级 Agent。旧 Worker 会把网卡读取失败时的零值当作真实计数。静态托管时，请确认 `worker/public/releases/` 中的二进制和校验清单来自本次构建或同一版本的 Release。
+升级到 `v1.5.4` 时，先确认 D1 已应用迁移 `0009`，部署 Worker 并完成冒烟验收，再按需升级 Agent（已有 `v1.5.2` / `v1.5.3` Agent 完全兼容；升级至 `v1.5.4` 后可在主机直接执行 `/usr/local/bin/qp-agent --version` 或 `--dry-sample` 进行离线自检）。静态托管时，请确认 `worker/public/releases/` 中的二进制和校验清单来自本次构建或同一版本的 Release。
 
 在已接入的 `amd64` 或 `arm64` 主机执行以下命令。安装器会校验 ELF 与 SHA-256，沿用 `/etc/quietpulse/agent.env` 中的 Token、优选 IP 和挂载点配置。流量累计保存在 D1。
 
@@ -673,7 +675,7 @@ sudo ls -la /etc/quietpulse/agent.env
 - **排查**：点击节点卡片打开详情弹窗，查看右栏 **「网卡」**，或在 D1 查 `detected_nic`：
   - 若看到类似 `eth0,safeline-ce`、`eth0,xxx-br` 等多个网卡名，说明宿主机装了自定义命名的容器/WAF 网桥或 TUN 接口，且 Agent 仍是旧版本 `v1.0`。
 - **修复**：
-  1. 先按 **3.3 节**将主机 Agent 升级到 `v1.5.3`（已内置 Linux sysfs `/bridge`、`/tun_flags` 与 `uevent` 虚拟接口自动排除，覆盖自定义网桥、TUN 与 WireGuard/VXLAN 接口）。
+  1. 先按 **3.3 节**将主机 Agent 升级到 `v1.5.4`（已内置 Linux sysfs `/bridge`、`/tun_flags` 与 `uevent` 虚拟接口自动排除，覆盖自定义网桥、TUN 与 WireGuard/VXLAN 接口；亦可用 `/usr/local/bin/qp-agent --dry-sample` 离线核对采集到的网卡与挂载点）。
   2. 若仍有双物理网卡（如公网 `eth0` + 内网 `eth1`）只想采公网口，在 `/etc/quietpulse/agent.env` 设置 `QP_IFACE=eth0` 并执行 `sudo systemctl restart qp-agent.service`。
   3. 后端检测到 `detected_nic` 变化会自动静默重设基线（不叠加历史流量），最后在面板编辑弹窗 **「高级设置 → 校准已用流量」** 按云商后台对齐一次即可。
 
@@ -704,7 +706,7 @@ sudo ls -la /etc/quietpulse/agent.env
 ### 5.10 详情弹窗里处理器显示「待升级 Agent 获取」或版本为 `v1.0`
 
 - **原因**：该主机运行的是早期 `v1.0` 二进制（只读请求头识别出 `v1.0`，尚未上报 `cpu_model`、`virt_type`、`load_15`）。
-- **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.5.3`，1 分钟内字段全部补齐。
+- **修复**：在该主机执行 **3.3 节**的一键升级命令即可平滑升到 `v1.5.4`，1 分钟内字段全部补齐。
 
 ### 5.11 7 天 / 30 天 / 90 天历史图表异常，或怀疑 Cron 未执行
 

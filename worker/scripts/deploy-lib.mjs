@@ -1,6 +1,6 @@
 /**
  * Shared zero-dependency deployment, verification & smoke-check library for QuietPulse.
- * Used by setup.mjs, upgrade.mjs, predeploy-check.mjs, smoke-check.mjs, and core.test.mjs.
+ * Used by setup.mjs, upgrade.mjs, predeploy-check.mjs, smoke-check.mjs, and test suites.
  */
 
 import { createHash } from "node:crypto";
@@ -8,14 +8,30 @@ import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
+const __deployLibDir = dirname(fileURLToPath(import.meta.url));
+let DEPLOY_PKG_VERSION = "0.0.0";
+try {
+  const pkg = JSON.parse(readFileSync(resolve(__deployLibDir, "..", "package.json"), "utf8"));
+  if (typeof pkg?.version === "string" && pkg.version.trim()) {
+    DEPLOY_PKG_VERSION = pkg.version.trim();
+  }
+} catch {
+  // Keep fallback version when package.json is unavailable
+}
+
+export const DEPLOY_USER_AGENT = `QuietPulse-Deploy/${DEPLOY_PKG_VERSION}`;
 export const DEFAULT_REPO_SLUG = "yfladgit/QuietPulse";
+export const MAX_RELEASE_BINARY_BYTES = 24 * 1024 * 1024;
+export const DEFAULT_BINARY_TIMEOUT_MS = 120_000;
 export const REQUIRED_LINUX_BINARIES = [
   "qp-agent-linux-amd64",
   "qp-agent-linux-arm64",
@@ -164,51 +180,239 @@ export function validateElfBinary(buf, binName) {
   return { ok: true, reason: "" };
 }
 
-function hasProxyEnv() {
+export function hasProxyEnv(env = process.env) {
   return Boolean(
-    process.env.HTTPS_PROXY ||
-      process.env.HTTP_PROXY ||
-      process.env.https_proxy ||
-      process.env.http_proxy
+    env.HTTPS_PROXY || env.HTTP_PROXY || env.https_proxy || env.http_proxy
   );
 }
 
-function fetchViaCurlFallback(url, timeoutSec = 45) {
+export function isNodeEnvProxyActive(env = process.env) {
+  return String(env.NODE_USE_ENV_PROXY || "").trim() === "1";
+}
+
+export function buildChildEnvWithProxy(env = process.env) {
+  const next = { ...env };
+  if (hasProxyEnv(next) && next.NODE_USE_ENV_PROXY === undefined) {
+    next.NODE_USE_ENV_PROXY = "1";
+  }
+  return next;
+}
+
+function normalizeSingleProxyEndpoint(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed || /[\s"'`;&|<>@\\]/.test(trimmed)) return "";
+  const withScheme = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : trimmed.includes("://")
+      ? ""
+      : `http://${trimmed}`;
+  if (!withScheme) return "";
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    if (!parsed.hostname || !parsed.port) return "";
+    if (parsed.username || parsed.password) return "";
+    if (parsed.pathname !== "/" || parsed.search || parsed.hash) return "";
+    const portNum = Number(parsed.port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return "";
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Safely parses Windows WinINET `ProxyServer` registry values:
+ * - "127.0.0.1:10808" -> "http://127.0.0.1:10808"
+ * - "http=127.0.0.1:8080;https=127.0.0.1:8443" -> "http://127.0.0.1:8443"
+ * Rejects malformed entries, embedded credentials, non-HTTP schemes, and shell metacharacters.
+ */
+export function parseWindowsProxyServer(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return "";
+  if (!text.includes("=")) {
+    return normalizeSingleProxyEndpoint(text);
+  }
+  const map = new Map();
+  for (const part of text.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const scheme = part.slice(0, idx).trim().toLowerCase();
+    const addr = part.slice(idx + 1).trim();
+    if (scheme === "https" || scheme === "http") {
+      const normalized = normalizeSingleProxyEndpoint(addr);
+      if (normalized) map.set(scheme, normalized);
+    }
+  }
+  return map.get("https") || map.get("http") || "";
+}
+
+export function detectWindowsSystemProxy({ platform = process.platform, spawnFn = spawnSync } = {}) {
+  if (platform !== "win32") return "";
+  try {
+    const res = spawnFn(
+      "reg.exe",
+      ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"],
+      { encoding: "utf8", timeout: 3000, windowsHide: true }
+    );
+    if (res.error || res.status !== 0 || !res.stdout) return "";
+    const enabled = /^\s*ProxyEnable\s+REG_DWORD\s+0x1\b/im.test(res.stdout);
+    if (!enabled) return "";
+    const match = /^\s*ProxyServer\s+REG_SZ\s+(.+?)\s*$/im.exec(res.stdout);
+    if (!match) return "";
+    return parseWindowsProxyServer(match[1]);
+  } catch {
+    return "";
+  }
+}
+
+export function formatProxyHint({
+  env = process.env,
+  platform = process.platform,
+  systemProxy,
+} = {}) {
+  if (hasProxyEnv(env) && !isNodeEnvProxyActive(env)) {
+    return platform === "win32"
+      ? '提示：检测到代理环境变量但未启用 NODE_USE_ENV_PROXY=1，可在 PowerShell 中执行 `$env:NODE_USE_ENV_PROXY="1"` 让 Node 原生 fetch 走代理。'
+      : "提示：检测到代理环境变量但未启用 NODE_USE_ENV_PROXY=1，可执行 `export NODE_USE_ENV_PROXY=1` 让 Node 原生 fetch 走代理。";
+  }
+  if (!hasProxyEnv(env) && platform === "win32") {
+    const detected =
+      typeof systemProxy === "string"
+        ? parseWindowsProxyServer(systemProxy)
+        : detectWindowsSystemProxy({ platform });
+    if (detected) {
+      return (
+        `提示：检测到 Windows 系统代理 (${detected}) 但当前终端未设置代理环境变量。` +
+        `请先在 PowerShell 执行：\n` +
+        `  $env:HTTP_PROXY="${detected}"; $env:HTTPS_PROXY="${detected}"; $env:NODE_USE_ENV_PROXY="1"`
+      );
+    }
+  }
+  return "";
+}
+
+export function fetchViaCurlFallback(
+  url,
+  timeoutSec = Math.ceil(DEFAULT_BINARY_TIMEOUT_MS / 1000),
+  { maxBytes = MAX_RELEASE_BINARY_BYTES, spawnFn = spawnSync } = {}
+) {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(String(url || ""));
+  } catch {
+    return null;
+  }
+  if (parsedUrl.protocol !== "https:") {
+    return null;
+  }
+  const safeTimeout = Math.max(5, Math.min(600, Math.ceil(Number(timeoutSec) || 120)));
+  const safeMaxBytes = Math.max(1024, Math.min(64 * 1024 * 1024, Number(maxBytes) || MAX_RELEASE_BINARY_BYTES));
   const curlBin = process.platform === "win32" ? "curl.exe" : "curl";
-  const res = spawnSync(
+  const res = spawnFn(
     curlBin,
     [
       "-fsSL",
+      "--connect-timeout",
+      "15",
       "--retry",
-      "4",
+      "3",
       "--retry-delay",
       "2",
       "--retry-all-errors",
       "--max-time",
-      String(timeoutSec),
-      url,
+      String(safeTimeout),
+      "--max-filesize",
+      String(safeMaxBytes),
+      "--",
+      parsedUrl.href,
     ],
-    { encoding: null, maxBuffer: 24 * 1024 * 1024 }
+    { encoding: null, maxBuffer: safeMaxBytes + 1024 * 1024, windowsHide: true }
   );
   if (res.error || res.status !== 0 || !res.stdout || res.stdout.length === 0) {
     return null;
   }
-  return Buffer.from(res.stdout);
+  const buf = Buffer.from(res.stdout);
+  if (buf.length > safeMaxBytes) {
+    return null;
+  }
+  return buf;
+}
+
+async function readBoundedResponseBuffer(resp, maxBytes, label) {
+  const cl = Number(resp.headers?.get?.("content-length") || 0);
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    try {
+      await resp.body?.cancel();
+    } catch {
+      // ignore
+    }
+    throw new Error(`响应体超过大小上限 (${cl} > ${maxBytes} B): ${label}`);
+  }
+  if (resp.body && typeof resp.body.getReader === "function") {
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel();
+            throw new Error(`响应体超过大小上限 (>${maxBytes} B): ${label}`);
+          }
+          chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        }
+      }
+      return Buffer.concat(chunks, total);
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  const buf = Buffer.from(await resp.arrayBuffer());
+  if (buf.length > maxBytes) {
+    throw new Error(`响应体超过大小上限 (${buf.length} > ${maxBytes} B): ${label}`);
+  }
+  return buf;
 }
 
 export async function fetchBufferWithRetry(
   url,
-  { retries = 4, timeoutMs = 45000, label = url, fetchFn = fetch } = {}
+  {
+    retries = 4,
+    timeoutMs = 45000,
+    maxBytes = MAX_RELEASE_BINARY_BYTES,
+    label = url,
+    fetchFn = fetch,
+    curlFallbackFn = fetchViaCurlFallback,
+    env = process.env,
+    platform = process.platform,
+    systemProxy,
+  } = {}
 ) {
+  const timeoutSec = Math.ceil(timeoutMs / 1000);
+  const proxyEnvWithoutNodeFlag = hasProxyEnv(env) && !isNodeEnvProxyActive(env);
+  let triedCurlEarly = false;
+
+  // When HTTP(S)_PROXY is configured without NODE_USE_ENV_PROXY=1, Node's built-in fetch ignores it.
+  // Prefer curl immediately so we don't waste a full direct-connection timeout before falling back.
+  if (fetchFn === fetch && proxyEnvWithoutNodeFlag && typeof curlFallbackFn === "function") {
+    triedCurlEarly = true;
+    const curlBuf = curlFallbackFn(url, timeoutSec, { maxBytes });
+    if (curlBuf) return curlBuf;
+  }
+
   let lastErr = null;
   for (let attempt = 1; attempt <= retries; attempt++) {
     try {
       const resp = await fetchFn(url, {
-        headers: { "User-Agent": "QuietPulse-Deploy/1.5.3" },
+        headers: { "User-Agent": DEPLOY_USER_AGENT },
         signal: AbortSignal.timeout(timeoutMs),
       });
       if (resp.ok) {
-        return Buffer.from(await resp.arrayBuffer());
+        return await readBoundedResponseBuffer(resp, maxBytes, label);
       }
       if (resp.status >= 400 && resp.status < 500 && resp.status !== 429) {
         throw new Error(`HTTP ${resp.status} (${label})`);
@@ -216,12 +420,21 @@ export async function fetchBufferWithRetry(
       lastErr = new Error(`HTTP ${resp.status} (${label})`);
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
-      // On first network failure under proxy env, try curl (which honors system/env proxies)
-      if (attempt === 1 && hasProxyEnv() && fetchFn === fetch) {
-        const curlBuf = fetchViaCurlFallback(url, Math.ceil(timeoutMs / 1000));
+      if (
+        attempt === 1 &&
+        !triedCurlEarly &&
+        hasProxyEnv(env) &&
+        fetchFn === fetch &&
+        typeof curlFallbackFn === "function"
+      ) {
+        triedCurlEarly = true;
+        const curlBuf = curlFallbackFn(url, timeoutSec, { maxBytes });
         if (curlBuf) return curlBuf;
       }
       if (/^HTTP 4\d\d\b/.test(lastErr.message) && !/^HTTP 429\b/.test(lastErr.message)) {
+        throw lastErr;
+      }
+      if (lastErr.message.includes("响应体超过大小上限")) {
         throw lastErr;
       }
     }
@@ -234,11 +447,16 @@ export async function fetchBufferWithRetry(
   }
 
   // Final curl fallback when native fetch fails (e.g. TLS reset on CDN)
-  if (fetchFn === fetch) {
-    const curlBuf = fetchViaCurlFallback(url, Math.ceil(timeoutMs / 1000));
+  if (fetchFn === fetch && !triedCurlEarly && typeof curlFallbackFn === "function") {
+    const curlBuf = curlFallbackFn(url, timeoutSec, { maxBytes });
     if (curlBuf) return curlBuf;
   }
-  throw lastErr || new Error(`拉取失败: ${label}`);
+  const baseErr = lastErr || new Error(`拉取失败: ${label}`);
+  const hint = formatProxyHint({ env, platform, systemProxy });
+  if (hint) {
+    throw new Error(`${baseErr.message}\n${hint}`);
+  }
+  throw baseErr;
 }
 
 function writeFileAtomic(destPath, content) {
@@ -262,6 +480,8 @@ export async function downloadAndVerifyBinaries({
   repoSlug = DEFAULT_REPO_SLUG,
   dryRun = false,
   fetchFn = fetch,
+  integrityRetries = 2,
+  binaryTimeoutMs = DEFAULT_BINARY_TIMEOUT_MS,
 }) {
   const baseUrl = tag
     ? `https://github.com/${repoSlug}/releases/download/${tag}`
@@ -278,7 +498,8 @@ export async function downloadAndVerifyBinaries({
 
   const sumsBuf = await fetchBufferWithRetry(`${baseUrl}/SHA256SUMS.txt`, {
     label: "SHA256SUMS.txt",
-    timeoutMs: 25000,
+    timeoutMs: 30000,
+    maxBytes: 256 * 1024,
     fetchFn,
   });
   // Normalize to LF-only UTF-8 without BOM
@@ -292,6 +513,7 @@ export async function downloadAndVerifyBinaries({
   }
 
   let verifiedCount = 0;
+  const maxIntegrityAttempts = Math.max(1, 1 + Math.max(0, Number(integrityRetries) || 0));
 
   const ensureBinary = async (binName, optional) => {
     const expectedHash = sumsMap.get(binName);
@@ -315,34 +537,50 @@ export async function downloadAndVerifyBinaries({
       }
     }
 
-    let buf;
-    try {
-      buf = await fetchBufferWithRetry(`${baseUrl}/${binName}`, {
-        label: binName,
-        retries: 4,
-        fetchFn,
-      });
-    } catch (err) {
-      if (optional && /HTTP 404\b/.test(String(err))) {
-        rmSync(destPath, { force: true });
-        console.log(`  - 跳过可选平台 ${binName}（当前 Release 未提供）`);
-        return;
+    let lastIntegrityErr = null;
+    for (let attempt = 1; attempt <= maxIntegrityAttempts; attempt++) {
+      let buf;
+      try {
+        buf = await fetchBufferWithRetry(`${baseUrl}/${binName}`, {
+          label: binName,
+          retries: 4,
+          timeoutMs: binaryTimeoutMs,
+          maxBytes: MAX_RELEASE_BINARY_BYTES,
+          fetchFn,
+        });
+      } catch (err) {
+        if (optional && /HTTP 404\b/.test(String(err))) {
+          rmSync(destPath, { force: true });
+          console.log(`  - 跳过可选平台 ${binName}（当前 Release 未提供）`);
+          return;
+        }
+        throw err;
       }
-      throw err;
+
+      const elfCheck = validateElfBinary(buf, binName);
+      if (!elfCheck.ok) {
+        lastIntegrityErr = new Error(elfCheck.reason);
+      } else {
+        const actualHash = createHash("sha256").update(buf).digest("hex").toLowerCase();
+        if (actualHash === expectedHash) {
+          writeFileAtomic(destPath, buf);
+          verifiedCount++;
+          console.log(`  ✓ ${binName} (${buf.length} B · ${actualHash.slice(0, 12)}...)`);
+          return;
+        }
+        lastIntegrityErr = new Error(
+          `${binName} SHA-256 校验不匹配 (expected ${expectedHash}, got ${actualHash})`
+        );
+      }
+
+      if (attempt < maxIntegrityAttempts) {
+        console.log(
+          `  ↻ ${binName} 完整性校验失败（第 ${attempt}/${maxIntegrityAttempts} 次），正在重新拉取...`
+        );
+      }
     }
 
-    const elfCheck = validateElfBinary(buf, binName);
-    if (!elfCheck.ok) throw new Error(elfCheck.reason);
-
-    const actualHash = createHash("sha256").update(buf).digest("hex").toLowerCase();
-    if (actualHash !== expectedHash) {
-      throw new Error(
-        `${binName} SHA-256 校验不匹配 (expected ${expectedHash}, got ${actualHash})`
-      );
-    }
-    writeFileAtomic(destPath, buf);
-    verifiedCount++;
-    console.log(`  ✓ ${binName} (${buf.length} B · ${actualHash.slice(0, 12)}...)`);
+    throw lastIntegrityErr || new Error(`${binName} 完整性校验失败`);
   };
 
   for (const binName of REQUIRED_LINUX_BINARIES) {
@@ -454,6 +692,7 @@ export function runWranglerSync(workerRoot, wranglerArgs, { dryRun = false, inpu
   console.log(`\n[QuietPulse] $ ${display}`);
   const res = spawnSync(cmd, args, {
     cwd: workerRoot,
+    env: buildChildEnvWithProxy(process.env),
     input,
     encoding: capture ? "utf8" : undefined,
     stdio: capture ? ["pipe", "pipe", "pipe"] : input !== undefined ? ["pipe", "inherit", "inherit"] : "inherit",
@@ -461,7 +700,9 @@ export function runWranglerSync(workerRoot, wranglerArgs, { dryRun = false, inpu
   });
   if (res.status !== 0) {
     const errMsg = capture && res.stderr ? `\n${res.stderr.trim()}` : "";
-    throw new Error(`命令执行失败 (exit ${res.status ?? 1}): ${display}${errMsg}`);
+    const hint = formatProxyHint();
+    const hintBlock = hint ? `\n${hint}` : "";
+    throw new Error(`命令执行失败 (exit ${res.status ?? 1}): ${display}${errMsg}${hintBlock}`);
   }
   return res;
 }
@@ -476,10 +717,41 @@ export function runNodeScriptSync(workerRoot, scriptRelPath, scriptArgs = [], { 
   console.log(`\n[QuietPulse] $ ${display}`);
   const res = spawnSync(process.execPath, [scriptPath, ...scriptArgs], {
     cwd: workerRoot,
+    env: buildChildEnvWithProxy(process.env),
     stdio: "inherit",
   });
   if (res.status !== 0) {
     throw new Error(`命令执行失败 (exit ${res.status ?? 1}): ${display}`);
+  }
+}
+
+export function listWorkerTestFiles(workerRoot) {
+  const testDir = resolve(workerRoot, "test");
+  if (!existsSync(testDir)) return [];
+  return readdirSync(testDir)
+    .filter((name) => name.endsWith(".test.mjs"))
+    .sort()
+    .map((name) => `test/${name}`);
+}
+
+export function runWorkerTestsSync(workerRoot, { dryRun = false } = {}) {
+  const testFiles = listWorkerTestFiles(workerRoot);
+  if (testFiles.length === 0) {
+    throw new Error(`未在 ${resolve(workerRoot, "test")} 目录下找到任何 *.test.mjs 测试文件`);
+  }
+  const display = `node --test ${testFiles.join(" ")}`;
+  if (dryRun) {
+    console.log(`[dry-run] (${workerRoot}) $ ${display}`);
+    return;
+  }
+  console.log(`\n[QuietPulse] $ ${display}`);
+  const res = spawnSync(process.execPath, ["--test", ...testFiles], {
+    cwd: workerRoot,
+    env: buildChildEnvWithProxy(process.env),
+    stdio: "inherit",
+  });
+  if (res.status !== 0) {
+    throw new Error(`测试执行失败 (exit ${res.status ?? 1}): ${display}`);
   }
 }
 
@@ -513,6 +785,10 @@ export async function runProductionSmokeCheck({
         if (attempt < 3) await new Promise((r) => setTimeout(r, 600 * attempt));
       }
     }
+    const hint = fetchFn === fetch ? formatProxyHint() : "";
+    if (hint && lastErr instanceof Error) {
+      throw new Error(`${lastErr.message}\n${hint}`);
+    }
     throw lastErr;
   };
 
@@ -525,6 +801,9 @@ export async function runProductionSmokeCheck({
   };
 
   console.log(`\n[QuietPulse Smoke] 正在验收生产站点 ${displayBase} ...`);
+  if (fetchFn === fetch && hasProxyEnv() && !isNodeEnvProxyActive()) {
+    console.log(`  [提示] ${formatProxyHint()}`);
+  }
 
   // 1. GET / security headers
   {

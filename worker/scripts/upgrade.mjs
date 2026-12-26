@@ -26,6 +26,7 @@ import {
   parseSha256Sums,
   runNodeScriptSync,
   runProductionSmokeCheck,
+  runWorkerTestsSync,
   runWranglerSync,
 } from "./deploy-lib.mjs";
 
@@ -123,12 +124,41 @@ async function main() {
   runWranglerSync(workerRoot, ["d1", "migrations", "apply", meta.dbName, "--remote"], { dryRun });
 
   if (!skipBinaries && !meta.releaseBase && !meta.edgeProxy) {
-    await downloadAndVerifyBinaries({
-      workerRoot,
-      tag: targetTag,
-      repoSlug: meta.repoSlug,
-      dryRun,
-    });
+    let downloadTag = targetTag;
+    let inferredFromPkg = false;
+    if (!downloadTag && !explicitTag) {
+      try {
+        const pkg = JSON.parse(readFileSync(resolve(workerRoot, "package.json"), "utf8"));
+        if (typeof pkg?.version === "string" && /^\d+\.\d+\.\d+/.test(pkg.version.trim())) {
+          downloadTag = `v${pkg.version.trim()}`;
+          inferredFromPkg = true;
+        }
+      } catch {
+        // Fall back to latest release
+      }
+    }
+    try {
+      await downloadAndVerifyBinaries({
+        workerRoot,
+        tag: downloadTag,
+        repoSlug: meta.repoSlug,
+        dryRun,
+      });
+    } catch (err) {
+      if (inferredFromPkg && /HTTP 404\b/.test(String(err))) {
+        console.warn(
+          `[QuietPulse Upgrade] 标签 ${downloadTag} 尚未在 GitHub Releases 发布，回退至 latest Release...`
+        );
+        await downloadAndVerifyBinaries({
+          workerRoot,
+          tag: "",
+          repoSlug: meta.repoSlug,
+          dryRun,
+        });
+      } else {
+        throw err;
+      }
+    }
   } else if (meta.edgeProxy) {
     console.log("[QuietPulse Upgrade] 已启用边缘按需缓存代理，跳过本地 21MB 二进制下载。");
   }
@@ -139,7 +169,7 @@ async function main() {
   runNodeScriptSync(workerRoot, "node_modules/typescript/bin/tsc", ["-p", "web/tsconfig.json", "--noEmit"], {
     dryRun,
   });
-  runNodeScriptSync(workerRoot, "test/core.test.mjs", [], { dryRun });
+  runWorkerTestsSync(workerRoot, { dryRun });
   if (!dryRun) {
     runNodeScriptSync(workerRoot, "scripts/predeploy-check.mjs");
   }

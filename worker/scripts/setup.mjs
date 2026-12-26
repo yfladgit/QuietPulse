@@ -28,6 +28,7 @@ import {
   isPlaceholderDatabaseId,
   runNodeScriptSync,
   runProductionSmokeCheck,
+  runWorkerTestsSync,
   runWranglerSync,
 } from "./deploy-lib.mjs";
 
@@ -254,7 +255,7 @@ async function main() {
   runNodeScriptSync(workerRoot, "node_modules/typescript/bin/tsc", ["-p", "web/tsconfig.json", "--noEmit"], {
     dryRun,
   });
-  runNodeScriptSync(workerRoot, "test/core.test.mjs", [], { dryRun });
+  runWorkerTestsSync(workerRoot, { dryRun });
   if (!dryRun) {
     runNodeScriptSync(workerRoot, "scripts/predeploy-check.mjs");
   }

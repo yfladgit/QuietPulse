@@ -1,6 +1,6 @@
 # 图解从 0 到 1 免费部署指南
 
-> **适用版本**：QuietPulse Worker `v1.5.3`（D1 Migrations `0001`–`0009`） / Go Agent `v1.5.3`
+> **适用版本**：QuietPulse Worker `v1.5.4`（D1 Migrations `0001`–`0009`） / Go Agent `v1.5.4`
 
 ## 先搞懂一件事：为什么不能直接把 GitHub 源码上传到 Cloudflare？
 
@@ -134,7 +134,7 @@ Worker 首次部署后，也可直接在 Cloudflare Dashboard → **Workers & Pa
 
 ### 6. 发布上线与 6 项强制验收
 
-已有环境升级到 `v1.5.3` 时，请先确认 D1 已应用 `0009`，再部署 Worker。完成下方验收后，先选一台节点升级 Agent，确认面板显示新版本和正常心跳，再升级其余节点。
+已有环境升级到 `v1.5.4` 时，请先确认 D1 已应用 `0009`，再部署 Worker。完成下方验收后，先选一台节点升级 Agent，确认面板显示新版本和正常心跳，再升级其余节点。
 
 继续在 `worker/` 目录通过 `pnpm run deploy`（自动执行 `build:web` 打包前端）发布：
 

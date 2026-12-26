@@ -46,8 +46,8 @@ go test -v ./...
 
 ## Pull Request Checklist
 
-- [ ] Worker and Web UI pass `pnpm run typecheck`, `pnpm run build:web`, and `pnpm test`.
-- [ ] Any Go agent changes pass `go vet ./...` (including `GOOS=linux`) and `go test -v ./...`.
-- [ ] Any D1 schema change includes an additive migration under `worker/migrations/` and matching `core.test.mjs` coverage.
+- [ ] Worker and Web UI pass `pnpm run check:version`, `pnpm run typecheck`, `pnpm run build:web`, and `pnpm test`.
+- [ ] Any Go agent changes pass `go vet ./...` (including `GOOS=linux` and `GOOS=freebsd`) and `go test -race -v ./...`.
+- [ ] Any D1 schema change includes an additive migration under `worker/migrations/` and matching coverage under `worker/test/*.test.mjs`.
 - [ ] No personal domains, emails, D1 `database_id`, tokens, or secrets are committed (`worker/wrangler.jsonc` is gitignored).
 - [ ] Web UI preserves strict `script-src 'self'` CSP (no inline `<script>` tags) and uses `esc()` for dynamic HTML interpolation.

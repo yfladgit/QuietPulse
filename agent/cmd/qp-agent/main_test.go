@@ -344,3 +344,48 @@ func TestClockCalibratorAndRingReanchor(t *testing.T) {
 			ring[0].Ts, ring[1].Ts, ring[2].Ts, baseUTC.Unix(), baseUTC.Unix()+60, baseUTC.Unix()+120)
 	}
 }
+
+func TestFormatVersionLineAndDrySampleJSON(t *testing.T) {
+	if got := formatVersionLine("1.5.4", "linux", "amd64"); got != "qp-agent v1.5.4 (linux/amd64)" {
+		t.Errorf("formatVersionLine = %q, want %q", got, "qp-agent v1.5.4 (linux/amd64)")
+	}
+	if got := formatVersionLine("v1.5.4", "freebsd", "arm64"); got != "qp-agent v1.5.4 (freebsd/arm64)" {
+		t.Errorf("formatVersionLine with v prefix = %q, want %q", got, "qp-agent v1.5.4 (freebsd/arm64)")
+	}
+
+	meta := collector.HostMeta{
+		OSInfo:     "Debian GNU/Linux 12",
+		KernelInfo: "6.1.0",
+		Arch:       "amd64",
+		CPUCores:   4,
+		CPUModel:   "AMD EPYC",
+		VirtType:   "kvm",
+	}
+	sample := collector.SamplePoint{
+		Ts:               1766700000,
+		BootID:           "boot-1",
+		UptimeSec:        3600,
+		NIC:              "eth0",
+		NICCountersValid: true,
+		RxTotalBytes:     1024,
+		TxTotalBytes:     2048,
+	}
+	raw, err := buildDrySampleJSON(meta, 2, sample, "v1.5.4")
+	if err != nil {
+		t.Fatalf("buildDrySampleJSON failed: %v", err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "token") || strings.Contains(text, "secret") {
+		t.Errorf("dry-sample JSON must not contain credential keys: %s", text)
+	}
+	var decoded drySampleOutput
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("dry-sample output is not valid JSON: %v", err)
+	}
+	if decoded.AgentVersion != "1.5.4" || decoded.CPUCores != 2 || decoded.OSInfo != "Debian GNU/Linux 12" {
+		t.Errorf("unexpected dry-sample metadata: %#v", decoded)
+	}
+	if decoded.Sample.NIC != "eth0" || decoded.Sample.RxTotalBytes != 1024 || !decoded.Sample.NICCountersValid {
+		t.Errorf("unexpected dry-sample point: %#v", decoded.Sample)
+	}
+}

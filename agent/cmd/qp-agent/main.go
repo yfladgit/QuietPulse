@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -23,7 +24,36 @@ import (
 	"quietpulse/agent/internal/collector"
 )
 
-var agentVersion = "1.5.3"
+var agentVersion = "1.5.4"
+
+type drySampleOutput struct {
+	AgentVersion string                `json:"agent_version"`
+	OSInfo       string                `json:"os_info,omitempty"`
+	KernelInfo   string                `json:"kernel_info,omitempty"`
+	Arch         string                `json:"arch,omitempty"`
+	CPUCores     int                   `json:"cpu_cores,omitempty"`
+	CPUModel     string                `json:"cpu_model,omitempty"`
+	VirtType     string                `json:"virt_type,omitempty"`
+	Sample       collector.SamplePoint `json:"sample"`
+}
+
+func formatVersionLine(ver, goos, goarch string) string {
+	return fmt.Sprintf("qp-agent v%s (%s/%s)", strings.TrimPrefix(strings.TrimSpace(ver), "v"), goos, goarch)
+}
+
+func buildDrySampleJSON(meta collector.HostMeta, effectiveCores int, sample collector.SamplePoint, ver string) ([]byte, error) {
+	out := drySampleOutput{
+		AgentVersion: strings.TrimPrefix(strings.TrimSpace(ver), "v"),
+		OSInfo:       meta.OSInfo,
+		KernelInfo:   meta.KernelInfo,
+		Arch:         meta.Arch,
+		CPUCores:     effectiveCores,
+		CPUModel:     meta.CPUModel,
+		VirtType:     meta.VirtType,
+		Sample:       sample,
+	}
+	return json.MarshalIndent(out, "", "  ")
+}
 
 type reportPayload struct {
 	OSInfo       string                  `json:"os_info,omitempty"`
@@ -424,6 +454,8 @@ func buildShortConnClient(resolveIPRaw, ipFamilyRaw string) *http.Client {
 
 func main() {
 	var (
+		showVersion    = flag.Bool("version", false, "Print agent version and platform, then exit")
+		drySample      = flag.Bool("dry-sample", false, "Collect one read-only local sample, print JSON to stdout without network I/O, and exit")
 		endpoint       = flag.String("endpoint", envOrDefault("QP_ENDPOINT", ""), "QuietPulse Worker report URL (e.g. https://pulse.example.com/api/v1/report)")
 		token          = flag.String("token", envOrDefault("QP_TOKEN", ""), "Per-server isolated Bearer token")
 		intervalStr    = flag.String("interval", envOrDefault("QP_INTERVAL", "60s"), "Sampling & reporting interval (min 30s)")
@@ -440,6 +472,24 @@ func main() {
 	)
 	flag.Parse()
 	_ = noPing // QuietPulse never includes active ping probing by architectural redline
+
+	if *showVersion {
+		fmt.Println(formatVersionLine(agentVersion, runtime.GOOS, runtime.GOARCH))
+		return
+	}
+
+	if *drySample {
+		meta := collector.ReadHostMeta()
+		col := collector.NewWithConfig(*diskPath, *iface, *cgroupCPU, *cgroupScope)
+		pt := col.Collect()
+		pt.Ts = time.Now().Unix()
+		out, err := buildDrySampleJSON(meta, col.EffectiveCPUCores(meta.CPUCores), pt, agentVersion)
+		if err != nil {
+			log.Fatalf("[qp-agent] dry-sample failed: %v", err)
+		}
+		fmt.Println(string(out))
+		return
+	}
 
 	if strings.TrimSpace(*endpoint) == "" || strings.TrimSpace(*token) == "" {
 		log.Fatal("[qp-agent] --endpoint (QP_ENDPOINT) and --token (QP_TOKEN) are required")

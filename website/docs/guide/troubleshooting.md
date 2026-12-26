@@ -28,7 +28,7 @@ sudo ls -la /etc/quietpulse/agent.env
 
 ### ⑤ 月流量统计翻倍或异常暴涨
 在节点详情弹窗查看 **「网卡」**：
-1. 若运行旧版 Agent 混入了自定义网桥/WAF/WireGuard 接口，执行 `--upgrade-only` 升至 `v1.5.3` 自动通过 Linux sysfs 排除。
+1. 若运行旧版 Agent 混入了自定义网桥/WAF/WireGuard 接口，执行 `--upgrade-only` 升至 `v1.5.4` 自动通过 Linux sysfs 排除（也可用 `/usr/local/bin/qp-agent --dry-sample` 离线核对选中的网卡）。
 2. 若主机有双物理网卡只想采公网口，在 `/etc/quietpulse/agent.env` 设置 `QP_IFACE=eth0` 后重启，并在面板编辑弹窗 **「高级设置 → 校准已用流量」** 对齐一次。
 
 ### ⑥ 修改重置日或校准已用流量后数值异常
