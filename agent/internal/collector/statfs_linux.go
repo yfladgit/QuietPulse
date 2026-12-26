@@ -7,11 +7,13 @@ import (
 	"syscall"
 )
 
-func readSingleMountStat(mountPath string) (usedBytes uint64, totalBytes uint64, devID uint64, hasDev bool, ok bool) {
+func readSingleMountStat(mountPath string) (mountStatInfo, bool) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(mountPath, &st); err != nil {
-		return 0, 0, 0, false, false
+		return mountStatInfo{}, false
 	}
+	var devID uint64
+	hasDev := false
 	if info, err := os.Stat(mountPath); err == nil {
 		if raw, okStat := info.Sys().(*syscall.Stat_t); okStat {
 			devID = uint64(raw.Dev)
@@ -26,9 +28,22 @@ func readSingleMountStat(mountPath string) (usedBytes uint64, totalBytes uint64,
 		int64(st.Bsize),
 	)
 	if total == 0 {
-		return 0, 0, 0, false, false
+		return mountStatInfo{}, false
 	}
-	return used, total, devID, hasDev, true
+	// Linux ST_RDONLY = 0x1 on Statfs_t.Flags (zero extra syscalls)
+	return mountStatInfo{
+		usedBytes:  used,
+		totalBytes: total,
+		devID:      devID,
+		hasDev:     hasDev,
+		files:      uint64(st.Files),
+		ffree:      uint64(st.Ffree),
+		readOnly:   (uint64(st.Flags) & 0x1) != 0,
+	}, true
+}
+
+func readOSTemperatureFallback() *float64 {
+	return nil
 }
 
 func readOSHostMetaFallback() (osPretty, kernelRel, cpuModel, virtType string) {

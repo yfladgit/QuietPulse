@@ -4,17 +4,20 @@ package collector
 
 import (
 	"encoding/binary"
+	"math"
 	"os"
 	"strings"
 	"syscall"
 	"time"
 )
 
-func readSingleMountStat(mountPath string) (usedBytes uint64, totalBytes uint64, devID uint64, hasDev bool, ok bool) {
+func readSingleMountStat(mountPath string) (mountStatInfo, bool) {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(mountPath, &st); err != nil {
-		return 0, 0, 0, false, false
+		return mountStatInfo{}, false
 	}
+	var devID uint64
+	hasDev := false
 	if info, err := os.Stat(mountPath); err == nil {
 		if raw, okStat := info.Sys().(*syscall.Stat_t); okStat {
 			devID = uint64(raw.Dev)
@@ -25,6 +28,10 @@ func readSingleMountStat(mountPath string) (usedBytes uint64, totalBytes uint64,
 	if st.Bavail > 0 {
 		bavail = uint64(st.Bavail)
 	}
+	ffree := uint64(0)
+	if st.Ffree > 0 {
+		ffree = uint64(st.Ffree)
+	}
 	// On FreeBSD Statfs_t, Bsize is the filesystem fragment block size (fundamental block size)
 	used, total := computeDiskUsageFromStatfs(
 		uint64(st.Blocks),
@@ -34,9 +41,32 @@ func readSingleMountStat(mountPath string) (usedBytes uint64, totalBytes uint64,
 		int64(st.Bsize),
 	)
 	if total == 0 {
-		return 0, 0, 0, false, false
+		return mountStatInfo{}, false
 	}
-	return used, total, devID, hasDev, true
+	// FreeBSD MNT_RDONLY = 0x1 on Statfs_t.Flags
+	return mountStatInfo{
+		usedBytes:  used,
+		totalBytes: total,
+		devID:      devID,
+		hasDev:     hasDev,
+		files:      uint64(st.Files),
+		ffree:      ffree,
+		readOnly:   (uint64(st.Flags) & 0x1) != 0,
+	}, true
+}
+
+func readOSTemperatureFallback() *float64 {
+	// FreeBSD coretemp/amdtemp exposes CPU temperature in decikelvin (e.g. 3182 = 45.1°C)
+	dk, ok := sysctlUint64("dev.cpu.0.temperature")
+	if !ok || dk == 0 {
+		return nil
+	}
+	c := (float64(dk) - 2731.0) / 10.0
+	if c < -20.0 || c > 125.0 {
+		return nil
+	}
+	c = math.Round(c*10) / 10
+	return &c
 }
 
 func sysctlUint64(name string) (uint64, bool) {

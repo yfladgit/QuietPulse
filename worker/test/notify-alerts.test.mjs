@@ -2319,3 +2319,215 @@ test("v1.6.0 M1: Node tags, Quick Enroll preset_tags, per-node alert_overrides, 
   assert.equal(set2.notify.quietHoursAllowCritical, false);
   assert.equal(set2.notify.inodeAlertPct, 90);
 });
+
+test("v1.6.0 M2: cpu_iowait_pct, Inode (bit 32), Read-Only FS (bit 64 critical breakthrough), temp_c & v1.5.x compat", async () => {
+  const db = createTestD1();
+  const env = { DB: db, ALERT_EMAIL_PROVIDER: "console" };
+
+  // Enable resource alerts + always-on Quiet Hours (00:00..23:59) with allowCritical=true
+  await api.handlePutSettings(
+    new Request("https://pulse.example.com/api/v1/settings", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: true,
+        provider: "console",
+        resourceAlertsEnabled: true,
+        inodeAlertPct: 90,
+        quietHoursEnabled: true,
+        quietHoursStart: "00:00",
+        quietHoursEnd: "23:59",
+        quietHoursTzOffsetMin: 480,
+        quietHoursAllowCritical: true,
+      }),
+    }),
+    env
+  );
+
+  const cr = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({ name: "NAS-Storage-01" }),
+      }),
+      env
+    )
+  ).json();
+
+  const GB = 1024 ** 3;
+  const t0 = Math.floor(Date.now() / 1000) - 240;
+
+  // 1. v1.5.x legacy payload (omits iowait/inode/ro_mounts/temp_c) works seamlessly
+  const legacyResp = await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cr.token}` },
+      body: JSON.stringify({
+        samples: [
+          {
+            ts: t0,
+            boot_id: "b-m2-1",
+            uptime_sec: 100,
+            cpu_pct: 12,
+            load_1: 0.4,
+            mem_used_bytes: 200,
+            mem_total_bytes: 1000,
+            disk_used_bytes: 20 * GB,
+            disk_total_bytes: 100 * GB,
+            rx_total_bytes: 1000,
+            tx_total_bytes: 1000,
+            nic: "eth0",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  assert.equal(legacyResp.status, 200);
+  let ov = await (await api.handleOverview(env)).json();
+  let srv = ov.servers.find((s) => s.id === cr.id);
+  assert.equal(srv.cpu_iowait_pct, 0);
+  assert.equal(srv.disk_inode_pct, 0);
+  assert.deepEqual(srv.disk_ro_mounts, []);
+  assert.equal(srv.temp_c, null);
+
+  // 2. v1.6.0 telemetry: iowait=18.5%, inode=92.4% (warn -> suppressed by Quiet Hours),
+  //    disk_ro_mounts=["/data"] (critical -> breaks through Quiet Hours!), temp_c=52.6
+  await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cr.token}` },
+      body: JSON.stringify({
+        samples: [
+          {
+            ts: t0 + 60,
+            boot_id: "b-m2-1",
+            uptime_sec: 160,
+            cpu_pct: 25,
+            cpu_iowait_pct: 18.5,
+            load_1: 1.2,
+            mem_used_bytes: 300,
+            mem_total_bytes: 1000,
+            disk_used_bytes: 30 * GB,
+            disk_total_bytes: 100 * GB,
+            disk_inode_pct: 92.4,
+            disk_ro_mounts: ["/data"],
+            disk_mounts: [
+              { path: "/", used_bytes: 10 * GB, total_bytes: 50 * GB, inode_pct: 15.0 },
+              { path: "/data", used_bytes: 20 * GB, total_bytes: 50 * GB, inode_pct: 92.4, read_only: true },
+            ],
+            temp_c: 52.6,
+            rx_total_bytes: 2000,
+            tx_total_bytes: 2000,
+            nic: "eth0",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+
+  ov = await (await api.handleOverview(env)).json();
+  srv = ov.servers.find((s) => s.id === cr.id);
+  assert.equal(srv.cpu_iowait_pct, 18.5);
+  assert.equal(srv.disk_inode_pct, 92.4);
+  assert.deepEqual(srv.disk_ro_mounts, ["/data"]);
+  assert.equal(srv.temp_c, 52.6);
+  assert.equal((srv.resource_alert_mask & 32) !== 0, true, "bit 32 (Inode) must be set");
+  assert.equal((srv.resource_alert_mask & 64) !== 0, true, "bit 64 (ROFS) must be set");
+  assert.equal(srv.disk_mounts[1].read_only, true);
+  assert.equal(srv.disk_mounts[1].inode_pct, 92.4);
+
+  const maskLabels = webFormat.describeResourceAlertMask(32 | 64);
+  assert.equal(maskLabels.length, 2);
+
+  const evs = (
+    await db
+      .prepare("SELECT severity, title, notified, notify_channel FROM events WHERE server_id=? AND category='resource' ORDER BY id ASC")
+      .bind(cr.id)
+      .all()
+  ).results;
+  assert.equal(evs.length, 2);
+  // Inode 92.4% (<95%) is warn -> quiet_hours (notified=0)
+  assert.ok(evs[0].title.includes("Inode"));
+  assert.equal(evs[0].notified, 0);
+  assert.equal(evs[0].notify_channel, "quiet_hours");
+  // ROFS is critical -> breaks through Quiet Hours (notified=1)
+  assert.ok(evs[1].title.includes("文件系统只读"));
+  assert.equal(evs[1].severity, "critical");
+  assert.equal(evs[1].notified, 1);
+
+  // 3. Recovery: inode drops to 82% (<= 90-5=85%) and ro_mounts clears -> both bits clear
+  await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cr.token}` },
+      body: JSON.stringify({
+        samples: [
+          {
+            ts: t0 + 120,
+            boot_id: "b-m2-1",
+            uptime_sec: 220,
+            cpu_pct: 10,
+            cpu_iowait_pct: 1.2,
+            load_1: 0.3,
+            mem_used_bytes: 200,
+            mem_total_bytes: 1000,
+            disk_used_bytes: 25 * GB,
+            disk_total_bytes: 100 * GB,
+            disk_inode_pct: 82.0,
+            disk_ro_mounts: [],
+            temp_c: 44.1,
+            rx_total_bytes: 3000,
+            tx_total_bytes: 3000,
+            nic: "eth0",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  ov = await (await api.handleOverview(env)).json();
+  srv = ov.servers.find((s) => s.id === cr.id);
+  assert.equal(srv.resource_alert_mask, 0, "both Inode and ROFS alert bits must clear on recovery");
+  assert.deepEqual(srv.disk_ro_mounts, []);
+  assert.equal(srv.temp_c, 44.1);
+
+  // 4. Per-node rofs_enabled: false suppresses ROFS alert even when read-only mount reported
+  await api.handleUpdateServer(
+    cr.id,
+    new Request(`https://pulse.example.com/api/v1/servers/${cr.id}`, {
+      method: "PUT",
+      body: JSON.stringify({ name: "NAS-Storage-01", alert_overrides: { rofs_enabled: false } }),
+    }),
+    env
+  );
+  await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${cr.token}` },
+      body: JSON.stringify({
+        samples: [
+          {
+            ts: t0 + 180,
+            boot_id: "b-m2-1",
+            uptime_sec: 280,
+            cpu_pct: 10,
+            load_1: 0.2,
+            mem_used_bytes: 200,
+            mem_total_bytes: 1000,
+            disk_used_bytes: 25 * GB,
+            disk_total_bytes: 100 * GB,
+            disk_ro_mounts: ["/mnt/ro-squashfs"],
+            rx_total_bytes: 4000,
+            tx_total_bytes: 4000,
+            nic: "eth0",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  ov = await (await api.handleOverview(env)).json();
+  srv = ov.servers.find((s) => s.id === cr.id);
+  assert.equal(srv.resource_alert_mask & 64, 0, "rofs_enabled=false must prevent ROFS alert bit");
+});

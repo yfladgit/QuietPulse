@@ -32,6 +32,8 @@ const RES_ALERT_DISK_BIT = 2;
 const RES_ALERT_SWAP_BIT = 4;
 const RES_ALERT_TCP_INUSE_BIT = 8;
 const RES_ALERT_TCP_TW_BIT = 16;
+const RES_ALERT_INODE_BIT = 32;
+const RES_ALERT_ROFS_BIT = 64;
 const TCP_ALERT_REQUIRED_TICKS = 3;
 const MIN_SWAP_BYTES_FOR_ALERT = 128 * 1024 * 1024;
 const CLOCK_SKEW_ALIGN_THRESHOLD_SEC = 300; // Only shift timestamps when host clock deviates >5m from UTC
@@ -45,9 +47,37 @@ function sanitizeDiskMounts(raw?: DiskMountItem[]): DiskMountItem[] {
     const total = Math.floor(Number(item.total_bytes) || 0);
     const used = Math.max(0, Math.min(total, Math.floor(Number(item.used_bytes) || 0)));
     if (!p || total <= 0) continue;
-    out.push({ path: p, used_bytes: used, total_bytes: total });
+    const entry: DiskMountItem = { path: p, used_bytes: used, total_bytes: total };
+    if (typeof item.inode_pct === "number" && Number.isFinite(item.inode_pct) && item.inode_pct > 0) {
+      entry.inode_pct = clampPct(item.inode_pct);
+    }
+    if (item.read_only === true) {
+      entry.read_only = true;
+    }
+    out.push(entry);
   }
   return out;
+}
+
+function sanitizeRoMounts(raw?: string[]): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const p = item.replace(/[\x00-\x1f\x7f]+/g, "").trim().slice(0, 64);
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    out.push(p);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+function sanitizeTempC(raw?: number | null): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  if (raw < -20 || raw > 125) return null;
+  return Math.round(raw * 10) / 10;
 }
 
 function clampPct(v: number): number {
@@ -687,14 +717,31 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   // Evaluate sustained resource anomaly candidates (zero extra D1 reads on healthy heartbeats!)
   const latestSwapTotal = Math.max(0, Math.floor(latest.swap_total_bytes || 0));
   const latestCpuStealPct = clampPct(latest.cpu_steal_pct ?? 0);
+  const latestCpuIowaitPct = clampPct(latest.cpu_iowait_pct ?? 0);
   const latestMounts = sanitizeDiskMounts(latest.disk_mounts);
   let hottestMount: { path: string; pct: number; used: number; total: number } | null = null;
+  let hottestInodeMount: { path: string; pct: number } | null = null;
+  const mountRoPaths: string[] = [];
   for (const m of latestMounts) {
     const mPct = clampPct((m.used_bytes / m.total_bytes) * 100);
     if (!hottestMount || mPct > hottestMount.pct) {
       hottestMount = { path: m.path, pct: mPct, used: m.used_bytes, total: m.total_bytes };
     }
+    if (typeof m.inode_pct === "number" && (!hottestInodeMount || m.inode_pct > hottestInodeMount.pct)) {
+      hottestInodeMount = { path: m.path, pct: m.inode_pct };
+    }
+    if (m.read_only) {
+      mountRoPaths.push(m.path);
+    }
   }
+  const latestDiskInodePct = Math.max(
+    clampPct(latest.disk_inode_pct ?? 0),
+    hottestInodeMount?.pct ?? 0
+  );
+  const latestRoMounts = sanitizeRoMounts(
+    Array.isArray(latest.disk_ro_mounts) ? latest.disk_ro_mounts : mountRoPaths
+  );
+  const latestTempC = sanitizeTempC(latest.temp_c);
   const latestTcpInuse =
     latest.tcp_inuse !== undefined && Number.isFinite(latest.tcp_inuse) && latest.tcp_inuse >= 0
       ? Math.floor(latest.tcp_inuse)
@@ -744,11 +791,17 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     typeof nodeOverrides.tcp_tw === "number" && nodeOverrides.tcp_tw > 0
       ? Math.min(200, nodeOverrides.tcp_tw)
       : 200;
+  const inodeCheckFloor =
+    typeof nodeOverrides.inode_pct === "number" && nodeOverrides.inode_pct > 0
+      ? Math.min(50, nodeOverrides.inode_pct)
+      : 50;
 
   const needsResourceCheck =
     oomDeltaCount > 0 ||
     latestRaw.cpuPct >= cpuCheckFloor ||
     latestRaw.diskPct >= diskCheckFloor ||
+    latestDiskInodePct >= inodeCheckFloor ||
+    latestRoMounts.length > 0 ||
     (latestSwapTotal >= MIN_SWAP_BYTES_FOR_ALERT && latestRaw.swapPct >= swapCheckFloor) ||
     latestTcpInuse >= tcpInuseFloor ||
     latestTcpTw >= tcpTwFloor ||
@@ -1108,6 +1161,119 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
             : [`当前 TIME_WAIT: ${latestTcpTw}`, `活跃连接: ${latestTcpInuse}`],
         });
       }
+
+      // 5. Filesystem Inode exhaustion alert (bit 32)
+      const inodeThresh = resolveEffectiveThreshold(
+        nodeOverrides.inode_pct,
+        notifyCfg.inodeAlertPct
+      );
+      const inodeActive = (curResourceMask & RES_ALERT_INODE_BIT) !== 0;
+      const inodeMountZh = hottestInodeMount ? `挂载点 ${hottestInodeMount.path} ` : "文件系统";
+      const inodeMountEn = hottestInodeMount ? `Mount ${hottestInodeMount.path}` : "Filesystem";
+      if (
+        inodeThresh > 0 &&
+        !inodeActive &&
+        latestDiskInodePct >= inodeThresh &&
+        !isMuted &&
+        !inRetryCooldown
+      ) {
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_INODE_BIT,
+          isRecovery: false,
+          severity: latestDiskInodePct >= 95 ? "critical" : "warn",
+          subject: isEn
+            ? `[Inode Alert] ${server.name} ${inodeMountEn} Inode usage reached ${latestDiskInodePct}%`
+            : `[Inode 耗尽预警] ${server.name} ${inodeMountZh} Inode 使用率达 ${latestDiskInodePct}%`,
+          summary: isEn
+            ? `${inodeMountEn} Inode utilization crossed ${inodeThresh}% (small files / cache exhaustion risk)`
+            : `${inodeMountZh} Inode 占用跨过 ${inodeThresh}% 预警线（大量小文件可能导致“空间有余但无法写入”）`,
+          title: `Inode 耗尽预警 (${hottestInodeMount ? `${hottestInodeMount.path} ` : ""}${latestDiskInodePct}%)`,
+          detail: `${inodeMountZh} Inode 使用率达到 ${latestDiskInodePct}%（阈值 ${inodeThresh}%），建议排查临时文件、邮件队列或容器缓存目录。`,
+          details: isEn
+            ? [
+                `${inodeMountEn} Inode usage: ${latestDiskInodePct}% (threshold ${inodeThresh}%)`,
+                `Disk space usage: ${latestRaw.diskPct}%`,
+                `Inspect command: df -ih`,
+              ]
+            : [
+                `${inodeMountZh} Inode 使用率: ${latestDiskInodePct}% (阈值 ${inodeThresh}%)`,
+                `磁盘空间使用率: ${latestRaw.diskPct}%`,
+                `排查命令: df -ih`,
+              ],
+        });
+      } else if (
+        inodeActive &&
+        (inodeThresh === 0 || latestDiskInodePct <= Math.max(0, inodeThresh - 5))
+      ) {
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_INODE_BIT,
+          isRecovery: true,
+          severity: "ok",
+          subject: isEn
+            ? `[Inode Recovered] ${server.name} Inode usage dropped to ${latestDiskInodePct}%`
+            : `[Inode 恢复] ${server.name} Inode 使用率已回落至 ${latestDiskInodePct}%`,
+          summary: isEn
+            ? `Filesystem Inode usage returned below safe threshold (${latestDiskInodePct}%)`
+            : `文件系统 Inode 使用率已回落至安全水位（当前 ${latestDiskInodePct}%）`,
+          title: `Inode 使用率恢复正常 (${latestDiskInodePct}%)`,
+          detail: `文件系统最高 Inode 使用率已降至 ${latestDiskInodePct}%，Inode 预警状态解除。`,
+          details: isEn
+            ? [`Current Inode usage: ${latestDiskInodePct}%`]
+            : [`当前 Inode 使用率: ${latestDiskInodePct}%`],
+        });
+      }
+
+      // 6. Read-only filesystem emergency alert (bit 64, critical — breaks through Quiet Hours)
+      const rofsEnabled = nodeOverrides.rofs_enabled !== false;
+      const rofsActive = (curResourceMask & RES_ALERT_ROFS_BIT) !== 0;
+      if (
+        rofsEnabled &&
+        !rofsActive &&
+        latestRoMounts.length > 0 &&
+        !isMuted &&
+        !inRetryCooldown
+      ) {
+        const roList = latestRoMounts.join(", ");
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_ROFS_BIT,
+          isRecovery: false,
+          severity: "critical",
+          subject: isEn
+            ? `[Read-Only FS] ${server.name} mounted read-only: ${roList}`
+            : `[文件系统只读告警] ${server.name} 检测到只读挂载点: ${roList}`,
+          summary: isEn
+            ? `Filesystem became read-only (${roList}) — possible disk I/O error or filesystem corruption`
+            : `监控挂载点处于只读状态 (${roList})，可能由磁盘坏道、云盘掉线或文件系统错误触发内核紧急只读保护`,
+          title: `文件系统只读告警 (${roList})`,
+          detail: `检测到只读挂载点 [${roList}]，写入操作将失败，请立即检查 dmesg 与磁盘健康状态。`,
+          details: isEn
+            ? [
+                `Read-only mounts: ${roList}`,
+                `Inspect command: dmesg -T | grep -i -E 'remount|read-only|I/O error|ext4|xfs'`,
+              ]
+            : [
+                `只读挂载点: ${roList}`,
+                `排查命令: dmesg -T | grep -i -E 'remount|read-only|I/O error|ext4|xfs'`,
+              ],
+        });
+      } else if (rofsActive && (!rofsEnabled || latestRoMounts.length === 0)) {
+        pendingResourceAlerts.push({
+          bit: RES_ALERT_ROFS_BIT,
+          isRecovery: true,
+          severity: "ok",
+          subject: isEn
+            ? `[Filesystem Writable] ${server.name} read-only mount state cleared`
+            : `[文件系统恢复可写] ${server.name} 只读挂载状态已解除`,
+          summary: isEn
+            ? `All monitored mount points are writable again`
+            : `所有监控挂载点已恢复正常读写状态`,
+          title: `文件系统只读状态已解除`,
+          detail: `监控挂载点已恢复可写，文件系统只读告警解除。`,
+          details: isEn
+            ? [`Read-only mounts: none`]
+            : [`当前只读挂载点: 无`],
+        });
+      }
     } else {
       nextCpuHighStreak = 0;
       nextTcpHighStreak = 0;
@@ -1134,6 +1300,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         uptime_sec = ?,
         cpu_pct = ?,
         cpu_steal_pct = ?,
+        cpu_iowait_pct = ?,
         cpu_high_streak = ?,
         tcp_high_streak = ?,
         load_1 = ?,
@@ -1145,6 +1312,9 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         swap_total_bytes = ?,
         disk_used_bytes = ?,
         disk_total_bytes = ?,
+        disk_inode_pct = ?,
+        disk_ro_mounts_json = ?,
+        temp_c = ?,
         disk_mounts_json = ?,
         oom_kills = ?,
         tcp_inuse = ?,
@@ -1195,6 +1365,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       curUptimeSec,
       latestRaw.cpuPct,
       latestCpuStealPct,
+      latestCpuIowaitPct,
       nextCpuHighStreak,
       nextTcpHighStreak,
       latestRaw.load1,
@@ -1206,6 +1377,9 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       Math.max(0, Math.floor(latest.swap_total_bytes || 0)),
       Math.max(0, Math.floor(latest.disk_used_bytes || 0)),
       Math.max(0, Math.floor(latest.disk_total_bytes || 0)),
+      latestDiskInodePct,
+      JSON.stringify(latestRoMounts),
+      latestTempC,
       JSON.stringify(latestMounts),
       curOomKills,
       latestTcpInuse,

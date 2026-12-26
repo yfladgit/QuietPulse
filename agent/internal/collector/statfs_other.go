@@ -2,8 +2,12 @@
 
 package collector
 
-func readSingleMountStat(_ string) (usedBytes uint64, totalBytes uint64, devID uint64, hasDev bool, ok bool) {
-	return 0, 0, 0, false, false
+func readSingleMountStat(_ string) (mountStatInfo, bool) {
+	return mountStatInfo{}, false
+}
+
+func readOSTemperatureFallback() *float64 {
+	return nil
 }
 
 func readOSHostMetaFallback() (osPretty, kernelRel, cpuModel, virtType string) {

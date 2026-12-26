@@ -269,6 +269,16 @@ function serializeServerForClient(s: ServerRow, nowSec: number) {
     diskMounts = [];
   }
 
+  let diskRoMounts: string[] = [];
+  try {
+    const parsedRo = JSON.parse(s.disk_ro_mounts_json || "[]");
+    if (Array.isArray(parsedRo)) {
+      diskRoMounts = parsedRo.filter((x): x is string => typeof x === "string" && x.length > 0);
+    }
+  } catch {
+    diskRoMounts = [];
+  }
+
   const rawMutedUntil = Number(s.muted_until || 0);
   const activeMutedUntil = rawMutedUntil > nowSec ? rawMutedUntil : 0;
   const rawOomKills = typeof s.oom_kills === "number" ? Math.floor(s.oom_kills) : -1;
@@ -323,6 +333,7 @@ function serializeServerForClient(s: ServerRow, nowSec: number) {
     uptime_sec: s.uptime_sec,
     cpu_pct: s.cpu_pct,
     cpu_steal_pct: Number(s.cpu_steal_pct || 0),
+    cpu_iowait_pct: Number(s.cpu_iowait_pct || 0),
     resource_alert_mask: Number(s.resource_alert_mask || 0),
     oom_kills: rawOomKills >= 0 ? rawOomKills : 0,
     tcp_inuse: Math.max(0, Number(s.tcp_inuse || 0)),
@@ -337,6 +348,9 @@ function serializeServerForClient(s: ServerRow, nowSec: number) {
     swap_total_bytes: s.swap_total_bytes,
     disk_used_bytes: s.disk_used_bytes,
     disk_total_bytes: s.disk_total_bytes,
+    disk_inode_pct: Number(s.disk_inode_pct || 0),
+    disk_ro_mounts: diskRoMounts,
+    temp_c: typeof s.temp_c === "number" && Number.isFinite(s.temp_c) ? s.temp_c : null,
     disk_mounts: diskMounts,
     rx_rate_bps: s.rx_rate_bps,
     tx_rate_bps: s.tx_rate_bps,

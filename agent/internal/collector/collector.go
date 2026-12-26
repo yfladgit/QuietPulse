@@ -15,9 +15,11 @@ import (
 
 // DiskMountStat reports per-mount capacity for multi-mount QP_DISK_PATH setups.
 type DiskMountStat struct {
-	Path       string `json:"path"`
-	UsedBytes  uint64 `json:"used_bytes"`
-	TotalBytes uint64 `json:"total_bytes"`
+	Path       string  `json:"path"`
+	UsedBytes  uint64  `json:"used_bytes"`
+	TotalBytes uint64  `json:"total_bytes"`
+	InodePct   float64 `json:"inode_pct,omitempty"`
+	ReadOnly   bool    `json:"read_only,omitempty"`
 }
 
 // SamplePoint matches Worker's AgentSamplePoint JSON schema.
@@ -27,6 +29,7 @@ type SamplePoint struct {
 	UptimeSec        uint64          `json:"uptime_sec"`
 	CPUPct           float64         `json:"cpu_pct"`
 	CPUStealPct      float64         `json:"cpu_steal_pct,omitempty"`
+	CPUIowaitPct     float64         `json:"cpu_iowait_pct,omitempty"`
 	Load1            float64         `json:"load_1"`
 	Load5            float64         `json:"load_5"`
 	Load15           float64         `json:"load_15"`
@@ -36,7 +39,10 @@ type SamplePoint struct {
 	SwapTotalBytes   uint64          `json:"swap_total_bytes"`
 	DiskUsedBytes    uint64          `json:"disk_used_bytes"`
 	DiskTotalBytes   uint64          `json:"disk_total_bytes"`
+	DiskInodePct     float64         `json:"disk_inode_pct,omitempty"`
+	DiskROMounts     []string        `json:"disk_ro_mounts,omitempty"`
 	DiskMounts       []DiskMountStat `json:"disk_mounts,omitempty"`
+	TempC            *float64        `json:"temp_c,omitempty"`
 	RxTotalBytes     uint64          `json:"rx_total_bytes"`
 	NICCountersValid bool            `json:"nic_counters_valid"`
 	TxTotalBytes     uint64          `json:"tx_total_bytes"`
@@ -59,9 +65,20 @@ type HostMeta struct {
 }
 
 type cpuRaw struct {
-	idle  uint64
-	steal uint64
-	total uint64
+	idle   uint64
+	iowait uint64
+	steal  uint64
+	total  uint64
+}
+
+type mountStatInfo struct {
+	usedBytes  uint64
+	totalBytes uint64
+	devID      uint64
+	hasDev     bool
+	files      uint64
+	ffree      uint64
+	readOnly   bool
 }
 
 type Collector struct {
@@ -142,6 +159,7 @@ var (
 	procVmstatPath      = "/proc/vmstat"
 	procSockstatPath    = "/proc/net/sockstat"
 	procSockstat6Path   = "/proc/net/sockstat6"
+	sysThermalDir       = "/sys/class/thermal"
 )
 
 func normalizeCgroupScope(raw string) string {
@@ -494,6 +512,7 @@ func (c *Collector) Collect() SamplePoint {
 	now := time.Now()
 	cpuPct := 0.0
 	cpuStealPct := 0.0
+	cpuIowaitPct := 0.0
 	if snap, ok := readCPURaw(); ok && c.hasPrevCPU {
 		dTotal := snap.total - c.prevCPU.total
 		dIdle := snap.idle - c.prevCPU.idle
@@ -506,6 +525,15 @@ func (c *Collector) Collect() SamplePoint {
 				cpuStealPct = math.Round((float64(dSteal)/float64(dTotal))*1000) / 10
 				if cpuStealPct > 100 {
 					cpuStealPct = 100
+				}
+			}
+		}
+		if dTotal > 0 && snap.iowait >= c.prevCPU.iowait {
+			dIowait := snap.iowait - c.prevCPU.iowait
+			if dIowait <= dTotal {
+				cpuIowaitPct = math.Round((float64(dIowait)/float64(dTotal))*1000) / 10
+				if cpuIowaitPct > 100 {
+					cpuIowaitPct = 100
 				}
 			}
 		}
@@ -534,7 +562,8 @@ func (c *Collector) Collect() SamplePoint {
 			memTotal = cgLimit
 		}
 	}
-	diskUsed, diskTotal, diskMounts := readDiskUsageMulti(c.diskPath)
+	diskUsed, diskTotal, diskInodePct, diskROMounts, diskMounts := readDiskUsageMulti(c.diskPath)
+	tempC := readTemperatureC()
 	bootID := readFirstLine("/proc/sys/kernel/random/boot_id")
 	uptimeSec := readUptimeSec()
 	if bootID == "" && uptimeSec == 0 {
@@ -569,6 +598,7 @@ func (c *Collector) Collect() SamplePoint {
 		UptimeSec:        uptimeSec,
 		CPUPct:           cpuPct,
 		CPUStealPct:      cpuStealPct,
+		CPUIowaitPct:     cpuIowaitPct,
 		Load1:            load1,
 		Load5:            load5,
 		Load15:           load15,
@@ -578,7 +608,10 @@ func (c *Collector) Collect() SamplePoint {
 		SwapTotalBytes:   swapTotal,
 		DiskUsedBytes:    diskUsed,
 		DiskTotalBytes:   diskTotal,
+		DiskInodePct:     diskInodePct,
+		DiskROMounts:     diskROMounts,
 		DiskMounts:       diskMounts,
+		TempC:            tempC,
 		RxTotalBytes:     rxTotal,
 		NICCountersValid: nicValid,
 		TxTotalBytes:     txTotal,
@@ -647,7 +680,7 @@ func parseProcStatCPU(r io.Reader) (cpuRaw, bool) {
 			if len(fields) < 5 {
 				return cpuRaw{}, false
 			}
-			var total, idle, steal uint64
+			var total, idle, iowait, steal uint64
 			for i := 1; i < len(fields); i++ {
 				val, _ := strconv.ParseUint(fields[i], 10, 64)
 				total += val
@@ -655,12 +688,15 @@ func parseProcStatCPU(r io.Reader) (cpuRaw, bool) {
 				if i == 4 || i == 5 {
 					idle += val
 				}
+				if i == 5 {
+					iowait = val
+				}
 				// steal (index 8): hypervisor CPU contention time
 				if i == 8 {
 					steal = val
 				}
 			}
-			return cpuRaw{idle: idle, steal: steal, total: total}, true
+			return cpuRaw{idle: idle, iowait: iowait, steal: steal, total: total}, true
 		}
 	}
 	return cpuRaw{}, false
@@ -1244,13 +1280,29 @@ func readCgroupMemoryWithScope(hostMemTotal uint64, scope string) (usedBytes uin
 }
 
 type rawMountEntry struct {
-	path   string
-	used   uint64
-	total  uint64
-	devID  uint64
-	hasDev bool
-	fsType string
-	source string
+	path     string
+	used     uint64
+	total    uint64
+	devID    uint64
+	hasDev   bool
+	inodePct float64
+	readOnly bool
+	fsType   string
+	source   string
+}
+
+func computeInodePct(files uint64, ffree uint64) float64 {
+	if files == 0 || ffree > files {
+		return 0
+	}
+	pct := math.Round((float64(files-ffree)/float64(files))*1000) / 10
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
 }
 
 type procMountInfo struct {
@@ -1385,7 +1437,7 @@ func parseMountPathList(rawCSV string) []string {
 	return paths
 }
 
-func aggregateDiskMounts(entries []rawMountEntry) (totalUsed uint64, totalCap uint64, mounts []DiskMountStat) {
+func aggregateDiskMounts(entries []rawMountEntry) (totalUsed uint64, totalCap uint64, maxInodePct float64, roMounts []string, mounts []DiskMountStat) {
 	// Skip virtual aggregation layers (e.g. trimafs / mergerfs) only when real underlying mounts are also present.
 	hasNonVirtual := false
 	for _, e := range entries {
@@ -1403,6 +1455,15 @@ func aggregateDiskMounts(entries []rawMountEntry) (totalUsed uint64, totalCap ui
 	seenZFSSource := make(map[string]bool)
 	seenDev := make(map[uint64]bool)
 	var unique []DiskMountStat
+
+	recordHealth := func(e rawMountEntry) {
+		if e.inodePct > maxInodePct {
+			maxInodePct = e.inodePct
+		}
+		if e.readOnly && len(roMounts) < 8 {
+			roMounts = append(roMounts, e.path)
+		}
+	}
 
 	for _, e := range entries {
 		if e.total == 0 {
@@ -1425,10 +1486,13 @@ func aggregateDiskMounts(entries []rawMountEntry) (totalUsed uint64, totalCap ui
 					continue
 				}
 				seenZFSSource[srcKey] = true
+				recordHealth(e)
 				unique = append(unique, DiskMountStat{
 					Path:       e.path,
 					UsedBytes:  e.used,
 					TotalBytes: e.total,
+					InodePct:   e.inodePct,
+					ReadOnly:   e.readOnly,
 				})
 				var avail uint64
 				if e.total > e.used {
@@ -1449,10 +1513,13 @@ func aggregateDiskMounts(entries []rawMountEntry) (totalUsed uint64, totalCap ui
 
 		totalUsed += e.used
 		totalCap += e.total
+		recordHealth(e)
 		unique = append(unique, DiskMountStat{
 			Path:       e.path,
 			UsedBytes:  e.used,
 			TotalBytes: e.total,
+			InodePct:   e.inodePct,
+			ReadOnly:   e.readOnly,
 		})
 	}
 
@@ -1462,12 +1529,12 @@ func aggregateDiskMounts(entries []rawMountEntry) (totalUsed uint64, totalCap ui
 	}
 
 	if len(unique) > 1 {
-		return totalUsed, totalCap, unique
+		return totalUsed, totalCap, maxInodePct, roMounts, unique
 	}
-	return totalUsed, totalCap, nil
+	return totalUsed, totalCap, maxInodePct, roMounts, nil
 }
 
-func readDiskUsageMulti(rawCSV string) (usedBytes uint64, totalBytes uint64, mounts []DiskMountStat) {
+func readDiskUsageMulti(rawCSV string) (usedBytes uint64, totalBytes uint64, maxInodePct float64, roMounts []string, mounts []DiskMountStat) {
 	paths := parseMountPathList(rawCSV)
 	var procMounts []procMountInfo
 	if len(paths) > 1 {
@@ -1475,16 +1542,18 @@ func readDiskUsageMulti(rawCSV string) (usedBytes uint64, totalBytes uint64, mou
 	}
 	entries := make([]rawMountEntry, 0, len(paths))
 	for _, p := range paths {
-		u, t, dev, hasDev, ok := readSingleMountStat(p)
+		st, ok := readSingleMountStat(p)
 		if !ok {
 			continue
 		}
 		entry := rawMountEntry{
-			path:   p,
-			used:   u,
-			total:  t,
-			devID:  dev,
-			hasDev: hasDev,
+			path:     p,
+			used:     st.usedBytes,
+			total:    st.totalBytes,
+			devID:    st.devID,
+			hasDev:   st.hasDev,
+			inodePct: computeInodePct(st.files, st.ffree),
+			readOnly: st.readOnly,
 		}
 		if len(procMounts) > 0 {
 			if m, matched := matchProcMount(p, procMounts); matched {
@@ -1495,6 +1564,90 @@ func readDiskUsageMulti(rawCSV string) (usedBytes uint64, totalBytes uint64, mou
 		entries = append(entries, entry)
 	}
 	return aggregateDiskMounts(entries)
+}
+
+func thermalZonePriority(zoneType string) int {
+	t := strings.ToLower(strings.TrimSpace(zoneType))
+	switch t {
+	case "x86_pkg_temp", "cpu-thermal", "cpu_thermal", "soc-thermal", "soc_thermal",
+		"coretemp", "k10temp", "zenpower", "bcm2835_thermal", "mtktscpu":
+		return 1
+	}
+	if strings.Contains(t, "cpu") || strings.Contains(t, "soc") || strings.Contains(t, "pkg") {
+		return 2
+	}
+	if t == "acpitz" {
+		return 3
+	}
+	if t != "" {
+		return 4
+	}
+	return 5
+}
+
+func readLinuxThermalDir(dir string) *float64 {
+	if dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	bestPrio := 99
+	var bestVal float64
+	found := false
+	scanned := 0
+
+	for _, de := range entries {
+		name := de.Name()
+		if !strings.HasPrefix(name, "thermal_zone") {
+			continue
+		}
+		scanned++
+		if scanned > 16 {
+			break
+		}
+		base := filepath.Join(dir, name)
+		rawTemp := readFirstLine(filepath.Join(base, "temp"))
+		if rawTemp == "" {
+			continue
+		}
+		milli, err := strconv.ParseInt(rawTemp, 10, 64)
+		if err != nil {
+			continue
+		}
+		zoneType := readFirstLine(filepath.Join(base, "type"))
+		prio := thermalZonePriority(zoneType)
+		// Skip dummy 0-millidegree sensors on virtualized hosts when type is unknown/generic
+		if milli == 0 && prio >= 4 {
+			continue
+		}
+		c := float64(milli) / 1000.0
+		if c < -20.0 || c > 125.0 {
+			continue
+		}
+		c = math.Round(c*10) / 10
+		if !found || prio < bestPrio {
+			bestPrio = prio
+			bestVal = c
+			found = true
+			if bestPrio == 1 {
+				break
+			}
+		}
+	}
+	if !found {
+		return nil
+	}
+	val := bestVal
+	return &val
+}
+
+func readTemperatureC() *float64 {
+	if t := readLinuxThermalDir(sysThermalDir); t != nil {
+		return t
+	}
+	return readOSTemperatureFallback()
 }
 
 func parseKeyedUintCounter(r io.Reader, targetKey string) (uint64, bool) {

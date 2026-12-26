@@ -195,8 +195,8 @@ func TestParseProcStatCPUSteal(t *testing.T) {
 	if !ok {
 		t.Fatal("parseProcStatCPU returned ok=false")
 	}
-	if snap.total != 10000 || snap.idle != 8100 || snap.steal != 500 {
-		t.Errorf("got total=%d idle=%d steal=%d, want 10000/8100/500", snap.total, snap.idle, snap.steal)
+	if snap.total != 10000 || snap.idle != 8100 || snap.iowait != 100 || snap.steal != 500 {
+		t.Errorf("got total=%d idle=%d iowait=%d steal=%d, want 10000/8100/100/500", snap.total, snap.idle, snap.iowait, snap.steal)
 	}
 }
 
@@ -337,8 +337,8 @@ func TestComputeDiskUsageFromStatfs(t *testing.T) {
 }
 
 func TestCgroupMemoryUsageAccounting(t *testing.T) {
-	const mib = 1024 * 1024
-	const gib = 1024 * 1024 * 1024
+	const mib uint64 = 1024 * 1024
+	const gib uint64 = 1024 * 1024 * 1024
 	statV2 := "anon 180000000\nfile 120000000\ninactive_file 104857600\n"
 
 	// 512 MiB container on 16 GiB host, current=300 MiB, inactive_file=100 MiB => working set 200 MiB
@@ -372,25 +372,25 @@ func TestMultiMountDeduplicationAndParsing(t *testing.T) {
 	}
 
 	// / and /var share st_dev=66305 -> deduplicated; /data on st_dev=2065 -> included
-	used, total, mounts := aggregateDiskMounts([]rawMountEntry{
-		{path: "/", used: 10 * 1024, total: 40 * 1024, devID: 66305, hasDev: true},
-		{path: "/var", used: 10 * 1024, total: 40 * 1024, devID: 66305, hasDev: true},
-		{path: "/data", used: 90 * 1024, total: 100 * 1024, devID: 2065, hasDev: true},
+	used, total, maxInode, roMounts, mounts := aggregateDiskMounts([]rawMountEntry{
+		{path: "/", used: 10 * 1024, total: 40 * 1024, devID: 66305, hasDev: true, inodePct: 12.5},
+		{path: "/var", used: 10 * 1024, total: 40 * 1024, devID: 66305, hasDev: true, inodePct: 99.0, readOnly: true},
+		{path: "/data", used: 90 * 1024, total: 100 * 1024, devID: 2065, hasDev: true, inodePct: 91.2, readOnly: true},
 	})
-	if used != 100*1024 || total != 140*1024 || len(mounts) != 2 {
-		t.Fatalf("aggregateDiskMounts got used=%d total=%d mounts=%#v", used, total, mounts)
+	if used != 100*1024 || total != 140*1024 || maxInode != 91.2 || len(roMounts) != 1 || roMounts[0] != "/data" || len(mounts) != 2 {
+		t.Fatalf("aggregateDiskMounts got used=%d total=%d maxInode=%v ro=%#v mounts=%#v", used, total, maxInode, roMounts, mounts)
 	}
-	if mounts[0].Path != "/" || mounts[1].Path != "/data" {
-		t.Errorf("unexpected mount paths: %#v", mounts)
+	if mounts[0].Path != "/" || mounts[1].Path != "/data" || !mounts[1].ReadOnly || mounts[1].InodePct != 91.2 {
+		t.Errorf("unexpected mount details: %#v", mounts)
 	}
 
-	// Single unique mount omits DiskMounts slice to keep single-disk payloads compact
-	u1, t1, m1 := aggregateDiskMounts([]rawMountEntry{
-		{path: "/", used: 10 * 1024, total: 40 * 1024, devID: 66305, hasDev: true},
+	// Single unique mount omits DiskMounts slice to keep single-disk payloads compact while preserving inode & ROFS
+	u1, t1, in1, ro1, m1 := aggregateDiskMounts([]rawMountEntry{
+		{path: "/", used: 10 * 1024, total: 40 * 1024, devID: 66305, hasDev: true, inodePct: 88.4, readOnly: true},
 		{path: "/var", used: 10 * 1024, total: 40 * 1024, devID: 66305, hasDev: true},
 	})
-	if u1 != 10*1024 || t1 != 40*1024 || m1 != nil {
-		t.Errorf("single deduplicated mount got u=%d t=%d m=%#v", u1, t1, m1)
+	if u1 != 10*1024 || t1 != 40*1024 || in1 != 88.4 || len(ro1) != 1 || ro1[0] != "/" || m1 != nil {
+		t.Errorf("single deduplicated mount got u=%d t=%d in=%v ro=%#v m=%#v", u1, t1, in1, ro1, m1)
 	}
 }
 
@@ -468,8 +468,8 @@ func TestNestedCgroupAncestorsAndSandboxIsolation(t *testing.T) {
 		cgroupRootDir = origRoot
 	}()
 
-	const mib = 1024 * 1024
-	const gib = 1024 * 1024 * 1024
+	const mib uint64 = 1024 * 1024
+	const gib uint64 = 1024 * 1024 * 1024
 	tmp := t.TempDir()
 	cgRoot := filepath.Join(tmp, "cgroup")
 	cgroupRootDir = cgRoot
@@ -618,8 +618,8 @@ trimafs /vol00 trimafs rw 0 0
 	}
 
 	// Single 100 GiB ZFS pool `rpool` with 2 datasets (20G + 30G used, 50G shared avail) + 10G ext4 /boot + trimafs virtual layer
-	const gib = 1024 * 1024 * 1024
-	used, total, details := aggregateDiskMounts([]rawMountEntry{
+	const gib uint64 = 1024 * 1024 * 1024
+	used, total, _, _, details := aggregateDiskMounts([]rawMountEntry{
 		{path: "/", used: 20 * gib, total: 70 * gib, devID: 101, hasDev: true, fsType: "zfs", source: "rpool/ROOT/debian"},
 		{path: "/mnt/my data", used: 30 * gib, total: 80 * gib, devID: 102, hasDev: true, fsType: "zfs", source: "rpool/data"},
 		{path: "/boot", used: 2 * gib, total: 10 * gib, devID: 201, hasDev: true, fsType: "ext4", source: "/dev/sda1"},
@@ -633,5 +633,60 @@ trimafs /vol00 trimafs rw 0 0
 	// Per-mount detail preserves individual dataset numbers for per-mount near-full alerting
 	if details[0].Path != "/" || details[1].Path != "/mnt/my data" || details[2].Path != "/boot" {
 		t.Errorf("unexpected mount detail paths: %#v", details)
+	}
+}
+
+func TestInodePctAndLinuxThermalZones(t *testing.T) {
+	// Edge cases: virtual/dynamic FS with files==0 or ffree>files returns 0 without underflow
+	if got := computeInodePct(0, 0); got != 0 {
+		t.Errorf("computeInodePct(0,0) = %v, want 0", got)
+	}
+	if got := computeInodePct(100, 120); got != 0 {
+		t.Errorf("computeInodePct(100,120) = %v, want 0", got)
+	}
+	if got := computeInodePct(1000, 75); got != 92.5 {
+		t.Errorf("computeInodePct(1000,75) = %v, want 92.5", got)
+	}
+
+	tmp := t.TempDir()
+	writeZone := func(name, ztype, temp string) {
+		dir := filepath.Join(tmp, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if ztype != "" {
+			if err := os.WriteFile(filepath.Join(dir, "type"), []byte(ztype+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "temp"), []byte(temp+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Empty dir -> nil (cloud VM without hardware thermal sensors)
+	if got := readLinuxThermalDir(tmp); got != nil {
+		t.Fatalf("empty thermal dir got %v, want nil", *got)
+	}
+
+	// Out-of-range bogus sensor (>125°C) + dummy 0 sensor + acpitz + preferred x86_pkg_temp
+	writeZone("thermal_zone0", "acpitz", "39400")
+	writeZone("thermal_zone1", "unknown_bogus", "250000")
+	writeZone("thermal_zone2", "", "0")
+	writeZone("thermal_zone3", "x86_pkg_temp", "51360")
+
+	got := readLinuxThermalDir(tmp)
+	if got == nil || *got != 51.4 {
+		t.Fatalf("readLinuxThermalDir got %v, want 51.4 (x86_pkg_temp priority)", got)
+	}
+
+	// Only out-of-range / dummy sensors -> nil
+	tmpBad := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(tmpBad, "thermal_zone0"), 0o755)
+	_ = os.WriteFile(filepath.Join(tmpBad, "thermal_zone0", "temp"), []byte("-40000\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(tmpBad, "thermal_zone1"), 0o755)
+	_ = os.WriteFile(filepath.Join(tmpBad, "thermal_zone1", "temp"), []byte("0\n"), 0o644)
+	if bad := readLinuxThermalDir(tmpBad); bad != nil {
+		t.Fatalf("invalid thermal sensors got %v, want nil", *bad)
 	}
 }

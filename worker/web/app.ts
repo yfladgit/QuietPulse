@@ -835,8 +835,12 @@ function renderServersView(): void {
       if ((s.oom_kills || 0) > 0) {
         chipParts.push(`<span class="qp-res-alert-chip crit">${tr("内核 OOM", "Kernel OOM")} ×${s.oom_kills}</span>`);
       }
+      if ((s.disk_ro_mounts || []).length > 0 && ((s.resource_alert_mask || 0) & 64) === 0) {
+        chipParts.push(`<span class="qp-res-alert-chip crit">${tr("只读 FS", "RO FS")}: ${esc((s.disk_ro_mounts || []).join(","))}</span>`);
+      }
       for (const a of resAlerts) {
-        chipParts.push(`<span class="qp-res-alert-chip">${esc(a)}</span>`);
+        const isCritChip = a === "文件系统只读" || a === "Read-Only FS";
+        chipParts.push(`<span class="qp-res-alert-chip${isCritChip ? " crit" : ""}">${esc(a)}</span>`);
       }
       const resAlertStripHtml =
         chipParts.length > 0 ? `<div class="qp-res-alert-strip">${chipParts.join("")}</div>` : "";
@@ -1099,14 +1103,28 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
       ? `<div class="qp-mount-chips" style="margin-top:0.28rem;">${srv.disk_mounts
           .map((m) => {
             const mp = m.total_bytes > 0 ? Math.min(100, (m.used_bytes / m.total_bytes) * 100) : 0;
-            return `<span class="qp-mount-chip ${mp >= 85 ? "warn" : ""}">${esc(m.path)} ${fmtBytesCompact(m.used_bytes)}/${fmtBytesCompact(m.total_bytes)} (${mp.toFixed(0)}%)</span>`;
+            const inPart = typeof m.inode_pct === "number" && m.inode_pct > 0 ? ` · Inode ${m.inode_pct.toFixed(0)}%` : "";
+            const roPart = m.read_only ? " · RO" : "";
+            const chipCls = m.read_only ? "crit" : mp >= 85 || (m.inode_pct || 0) >= 85 ? "warn" : "";
+            return `<span class="qp-mount-chip ${chipCls}">${esc(m.path)} ${fmtBytesCompact(m.used_bytes)}/${fmtBytesCompact(m.total_bytes)} (${mp.toFixed(0)}%${inPart}${roPart})</span>`;
           })
           .join("")}</div>`
       : "";
 
+  const inodePct = typeof srv.disk_inode_pct === "number" ? srv.disk_inode_pct : 0;
+  const roMounts = srv.disk_ro_mounts || [];
+  const inodeSuffix =
+    inodePct > 0
+      ? ` <span class="${inodePct >= 85 ? "qp-spec-warn" : "qp-spec-muted"}">· Inode ${inodePct.toFixed(1)}%</span>`
+      : "";
+  const roSuffix =
+    roMounts.length > 0
+      ? ` <span class="qp-res-alert-chip crit" style="font-size:0.68rem;">${tr("只读", "RO")}: ${esc(roMounts.join(", "))}</span>`
+      : "";
+
   const diskHtml =
     srv.disk_total_bytes > 0
-      ? `<span class="qp-nowrap">${fmtBytesCompact(srv.disk_used_bytes)} / ${fmtBytesCompact(srv.disk_total_bytes)}</span> <span class="qp-spec-muted">(${diskPct.toFixed(1)}%)</span>${diskMountsHtml}`
+      ? `<span class="qp-nowrap">${fmtBytesCompact(srv.disk_used_bytes)} / ${fmtBytesCompact(srv.disk_total_bytes)}</span> <span class="qp-spec-muted">(${diskPct.toFixed(1)}%)</span>${inodeSuffix}${roSuffix}${diskMountsHtml}`
       : `<span class="qp-spec-muted">—</span>`;
 
   const tcpHtml = isOffOrPending
@@ -1145,9 +1163,14 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
     : `<span class="qp-spec-muted">${tr("等待上报", "Pending")}</span>`;
 
   const stealPct = typeof srv.cpu_steal_pct === "number" ? srv.cpu_steal_pct : 0;
+  const iowaitPct = typeof srv.cpu_iowait_pct === "number" ? srv.cpu_iowait_pct : 0;
   const stealHtml = isOffOrPending
     ? `<span class="qp-spec-muted">—</span>`
-    : `<span class="${stealPct >= 5 ? "qp-spec-warn" : ""}">${stealPct.toFixed(1)}%${stealPct >= 5 ? tr(" (宿主机争抢)", " (host contention)") : ""}</span>`;
+    : `<span class="${stealPct >= 5 ? "qp-spec-warn" : ""}">Steal ${stealPct.toFixed(1)}%${stealPct >= 5 ? tr(" (争抢)", " (contention)") : ""}</span> <span class="${iowaitPct >= 15 ? "qp-spec-warn" : "qp-spec-muted"}">· IO Wait ${iowaitPct.toFixed(1)}%${iowaitPct >= 15 ? tr(" (磁盘瓶颈)", " (I/O bound)") : ""}</span>`;
+  const tempRowHtml =
+    !isOffOrPending && typeof srv.temp_c === "number" && Number.isFinite(srv.temp_c)
+      ? `<dt>${tr("硬件温度", "Temp")}</dt><dd><span class="${srv.temp_c >= 80 ? "qp-spec-warn" : ""}">${srv.temp_c.toFixed(1)} °C</span></dd>`
+      : "";
   const unitLabel = trafficUnitLabel(srv.traffic_unit_base);
   const unitBaseTag = srv.traffic_unit_base === 1000 ? "1000" : "1024";
   const tzLabel = fmtTzOffset(srv.billing_tz_offset_min);
@@ -1217,8 +1240,9 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
         <dd>${esc(srv.kernel_info || "—")}</dd>
         <dt>${tr("负载", "Load")}</dt>
         <dd>${loadHtml}</dd>
-        <dt>CPU Steal</dt>
+        <dt>Steal / IO Wait</dt>
         <dd>${stealHtml}</dd>
+        ${tempRowHtml}
         <dt>${tr("TCP 连接", "TCP")}</dt>
         <dd>${tcpHtml}</dd>
         <dt>${tr("内核 OOM", "OOM")}</dt>
