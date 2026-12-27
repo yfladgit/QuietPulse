@@ -455,7 +455,7 @@
             <div class="qp-form-stack">
               <div class="qp-field-row">
                 <label class="qp-field-inline qp-master-toggle" style="margin: 0;">
-                  <input type="checkbox" id="cfg-notify-enabled" name="enabled" checked />
+                  <input type="checkbox" id="cfg-notify-enabled" name="enabled" class="qp-switch" role="switch" checked />
                   <span id="lbl-notify-master">启用全局告警推送（离线 / 恢复 / 流量 80%&95% / OOM / 资源 / 到期）</span>
                 </label>
                 <label class="qp-field">
@@ -612,7 +612,7 @@
                   <div class="qp-im-card">
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
-                        <input type="checkbox" id="cfg-notify-wecom" name="wecomEnabled" />
+                        <input type="checkbox" id="cfg-notify-wecom" name="wecomEnabled" class="qp-switch" role="switch" />
                         <label id="lbl-ch-wecom" for="cfg-notify-wecom">企业微信群机器人 Webhook</label>
                       </span>
                       <span id="tag-wecom-status" class="qp-tag">待检测</span>
@@ -650,7 +650,7 @@
                   <div class="qp-im-card">
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
-                        <input type="checkbox" id="cfg-notify-telegram" name="telegramEnabled" />
+                        <input type="checkbox" id="cfg-notify-telegram" name="telegramEnabled" class="qp-switch" role="switch" />
                         <label id="lbl-ch-tg" for="cfg-notify-telegram">Telegram Bot 即时推送</label>
                       </span>
                       <span id="tag-tg-status" class="qp-tag">待检测</span>
@@ -722,7 +722,7 @@
                   <div class="qp-im-card">
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
-                        <input type="checkbox" id="cfg-notify-bark" name="barkEnabled" />
+                        <input type="checkbox" id="cfg-notify-bark" name="barkEnabled" class="qp-switch" role="switch" />
                         <label id="lbl-ch-bark" for="cfg-notify-bark">Bark iOS 强提醒直推</label>
                       </span>
                       <span id="tag-bark-status" class="qp-tag">未配置</span>
@@ -759,7 +759,7 @@
                   <div class="qp-im-card">
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
-                        <input type="checkbox" id="cfg-notify-feishu" name="feishuEnabled" />
+                        <input type="checkbox" id="cfg-notify-feishu" name="feishuEnabled" class="qp-switch" role="switch" />
                         <label id="lbl-ch-feishu" for="cfg-notify-feishu">飞书 / Lark 群机器人卡片推送</label>
                       </span>
                       <span id="tag-feishu-status" class="qp-tag">未配置</span>
@@ -812,7 +812,7 @@
                   <div class="qp-im-card">
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
-                        <input type="checkbox" id="cfg-notify-dingtalk" name="dingtalkEnabled" />
+                        <input type="checkbox" id="cfg-notify-dingtalk" name="dingtalkEnabled" class="qp-switch" role="switch" />
                         <label id="lbl-ch-dingtalk" for="cfg-notify-dingtalk">钉钉群机器人 Webhook</label>
                       </span>
                       <span id="tag-dingtalk-status" class="qp-tag">未配置</span>
@@ -864,7 +864,7 @@
                   <div class="qp-im-card">
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
-                        <input type="checkbox" id="cfg-notify-discord" name="discordEnabled" />
+                        <input type="checkbox" id="cfg-notify-discord" name="discordEnabled" class="qp-switch" role="switch" />
                         <label id="lbl-ch-discord" for="cfg-notify-discord">Discord 频道 Webhook (Embed 卡片)</label>
                       </span>
                       <span id="tag-discord-status" class="qp-tag">未配置</span>
@@ -901,7 +901,7 @@
                   <div class="qp-im-card">
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
-                        <input type="checkbox" id="cfg-notify-ntfy" name="ntfyEnabled" />
+                        <input type="checkbox" id="cfg-notify-ntfy" name="ntfyEnabled" class="qp-switch" role="switch" />
                         <label id="lbl-ch-ntfy" for="cfg-notify-ntfy">Ntfy 轻量推送（支持 ntfy.sh 与自建实例）</label>
                       </span>
                       <span id="tag-ntfy-status" class="qp-tag">未配置</span>
@@ -953,7 +953,7 @@
                   <div class="qp-im-card">
                     <div class="qp-im-head">
                       <span class="qp-channel-label">
-                        <input type="checkbox" id="cfg-notify-webhook" name="customWebhookEnabled" />
+                        <input type="checkbox" id="cfg-notify-webhook" name="customWebhookEnabled" class="qp-switch" role="switch" />
                         <label id="lbl-ch-webhook" for="cfg-notify-webhook">自定义模板 Webhook（Server酱 / Gotify / PushPlus / Slack / 自建接口）</label>
                       </span>
                       <span id="tag-webhook-status" class="qp-tag">未配置</span>
@@ -1067,7 +1067,7 @@
                 <legend id="legend-weekly" class="qp-notify-legend">每周健康与续费摘要周报（存活巡检定心丸）</legend>
                 <div class="qp-form-stack">
                   <label class="qp-field-inline">
-                    <input type="checkbox" id="cfg-weekly-digest" name="weeklyDigestEnabled" />
+                    <input type="checkbox" id="cfg-weekly-digest" name="weeklyDigestEnabled" class="qp-switch" role="switch" />
                     <span id="lbl-weekly-digest-main">每周一 09:00 (UTC+8) 自动推送「近 7 日真实采样可用率 + 流量池汇总 + 30 天内待续费清单」（复用每日 Cron 游标，零额外定时开销）</span>
                   </label>
                   <label class="qp-field-inline qp-field-indent" id="wrap-weekly-digest-updates">
@@ -1082,7 +1082,7 @@
                 <legend id="legend-resource" class="qp-notify-legend">持续资源异常告警（防挖矿 / 爆盘 / Swap 压力）</legend>
                 <div class="qp-form-stack">
                   <label class="qp-field-inline">
-                    <input type="checkbox" id="cfg-res-alerts-enabled" name="resourceAlertsEnabled" />
+                    <input type="checkbox" id="cfg-res-alerts-enabled" name="resourceAlertsEnabled" class="qp-switch" role="switch" />
                     <span id="lbl-res-enable">启用持续资源异常告警（仅触发与恢复各推一次 · 正常心跳零额外 D1 读）</span>
                   </label>
                   <div class="qp-field-row">
@@ -1128,7 +1128,7 @@
                 <legend id="legend-quiet-hours" class="qp-notify-legend">夜间免打扰 (Quiet Hours)</legend>
                 <div class="qp-form-stack">
                   <label class="qp-field-inline">
-                    <input type="checkbox" id="cfg-quiet-enabled" name="quietHoursEnabled" />
+                    <input type="checkbox" id="cfg-quiet-enabled" name="quietHoursEnabled" class="qp-switch" role="switch" />
                     <span id="lbl-quiet-enable">启用免打扰静默窗口（期间仍记录事件日志，不外发普通/警告通知）</span>
                   </label>
                   <div class="qp-field-row-3">
@@ -1409,7 +1409,7 @@
                 <summary class="qp-im-summary" data-en="Configure Cloudflare Account ID &amp; Read-Only Analytics API Token">配置 Cloudflare Account ID 与只读 Analytics API Token</summary>
                 <form id="cf-usage-form" class="qp-im-body" method="POST" novalidate>
                   <label class="qp-field-inline">
-                    <input type="checkbox" id="cfg-cf-usage-enabled" />
+                    <input type="checkbox" id="cfg-cf-usage-enabled" class="qp-switch" role="switch" />
                     <span data-en="Enable live Cloudflare GraphQL usage queries">启用 Cloudflare 真实额度查询</span>
                   </label>
                   <div class="qp-field-row">

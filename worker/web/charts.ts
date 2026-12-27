@@ -2,16 +2,26 @@ import { bytesPerTrafficGB, fmtGB, fmtRate, fmtTimeCN, trafficUnitLabel } from "
 import { tr } from "./i18n";
 import type { HistoryPoint, SparkPoint } from "./types";
 
+function ringToneClass(strokeVar: string): string {
+  if (strokeVar.includes("rose")) return "qp-ring-crit";
+  if (strokeVar.includes("amber")) return "qp-ring-warn";
+  return "qp-ring-norm";
+}
+
 export function buildRadialGaugeSvg(pctVal: number, strokeVar: string): string {
   const clamped = Math.max(0, Math.min(100, pctVal || 0));
   const r = 16;
   const circ = 2 * Math.PI * r;
   const dash = clamped > 0 ? Math.max((clamped / 100) * circ, 1.5) : 0;
+  const toneCls = ringToneClass(strokeVar);
+  const customStyle =
+    !strokeVar.includes("cyan") && !strokeVar.includes("amber") && !strokeVar.includes("rose")
+      ? ` style="stroke:${strokeVar}"`
+      : "";
   return `
     <svg viewBox="0 0 42 42" class="qp-ring-svg" aria-hidden="true">
-      <circle cx="21" cy="21" r="${r}" fill="none" stroke="var(--ring-track)" stroke-width="3.5"/>
-      <circle cx="21" cy="21" r="${r}" fill="none" stroke="${strokeVar}" stroke-width="3.5"
-        stroke-linecap="round"
+      <circle cx="21" cy="21" r="${r}" class="qp-ring-track"/>
+      <circle cx="21" cy="21" r="${r}" class="qp-ring-arc ${toneCls}"${customStyle}
         stroke-dasharray="${dash.toFixed(1)} ${circ.toFixed(1)}"
         transform="rotate(-90 21 21)"/>
     </svg>
@@ -24,7 +34,7 @@ export function buildCardSparklineSvg(serverId: string, pts: SparkPoint[], isOff
   if (!pts || pts.length < 2) {
     return `
       <svg viewBox="0 0 ${w} ${h}" class="qp-spark-svg" aria-hidden="true">
-        <line x1="0" y1="${h - 4}" x2="${w}" y2="${h - 4}" stroke="var(--border-strong)" stroke-dasharray="3 3"/>
+        <line x1="0" y1="${h - 4}" x2="${w}" y2="${h - 4}" class="qp-spark-empty"/>
       </svg>
     `;
   }
@@ -39,19 +49,19 @@ export function buildCardSparklineSvg(serverId: string, pts: SparkPoint[], isOff
 
   const linePts = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
   const areaPts = `0,${h} ${linePts} ${w},${h}`;
-  const strokeColor = isOffline ? "var(--c-rose)" : "var(--c-cyan)";
+  const stateCls = isOffline ? " is-offline" : "";
   const gradId = `spg-${serverId.replace(/[^a-z0-9_-]/gi, "").replace(/-/g, "_")}`;
 
   return `
-    <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" class="qp-spark-svg" aria-hidden="true">
+    <svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" class="qp-spark-svg${stateCls}" aria-hidden="true">
       <defs>
         <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="${strokeColor}" stop-opacity="0.16"/>
-          <stop offset="100%" stop-color="${strokeColor}" stop-opacity="0.0"/>
+          <stop offset="0%" class="qp-spark-stop-top"/>
+          <stop offset="100%" class="qp-spark-stop-end"/>
         </linearGradient>
       </defs>
       <polygon points="${areaPts}" fill="url(#${gradId})"/>
-      <polyline points="${linePts}" fill="none" stroke="${strokeColor}" stroke-width="1.5" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round"/>
+      <polyline points="${linePts}" class="qp-spark-line"/>
     </svg>
   `;
 }
@@ -127,31 +137,31 @@ export function renderInteractiveCpuChart(
   readout.title = defaultCpuSummary;
 
   box.innerHTML = `
-    <svg id="svg-cpu-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${tr("CPU 与内存历史占用率面积图", "CPU and memory usage history area chart")}">
+    <svg id="svg-cpu-chart" class="qp-chart-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="${tr("CPU 与内存历史占用率面积图", "CPU and memory usage history area chart")}">
       <defs>
         <linearGradient id="modal-cpu-grad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="var(--rx)" stop-opacity="0.24"/>
-          <stop offset="100%" stop-color="var(--rx)" stop-opacity="0.0"/>
+          <stop offset="0%" class="qp-ch-cpu-stop-top"/>
+          <stop offset="100%" class="qp-ch-cpu-stop-end"/>
         </linearGradient>
       </defs>
-      <line x1="${padL}" y1="${padT}" x2="${w - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="3 3"/>
-      <line x1="${padL}" y1="${padT + ph / 2}" x2="${w - padR}" y2="${padT + ph / 2}" stroke="var(--border)" stroke-dasharray="3 3"/>
-      <line x1="${padL}" y1="${padT + ph}" x2="${w - padR}" y2="${padT + ph}" stroke="var(--border-strong)"/>
-      <text x="${padL - 6}" y="${padT + 4}" font-size="11" text-anchor="end" fill="var(--fg-muted)">${yMax}%</text>
-      <text x="${padL - 6}" y="${padT + ph / 2 + 4}" font-size="11" text-anchor="end" fill="var(--fg-muted)">${Math.round(yMax / 2)}%</text>
-      <text x="${padL - 6}" y="${padT + ph + 4}" font-size="11" text-anchor="end" fill="var(--fg-muted)">0%</text>
+      <line x1="${padL}" y1="${padT}" x2="${w - padR}" y2="${padT}" class="qp-ch-grid"/>
+      <line x1="${padL}" y1="${padT + ph / 2}" x2="${w - padR}" y2="${padT + ph / 2}" class="qp-ch-grid"/>
+      <line x1="${padL}" y1="${padT + ph}" x2="${w - padR}" y2="${padT + ph}" class="qp-ch-axis"/>
+      <text x="${padL - 6}" y="${padT + 4}" text-anchor="end" class="qp-ch-label">${yMax}%</text>
+      <text x="${padL - 6}" y="${padT + ph / 2 + 4}" text-anchor="end" class="qp-ch-label">${Math.round(yMax / 2)}%</text>
+      <text x="${padL - 6}" y="${padT + ph + 4}" text-anchor="end" class="qp-ch-label">0%</text>
 
       <polygon points="${cpuArea}" fill="url(#modal-cpu-grad)"/>
-      <polyline points="${memPoly}" fill="none" stroke="var(--tx)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-      <polyline points="${cpuPoly}" fill="none" stroke="var(--rx)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <polyline points="${memPoly}" class="qp-ch-mem-line"/>
+      <polyline points="${cpuPoly}" class="qp-ch-cpu-line"/>
 
-      <line id="cpu-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + ph}" stroke="var(--fg-muted)" stroke-dasharray="2 2" visibility="hidden"/>
-      <circle id="cpu-dot" cx="0" cy="0" r="3.5" fill="var(--rx)" visibility="hidden"/>
-      <circle id="mem-dot" cx="0" cy="0" r="3.5" fill="var(--tx)" visibility="hidden"/>
+      <line id="cpu-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + ph}" class="qp-ch-crosshair" visibility="hidden"/>
+      <circle id="cpu-dot" cx="0" cy="0" r="3.5" class="qp-ch-dot-rx" visibility="hidden"/>
+      <circle id="mem-dot" cx="0" cy="0" r="3.5" class="qp-ch-dot-tx" visibility="hidden"/>
 
-      <text x="${padL}" y="${h - 5}" font-size="11" text-anchor="start" fill="var(--fg-muted)">${tStart}</text>
-      <text x="${padL + pw / 2}" y="${h - 5}" font-size="11" text-anchor="middle" fill="var(--fg-muted)">${tMid}</text>
-      <text x="${w - padR}" y="${h - 5}" font-size="11" text-anchor="end" fill="var(--fg-muted)">${tEnd}</text>
+      <text x="${padL}" y="${h - 5}" text-anchor="start" class="qp-ch-label">${tStart}</text>
+      <text x="${padL + pw / 2}" y="${h - 5}" text-anchor="middle" class="qp-ch-label">${tMid}</text>
+      <text x="${w - padR}" y="${h - 5}" text-anchor="end" class="qp-ch-label">${tEnd}</text>
     </svg>
   `;
 
@@ -270,15 +280,15 @@ export function renderInteractiveTrafficChart(
     const rxArea = `${xAreaAt(0).toFixed(1)},${(padT + ph).toFixed(1)} ${rxTopLine} ${xAreaAt(pts.length - 1).toFixed(1)},${(padT + ph).toFixed(1)}`;
     const txArea = `${totTopLine} ${[...rxTopCoords].reverse().join(" ")}`;
     seriesSvg = `
-      <polygon points="${rxArea}" fill="var(--rx)" fill-opacity="0.22"/>
-      <polygon points="${txArea}" fill="var(--tx)" fill-opacity="0.22"/>
-      <polyline points="${rxTopLine}" fill="none" stroke="var(--rx)" stroke-width="1.5" stroke-linejoin="round"/>
-      <polyline points="${totTopLine}" fill="none" stroke="var(--tx)" stroke-width="1.5" stroke-linejoin="round"/>
+      <polygon points="${rxArea}" class="qp-ch-rx-area"/>
+      <polygon points="${txArea}" class="qp-ch-tx-area"/>
+      <polyline points="${rxTopLine}" class="qp-ch-rx-line"/>
+      <polyline points="${totTopLine}" class="qp-ch-tx-line"/>
     `;
     hoverSvg = `
-      <line id="net-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + ph}" stroke="var(--fg-muted)" stroke-dasharray="2 2" visibility="hidden"/>
-      <circle id="net-rx-dot" cx="0" cy="0" r="3.5" fill="var(--rx)" visibility="hidden"/>
-      <circle id="net-tx-dot" cx="0" cy="0" r="3.5" fill="var(--tx)" visibility="hidden"/>
+      <line id="net-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + ph}" class="qp-ch-crosshair" visibility="hidden"/>
+      <circle id="net-rx-dot" cx="0" cy="0" r="3.5" class="qp-ch-dot-rx" visibility="hidden"/>
+      <circle id="net-tx-dot" cx="0" cy="0" r="3.5" class="qp-ch-dot-tx" visibility="hidden"/>
     `;
   } else {
     const barW = Math.max(2.5, Math.min(18, step * 0.68));
@@ -291,13 +301,13 @@ export function renderInteractiveTrafficChart(
         const yTx = yRx - txH;
         return `
           <g data-bar-idx="${i}">
-            <rect x="${x.toFixed(1)}" y="${yRx.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0, rxH).toFixed(1)}" rx="1.5" fill="var(--rx)" fill-opacity="0.82"/>
-            <rect x="${x.toFixed(1)}" y="${yTx.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0, txH).toFixed(1)}" rx="1.5" fill="var(--tx)" fill-opacity="0.82"/>
+            <rect x="${x.toFixed(1)}" y="${yRx.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0, rxH).toFixed(1)}" rx="1.5" class="qp-ch-rx-bar"/>
+            <rect x="${x.toFixed(1)}" y="${yTx.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(0, txH).toFixed(1)}" rx="1.5" class="qp-ch-tx-bar"/>
           </g>
         `;
       })
       .join("");
-    hoverSvg = `<rect id="net-hover-band" x="0" y="${padT}" width="${step.toFixed(1)}" height="${ph}" rx="3" fill="var(--rx)" fill-opacity="0.12" visibility="hidden"/>`;
+    hoverSvg = `<rect id="net-hover-band" x="0" y="${padT}" width="${step.toFixed(1)}" height="${ph}" rx="3" class="qp-ch-hover-band" visibility="hidden"/>`;
   }
 
   const ariaLabel = useStackedArea
@@ -305,19 +315,19 @@ export function renderInteractiveTrafficChart(
     : tr("分时段上下行流量堆叠柱状图", "Inbound and outbound traffic stacked bar chart");
 
   box.innerHTML = `
-    <svg id="svg-net-chart" viewBox="0 0 ${w} ${h}" role="img" aria-label="${ariaLabel}">
-      <line x1="${padL}" y1="${padT}" x2="${w - padR}" y2="${padT}" stroke="var(--border)" stroke-dasharray="3 3"/>
-      <line x1="${padL}" y1="${padT + ph / 2}" x2="${w - padR}" y2="${padT + ph / 2}" stroke="var(--border)" stroke-dasharray="3 3"/>
-      <line x1="${padL}" y1="${padT + ph}" x2="${w - padR}" y2="${padT + ph}" stroke="var(--border-strong)"/>
+    <svg id="svg-net-chart" class="qp-chart-svg" viewBox="0 0 ${w} ${h}" role="img" aria-label="${ariaLabel}">
+      <line x1="${padL}" y1="${padT}" x2="${w - padR}" y2="${padT}" class="qp-ch-grid"/>
+      <line x1="${padL}" y1="${padT + ph / 2}" x2="${w - padR}" y2="${padT + ph / 2}" class="qp-ch-grid"/>
+      <line x1="${padL}" y1="${padT + ph}" x2="${w - padR}" y2="${padT + ph}" class="qp-ch-axis"/>
       ${useStackedArea ? "" : hoverSvg}
-      <text x="${padL - 6}" y="${padT + 4}" font-size="11" text-anchor="end" fill="var(--fg-muted)">${maxTickLabel}</text>
-      <text x="${padL - 6}" y="${padT + ph / 2 + 4}" font-size="11" text-anchor="end" fill="var(--fg-muted)">${midTickLabel}</text>
-      <text x="${padL - 6}" y="${padT + ph + 4}" font-size="11" text-anchor="end" fill="var(--fg-muted)">0</text>
+      <text x="${padL - 6}" y="${padT + 4}" text-anchor="end" class="qp-ch-label">${maxTickLabel}</text>
+      <text x="${padL - 6}" y="${padT + ph / 2 + 4}" text-anchor="end" class="qp-ch-label">${midTickLabel}</text>
+      <text x="${padL - 6}" y="${padT + ph + 4}" text-anchor="end" class="qp-ch-label">0</text>
       ${seriesSvg}
       ${useStackedArea ? hoverSvg : ""}
-      <text x="${padL}" y="${h - 5}" font-size="11" text-anchor="start" fill="var(--fg-muted)">${tStart}</text>
-      <text x="${padL + pw / 2}" y="${h - 5}" font-size="11" text-anchor="middle" fill="var(--fg-muted)">${tMid}</text>
-      <text x="${w - padR}" y="${h - 5}" font-size="11" text-anchor="end" fill="var(--fg-muted)">${tEnd}</text>
+      <text x="${padL}" y="${h - 5}" text-anchor="start" class="qp-ch-label">${tStart}</text>
+      <text x="${padL + pw / 2}" y="${h - 5}" text-anchor="middle" class="qp-ch-label">${tMid}</text>
+      <text x="${w - padR}" y="${h - 5}" text-anchor="end" class="qp-ch-label">${tEnd}</text>
     </svg>
   `;
 
