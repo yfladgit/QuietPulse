@@ -201,6 +201,13 @@ const WEBHOOK_PRESETS: Record<
 let settingsLoadPromise: Promise<void> | null = null;
 let enrollLoadPromise: Promise<void> | null = null;
 
+const CPU_SCALE_STORAGE_KEY = "qp-cpu-scale";
+let cpuChartScale: "fixed" | "auto" = "fixed";
+let detailHistoryCache: {
+  points: HistoryPoint[];
+  includeDate: boolean;
+  unitBase: 1000 | 1024;
+} | null = null;
 let detailServerId = "";
 let detailRange: "24h" | "7d" | "30d" | "90d" = "24h";
 let detailBillingRows: BillingCycleHistoryItem[] = [];
@@ -654,10 +661,10 @@ function renderHeroKpis(data: OverviewResponse): void {
     <div class="qp-kpi-card">
       <span class="qp-kpi-label">${tr("实时吞吐", "Throughput")}</span>
       <div class="qp-kpi-val qp-kpi-val-sm">
-        <span class="qp-rate-rx">↓ ${fmtRate(totalRxRate)}</span>
+        <span class="qp-rate-rx">↓</span> ${fmtRate(totalRxRate)}
       </div>
       <div class="qp-kpi-foot">
-        <span class="qp-mono qp-rate-tx">↑ ${fmtRate(totalTxRate)}</span>
+        <span class="qp-mono"><span class="qp-rate-tx">↑</span> ${fmtRate(totalTxRate)}</span>
         <span>${tr("近 1 分钟", "last 1 min")}</span>
       </div>
     </div>
@@ -726,7 +733,7 @@ function renderServersView(): void {
   if (fleetAttention.length > 0) {
     alertBadge.hidden = false;
     alertBadge.textContent = String(fleetAttention.length);
-    alertBadge.style.color = "var(--c-amber)";
+    alertBadge.style.color = "var(--warn-fg)";
   } else {
     alertBadge.hidden = true;
   }
@@ -914,22 +921,22 @@ function renderServersView(): void {
           </div>
 
           <div class="qp-spark-wrap">
-            <div class="qp-spark-head">
+            <div class="qp-spark-head" title="${tr(`近期 CPU 峰值 ${latestCpuPeak}%`, `Recent CPU peak ${latestCpuPeak}%`)}">
               <span>${tr("CPU 走势", "CPU trend")}</span>
-              <span>${tr("峰值", "peak")} ${latestCpuPeak}%</span>
+              <span class="qp-rate-badges" title="${tr(`实时速率 · 近期 CPU 峰值 ${latestCpuPeak}%`, `Live rate · Recent CPU peak ${latestCpuPeak}%`)}">
+                <span class="qp-rate-rx">↓ ${isOff ? "0 B/s" : fmtRate(s.rx_rate_bps)}</span>
+                <span class="qp-rate-tx">↑ ${isOff ? "0 B/s" : fmtRate(s.tx_rate_bps)}</span>
+              </span>
             </div>
             ${buildCardSparklineSvg(s.id, s.sparkline, isOff)}
           </div>
 
           <div class="qp-traffic-box">
             <div class="qp-quota-row">
-              <span class="qp-quota-label">${tr("本月流量", "This month")}
-                <span class="qp-rate-badges" title="${tr("实时速率", "Live rate")}">
-                  <span class="qp-rate-rx">↓ ${isOff ? "0 B/s" : fmtRate(s.rx_rate_bps)}</span>
-                  <span class="qp-rate-tx">↑ ${isOff ? "0 B/s" : fmtRate(s.tx_rate_bps)}</span>
-                </span>
-              </span>
+              <span class="qp-quota-label">${tr("本月流量", "This month")}</span>
               <span class="qp-mono qp-quota-val ${s.traffic_pct >= 80 ? "is-warn" : ""}" title="${billingModeLabel(s.billing_mode)} · ${
+                s.traffic_unit_base === 1000 ? "1000 (GB)" : "1024 (GiB)"
+              } · ${
                 s.billing_cycle_type === "rolling_days"
                   ? tr(`每 ${s.billing_cycle_days || 30} 天滚动重置`, `rolling ${s.billing_cycle_days || 30}d reset`)
                   : tr(`每月 ${s.billing_reset_day} 日重置`, `resets on day ${s.billing_reset_day}`)
@@ -959,13 +966,28 @@ function renderServersView(): void {
     .map((s) => {
       const isOff = s.status === "offline";
       const isPending = s.status === "pending";
+      const warnState = !isOff && !isPending && needsAttention(s);
+      const rowState = isOff ? "offline" : isPending ? "pending" : warnState ? "warn" : "ok";
+      const noData = isOff || isPending;
       const memPct = Math.round(pctOf(s.mem_used_bytes, s.mem_total_bytes));
       const diskPct = Math.round(diskSummaryOf(s).pct);
       const exp = expiryInfo(s);
       const muteRem = fmtMuteRemaining(s.muted_until, serverTimeSec);
+      const meterAttr = (pctVal: number) => {
+        if (noData) return "";
+        const clamped = Math.max(0, Math.min(100, pctVal));
+        const colorPart =
+          clamped >= 90
+            ? "--meter-c: var(--c-rose);"
+            : clamped >= 75
+              ? "--meter-c: var(--c-amber);"
+              : "";
+        return ` style="--pct: ${clamped.toFixed(1)}%; ${colorPart}"`;
+      };
+      const meterCls = noData ? "" : " qp-td-meter";
 
       return `
-        <tr class="clickable" data-detail-id="${esc(s.id)}">
+        <tr class="clickable" data-state="${rowState}" data-detail-id="${esc(s.id)}">
           <td data-label="${tr("节点", "Node")}" class="qp-td-lead">
             <div class="qp-td-main">
               <strong>${esc(s.name)}</strong>
@@ -981,16 +1003,17 @@ function renderServersView(): void {
             </div>
           </td>
           <td data-label="${tr("状态", "Status")}" class="qp-nowrap-cell">
-            <span class="${isOff ? "qp-txt-bad" : isPending ? "qp-txt-muted" : "qp-txt-ok"}">
-              ${isOff ? tr("离线", "Offline") : isPending ? tr("等待接入", "Pending") : tr("在线", "Online")}
+            <span class="qp-td-status">
+              <span class="qp-td-dot ${isOff ? "is-offline" : isPending ? "is-pending" : "is-online"}" aria-hidden="true"></span>
+              <span>${isOff ? tr("离线", "Offline") : isPending ? tr("等待接入", "Pending") : tr("在线", "Online")}</span>
             </span>
             <span class="qp-muted-xs qp-mono"> ${fmtAgo(s.last_seen_at, serverTimeSec)}</span>
             ${muteRem ? `<span class="qp-muted-xs"> · ${tr("已静音", "muted")}</span>` : ""}
           </td>
-          <td data-label="CPU" class="num qp-mono qp-nowrap-cell">${isOff || isPending ? "—" : `${s.cpu_pct.toFixed(1)}%`}</td>
-          <td data-label="${tr("内存", "Memory")}" class="num qp-mono qp-nowrap-cell">${isOff || isPending ? "—" : `${memPct}%`}</td>
-          <td data-label="${tr("磁盘", "Disk")}" class="num qp-mono qp-nowrap-cell">${isOff || isPending ? "—" : `${diskPct}%`}</td>
-          <td data-label="${tr("实时速率", "Live Rate")}" class="num qp-mono qp-rate-cell">↓${isOff || isPending ? "0 B/s" : fmtRate(s.rx_rate_bps)} ↑${isOff || isPending ? "0 B/s" : fmtRate(s.tx_rate_bps)}</td>
+          <td data-label="CPU" class="num qp-mono qp-nowrap-cell${meterCls}"${meterAttr(s.cpu_pct)}>${noData ? "—" : `${s.cpu_pct.toFixed(1)}%`}</td>
+          <td data-label="${tr("内存", "Memory")}" class="num qp-mono qp-nowrap-cell${meterCls}"${meterAttr(memPct)}>${noData ? "—" : `${memPct}%`}</td>
+          <td data-label="${tr("磁盘", "Disk")}" class="num qp-mono qp-nowrap-cell${meterCls}"${meterAttr(diskPct)}>${noData ? "—" : `${diskPct}%`}</td>
+          <td data-label="${tr("实时速率", "Live Rate")}" class="num qp-mono qp-rate-cell">↓${noData ? "0 B/s" : fmtRate(s.rx_rate_bps)} ↑${noData ? "0 B/s" : fmtRate(s.tx_rate_bps)}</td>
           <td data-label="${tr("本月流量", "Monthly Traffic")}" class="qp-mono qp-nowrap-cell">
             <span class="${s.traffic_pct >= 80 ? "qp-txt-warn" : ""}">
               ${fmtGB(s.cycle_billable_bytes, s.traffic_unit_base)} / ${s.monthly_quota_gb} ${trafficUnitLabel(s.traffic_unit_base)} (${s.traffic_pct}%)
@@ -1226,13 +1249,13 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
     const remVal = computeServerRemainingValue(srv, loadCustomFxRates());
     const remValSuffix =
       remVal && remVal.valueCny > 0
-        ? ` <span class="qp-spec-muted">· ${tr("剩余估值", "Rem. value")} ≈ ${
+        ? ` <span class="qp-seg qp-spec-muted">· ${tr("剩余估值", "Rem. value")} ≈ ${
             remVal.currency !== "CNY"
               ? `${currencySymbol(remVal.currency)}${remVal.valueInCurrency.toFixed(2)} (¥${remVal.valueCny.toFixed(0)})`
               : `¥${remVal.valueCny.toFixed(2)}`
           }</span>`
         : "";
-    expiryHtml = `<span class="${isWarn ? "qp-spec-warn" : ""}">${esc(srv.expiry_date)} (${remTxt})${priceSuffix}</span>${autoSuffix}${remValSuffix}`;
+    expiryHtml = `<span class="qp-seg ${isWarn ? "qp-spec-warn" : ""}">${esc(srv.expiry_date)} (${remTxt})</span>${priceSuffix ? ` <span class="qp-seg ${isWarn ? "qp-spec-warn" : ""}">${priceSuffix.trim()}</span>` : ""}${autoSuffix}${remValSuffix}`;
   }
 
   const cycleDescHtml =
@@ -1248,9 +1271,9 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
       <h3 class="qp-spec-title">${tr("硬件与系统", "Hardware & System")}</h3>
       <dl class="qp-spec-list">
         <dt>${tr("处理器", "CPU")}</dt>
-        <dd>${cpuModelHtml}</dd>
+        <dd class="qp-spec-sans">${cpuModelHtml}</dd>
         <dt>${tr("规格", "Cores")}</dt>
-        <dd>${srv.cpu_cores || 1} vCPU${srv.arch ? ` · ${esc(srv.arch)}` : ""}</dd>
+        <dd><span class="qp-seg">${srv.cpu_cores || 1} vCPU</span>${srv.arch ? ` <span class="qp-seg qp-spec-muted">· ${esc(srv.arch)}</span>` : ""}</dd>
         <dt>${tr("内存", "Memory")}</dt>
         <dd>${memHtml}</dd>
         <dt>Swap</dt>
@@ -1258,9 +1281,9 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
         <dt>${tr("磁盘", "Disk")}</dt>
         <dd>${diskHtml}</dd>
         <dt>${tr("系统", "OS")}</dt>
-        <dd>${esc(srv.os_info || "—")}</dd>
+        <dd class="qp-spec-sans">${esc(srv.os_info || "—")}</dd>
         <dt>${tr("内核", "Kernel")}</dt>
-        <dd>${esc(srv.kernel_info || "—")}</dd>
+        <dd class="qp-spec-sans">${esc(srv.kernel_info || "—")}</dd>
         <dt>${tr("负载", "Load")}</dt>
         <dd>${loadHtml}</dd>
         <dt>Steal / IO Wait</dt>
@@ -1277,18 +1300,23 @@ function renderDetailHeaderAndSpecs(srv: ClientServer): void {
       <h3 class="qp-spec-title">${tr("Agent 与计费", "Agent & Billing")}</h3>
       <dl class="qp-spec-list">
         <dt>Agent</dt>
-        <dd>${agentVerHtml} <span class="qp-spec-muted">· ${srv.report_interval_sec}s</span></dd>
+        <dd>${agentVerHtml} <span class="qp-seg qp-spec-muted">· ${srv.report_interval_sec}s</span></dd>
         <dt>${tr("运行环境", "Runtime")}</dt>
-        <dd>${runtimeHtml}</dd>
+        <dd class="qp-spec-sans">${runtimeHtml}</dd>
         <dt>${tr("网卡", "NIC")}</dt>
         <dd>${nicHtml}</dd>
         <dt>${tr("离线阈值", "Offline alert")}</dt>
-        <dd>${srv.is_domestic ? tr("国内", "China") : tr("海外", "Overseas")} · ${Math.round(srv.offline_threshold_sec / 60)}m</dd>
-        <dt>${tr("月流量", "Traffic")}</dt>
+        <dd><span class="qp-seg">${srv.is_domestic ? tr("国内", "China") : tr("海外", "Overseas")}</span> <span class="qp-seg qp-spec-muted">· ${Math.round(srv.offline_threshold_sec / 60)}m</span></dd>
+        <dt>${tr("计费模式", "Billing")}</dt>
         <dd>
-          ${billingModeLabel(srv.billing_mode)} · ${cycleDescHtml} (${tzLabel} · ${unitBaseTag}${srv.exclude_from_total ? tr(" · 不计入总池", " · excl.") : ""}) ·
-          <span class="qp-nowrap">${fmtGB(srv.cycle_billable_bytes, srv.traffic_unit_base)}/${srv.monthly_quota_gb} ${unitLabel}</span>
-          <span class="qp-spec-muted">(<span class="qp-nowrap">↓${fmtGB(srv.cycle_rx_bytes, srv.traffic_unit_base)}</span> / <span class="qp-nowrap">↑${fmtGB(srv.cycle_tx_bytes, srv.traffic_unit_base)}</span>)</span>
+          <span class="qp-seg">${billingModeLabel(srv.billing_mode)}</span>
+          <span class="qp-seg qp-spec-muted">· ${cycleDescHtml}</span>
+          <span class="qp-seg qp-spec-muted">· ${tzLabel} · ${unitBaseTag}${srv.exclude_from_total ? tr(" · 不计入总池", " · excl.") : ""}</span>
+        </dd>
+        <dt>${tr("本期用量", "Usage")}</dt>
+        <dd>
+          <span class="qp-seg">${fmtGB(srv.cycle_billable_bytes, srv.traffic_unit_base)} / ${srv.monthly_quota_gb} ${unitLabel}</span>
+          <span class="qp-seg qp-spec-muted">(↓${fmtGB(srv.cycle_rx_bytes, srv.traffic_unit_base)} / ↑${fmtGB(srv.cycle_tx_bytes, srv.traffic_unit_base)})</span>
         </dd>
         <dt>${tr("到期", "Expiry")}</dt>
         <dd>${expiryHtml}</dd>
@@ -1420,6 +1448,42 @@ function renderChartLoadError(message: string): void {
   $("chart-net-readout").textContent = message;
 }
 
+function syncCpuScaleUi(): void {
+  const btn = $("cpu-scale-toggle") as HTMLButtonElement;
+  btn.setAttribute("aria-pressed", cpuChartScale === "auto" ? "true" : "false");
+}
+
+function initCpuScaleControl(): void {
+  try {
+    const saved = localStorage.getItem(CPU_SCALE_STORAGE_KEY);
+    if (saved === "auto" || saved === "fixed") {
+      cpuChartScale = saved;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  syncCpuScaleUi();
+}
+
+function renderDetailChartsFromCache(): void {
+  if (!detailHistoryCache) return;
+  const { points, includeDate, unitBase } = detailHistoryCache;
+  renderInteractiveCpuChart(
+    $("chart-cpu-box"),
+    $("chart-load-readout"),
+    points,
+    includeDate,
+    cpuChartScale
+  );
+  renderInteractiveTrafficChart(
+    $("chart-net-box"),
+    $("chart-net-readout"),
+    points,
+    includeDate,
+    unitBase
+  );
+}
+
 async function loadDetailHistory(nocache = false): Promise<void> {
   const reqSeq = ++historyReqSeq;
   if (historyAbortCtrl) {
@@ -1427,6 +1491,7 @@ async function loadDetailHistory(nocache = false): Promise<void> {
   }
   const ctrl = new AbortController();
   historyAbortCtrl = ctrl;
+  detailHistoryCache = null;
 
   $("chart-cpu-box").innerHTML = `<div class="qp-muted-xs">${tr("加载中…", "Loading…")}</div>`;
   $("chart-net-box").innerHTML = `<div class="qp-muted-xs">${tr("加载中…", "Loading…")}</div>`;
@@ -1462,14 +1527,8 @@ async function loadDetailHistory(nocache = false): Promise<void> {
     const includeDate = detailRange !== "24h";
     const activeSrv = serversCache.find((s) => s.id === detailServerId);
     const unitBase: 1000 | 1024 = activeSrv?.traffic_unit_base === 1000 ? 1000 : 1024;
-    renderInteractiveCpuChart($("chart-cpu-box"), $("chart-load-readout"), data.points, includeDate);
-    renderInteractiveTrafficChart(
-      $("chart-net-box"),
-      $("chart-net-readout"),
-      data.points,
-      includeDate,
-      unitBase
-    );
+    detailHistoryCache = { points: data.points, includeDate, unitBase };
+    renderDetailChartsFromCache();
   } catch (err) {
     if (reqSeq !== historyReqSeq) return;
     if (err instanceof DOMException && err.name === "AbortError") return;
@@ -1519,7 +1578,7 @@ async function loadAndRenderEvents(): Promise<void> {
       return;
     }
     if (!resp.ok) {
-      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--c-amber);">${tr(`加载失败 (HTTP ${resp.status})`, `Failed to load (HTTP ${resp.status})`)}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--warn-fg);">${tr(`加载失败 (HTTP ${resp.status})`, `Failed to load (HTTP ${resp.status})`)}</td></tr>`;
       return;
     }
     const data = (await resp.json()) as { ok: boolean; events: EventRecord[] };
@@ -1588,7 +1647,7 @@ async function loadAndRenderEvents(): Promise<void> {
     tbody.innerHTML = rows.join("");
   } catch {
     if (reqId !== eventsRequestSeq) return;
-    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--c-amber);">${tr("网络异常，加载失败", "Network error")}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" style="text-align: center; padding: 2rem; color: var(--warn-fg);">${tr("网络异常，加载失败", "Network error")}</td></tr>`;
   }
 }
 
@@ -4082,6 +4141,7 @@ function toggleUiLanguage(): void {
 async function bootstrap(): Promise<void> {
   applyStaticDomTranslations();
   initThemeControls();
+  initCpuScaleControl();
   $("btn-lang-toggle").addEventListener("click", toggleUiLanguage);
   $("btn-auth-lang").addEventListener("click", toggleUiLanguage);
   setupDialogEnhancements($("detail-dialog") as HTMLDialogElement);
@@ -4777,6 +4837,45 @@ async function bootstrap(): Promise<void> {
     await closeDialogSmooth($("detail-dialog") as HTMLDialogElement);
     openEditorDialog(id);
   });
+
+  $("cpu-scale-toggle").addEventListener("click", () => {
+    cpuChartScale = cpuChartScale === "auto" ? "fixed" : "auto";
+    try {
+      localStorage.setItem(CPU_SCALE_STORAGE_KEY, cpuChartScale);
+    } catch {
+      // ignore storage errors
+    }
+    syncCpuScaleUi();
+    if (detailHistoryCache) {
+      renderInteractiveCpuChart(
+        $("chart-cpu-box"),
+        $("chart-load-readout"),
+        detailHistoryCache.points,
+        detailHistoryCache.includeDate,
+        cpuChartScale
+      );
+    }
+  });
+
+  if (typeof ResizeObserver === "function") {
+    let chartResizeRaf = 0;
+    let lastChartWidth = 0;
+    const cpuBox = $("chart-cpu-box");
+    const ro = new ResizeObserver(() => {
+      const w = Math.round(cpuBox.clientWidth);
+      if (!w || w === lastChartWidth || !detailHistoryCache) return;
+      lastChartWidth = w;
+      if (chartResizeRaf) cancelAnimationFrame(chartResizeRaf);
+      chartResizeRaf = requestAnimationFrame(() => {
+        chartResizeRaf = 0;
+        const dlg = $("detail-dialog") as HTMLDialogElement;
+        if (dlg.open && detailHistoryCache) {
+          renderDetailChartsFromCache();
+        }
+      });
+    });
+    ro.observe(cpuBox);
+  }
 
   document.querySelectorAll<HTMLButtonElement>(".range-pill").forEach((btn) => {
     btn.addEventListener("click", () => {

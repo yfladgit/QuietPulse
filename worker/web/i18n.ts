@@ -71,7 +71,7 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
   "filter-lbl-attention": { zh: "需关注", en: "Attention" },
   "mode-lbl-cards": { zh: "卡片", en: "Cards" },
   "mode-lbl-table": { zh: "表格", en: "Table" },
-  "btn-add-menu-lbl": { zh: "+ 添加节点", en: "+ Add Node" },
+  "btn-add-menu-lbl": { zh: "添加节点", en: "Add Node" },
   "empty-title": { zh: "还没有节点", en: "No nodes yet" },
   "empty-desc": {
     zh: "添加第一台服务器，几分钟即可开始监控 Linux / OpenWrt / FreeBSD 主机。",
@@ -264,6 +264,7 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
   "range-30d": { zh: "30 天", en: "30d" },
   "range-90d": { zh: "90 天", en: "90d" },
   "chart-cpu-title": { zh: "CPU 与内存", en: "CPU & Memory" },
+  "cpu-scale-toggle": { zh: "自适应", en: "Auto scale" },
   "chart-net-title": { zh: "网络流量", en: "Network Traffic" },
   "btn-editor-cancel": { zh: "取消", en: "Cancel" },
   "btn-editor-submit": { zh: "保存", en: "Save" },

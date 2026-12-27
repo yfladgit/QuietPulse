@@ -206,8 +206,9 @@
                 <span id="mode-lbl-table">表格</span>
               </button>
             </div>
-            <button type="button" id="btn-add-menu" class="qp-btn qp-btn-primary qp-btn-sm" popovertarget="add-menu" aria-haspopup="menu" aria-expanded="false">
-              <span id="btn-add-menu-lbl">+ 添加节点</span>
+            <button type="button" id="btn-add-menu" class="qp-btn qp-btn-primary qp-btn-sm" popovertarget="add-menu" aria-haspopup="menu" aria-expanded="false" aria-label="添加节点" data-en-aria="Add node">
+              <span aria-hidden="true">+</span>
+              <span id="btn-add-menu-lbl" class="qp-btn-label">添加节点</span>
             </button>
             <div id="add-menu" popover="auto" class="qp-menu qp-menu-wide">
               <div class="qp-menu-list" focusgroup="menu nomemory" aria-labelledby="btn-add-menu">
@@ -265,7 +266,7 @@
               <tr>
                 <th id="th-srv-region">服务器 / 区域</th>
                 <th id="th-srv-status">状态 / 心跳</th>
-                <th class="num">CPU (Load)</th>
+                <th class="num">CPU</th>
                 <th id="th-srv-mem" class="num">内存</th>
                 <th id="th-srv-disk" class="num">磁盘</th>
                 <th id="th-srv-rate" class="num">近1m均速</th>
@@ -452,7 +453,7 @@
             </div>
 
             <div class="qp-form-stack">
-              <div class="qp-field-row" style="align-items: center;">
+              <div class="qp-field-row">
                 <label class="qp-field-inline qp-master-toggle" style="margin: 0;">
                   <input type="checkbox" id="cfg-notify-enabled" name="enabled" checked />
                   <span id="lbl-notify-master">启用全局告警推送（离线 / 恢复 / 流量 80%&95% / OOM / 资源 / 到期）</span>
@@ -472,26 +473,28 @@
               <fieldset class="qp-notify-group">
                 <legend id="legend-email" class="qp-notify-legend">邮件通道（可选）</legend>
                 <div class="qp-form-stack">
-                  <label class="qp-field">
-                    <span id="lbl-email-driver">主邮件发送驱动</span>
-                    <select id="cfg-notify-provider" name="provider">
-                      <option id="opt-prov-cf" value="cf_email">Cloudflare Email Sending (原生 send_email 绑定，零第三方依赖)</option>
-                      <option id="opt-prov-smtp" value="smtp">通用 SMTP 直连（QQ / 163 / 企业邮箱 / Gmail · 465 / 587 / 2525）</option>
-                      <option id="opt-prov-resend" value="resend">Resend HTTP API (不改动主域名已有 MX 记录)</option>
-                      <option id="opt-prov-brevo" value="brevo">Brevo HTTP API (不改动主域名已有 MX 记录)</option>
-                      <option id="opt-prov-none" value="none">不启用邮件（仅用下方即时通讯 / App 推送通道）</option>
-                      <option id="opt-prov-console" value="console">仅记录事件日志 (本地调试 / 暂不外发)</option>
-                    </select>
-                  </label>
+                  <div class="qp-field-row qp-email-driver-row">
+                    <label class="qp-field">
+                      <span id="lbl-email-driver">主邮件发送驱动</span>
+                      <select id="cfg-notify-provider" name="provider">
+                        <option id="opt-prov-cf" value="cf_email">Cloudflare Email Sending (原生 send_email 绑定，零第三方依赖)</option>
+                        <option id="opt-prov-smtp" value="smtp">通用 SMTP 直连（QQ / 163 / 企业邮箱 / Gmail · 465 / 587 / 2525）</option>
+                        <option id="opt-prov-resend" value="resend">Resend HTTP API (不改动主域名已有 MX 记录)</option>
+                        <option id="opt-prov-brevo" value="brevo">Brevo HTTP API (不改动主域名已有 MX 记录)</option>
+                        <option id="opt-prov-none" value="none">不启用邮件（仅用下方即时通讯 / App 推送通道）</option>
+                        <option id="opt-prov-console" value="console">仅记录事件日志 (本地调试 / 暂不外发)</option>
+                      </select>
+                    </label>
 
-                  <div id="email-template-wrap" class="qp-field">
-                    <label for="cfg-email-template" data-en="Email format">邮件排版样式</label>
-                    <select id="cfg-email-template" name="emailTemplate">
-                      <option value="card_html" data-en="HTML card + plain text fallback (recommended)">卡片式 HTML + 纯文本兼容（推荐）</option>
-                      <option value="plain_standard" data-en="Standard plain text (default)">标准纯文本（默认）</option>
-                      <option value="plain_compact" data-en="Compact plain text">极简纯文本</option>
-                    </select>
-                    <span class="qp-field-hint" data-en="Applies to SMTP, Cloudflare Email, Resend and Brevo. Card HTML uses inline CSS with zero external assets.">适用于 SMTP、Cloudflare Email、Resend 与 Brevo；卡片 HTML 仅用内联样式、零外链资源。</span>
+                    <div id="email-template-wrap" class="qp-field">
+                      <label for="cfg-email-template" data-en="Email format">邮件排版样式</label>
+                      <select id="cfg-email-template" name="emailTemplate">
+                        <option value="card_html" data-en="HTML card + plain text fallback (recommended)">卡片式 HTML + 纯文本兼容（推荐）</option>
+                        <option value="plain_standard" data-en="Standard plain text (default)">标准纯文本（默认）</option>
+                        <option value="plain_compact" data-en="Compact plain text">极简纯文本</option>
+                      </select>
+                      <span class="qp-field-hint" data-en="Applies to SMTP, Cloudflare Email, Resend and Brevo. Card HTML uses inline CSS with zero external assets.">适用于 SMTP、Cloudflare Email、Resend 与 Brevo；卡片 HTML 仅用内联样式、零外链资源。</span>
+                    </div>
                   </div>
 
                   <div id="smtp-config-box" class="qp-smtp-box" hidden>
@@ -1190,7 +1193,7 @@
               <div class="qp-notify-aside-btns">
                 <button type="submit" form="notify-form" id="btn-save-notify" class="qp-btn qp-btn-primary qp-btn-block">保存</button>
                 <button type="button" id="btn-test-notify" class="qp-btn qp-btn-ghost qp-btn-block">发送测试</button>
-                <button type="button" id="btn-send-digest" class="qp-btn qp-btn-ghost qp-btn-block">立即发送周报</button>
+                <button type="button" id="btn-send-digest" class="qp-btn qp-btn-text qp-btn-block">立即发送周报</button>
               </div>
               <div id="notify-msg" class="qp-status-note" role="status" aria-live="polite" hidden></div>
             </div>
@@ -1562,8 +1565,9 @@
           <div class="qp-chart-head">
             <h3 id="chart-cpu-title">CPU 与内存占用率趋势</h3>
             <div class="qp-legend">
-              <span><i style="background: var(--c-cyan)"></i>CPU</span>
-              <span><i style="background: var(--c-violet)"></i>RAM %</span>
+              <span><i style="background: var(--rx)"></i>CPU</span>
+              <span><i style="background: var(--tx)"></i>RAM %</span>
+              <button type="button" id="cpu-scale-toggle" class="qp-chip-toggle" aria-pressed="false">自适应</button>
             </div>
             <span id="chart-load-readout" class="qp-chart-readout qp-mono"></span>
           </div>
@@ -1574,8 +1578,8 @@
           <div class="qp-chart-head">
             <h3 id="chart-net-title">分时段网络流量消耗</h3>
             <div class="qp-legend">
-              <span><i style="background: var(--c-emerald)"></i>RX</span>
-              <span><i style="background: var(--c-indigo)"></i>TX</span>
+              <span><i style="background: var(--rx)"></i>RX</span>
+              <span><i style="background: var(--tx)"></i>TX</span>
             </div>
             <span id="chart-net-readout" class="qp-chart-readout qp-mono"></span>
           </div>
