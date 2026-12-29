@@ -19,9 +19,9 @@
 
 - **只读、无远控、零入站**：Go 静态二进制只读采集状态并单向上报，没有 WebSSH、不能下发远程命令、不自动更新，主机不开任何监听端口，也不发 Ping/TCP 主动拨测。
 - **零中心机，CF 免费套餐够跑**：每 60 秒一次短连接上报（发完即断），断网时内存自动缓存 2–3 小时并在恢复后补传。按 60 秒默认间隔，6–10 台约占 D1 免费日写额 27%–44%，20 台约 88%（节点更多可将间隔调至 120 秒）。
-- **把月流量与成本算准**：支持单向 / 双向 / 取大值、自然月与固定天数滚动周期（如每 30 天）、`1000` (GB) 与 `1024` (GiB) 进制、独立计费时区与重启续算；自动过滤 Docker / WAF / WireGuard 等虚拟网桥并去重 ZFS 同池容量；支持 **24 期历史账单归档与 CSV 导出**、离线多币种持机成本、剩余价值估值、可选自动顺延到期日与一键导出 **`.ics` 续费日历**。
-- **全通道告警 + 分级防误报**：支持 Cloudflare 邮件、**通用 SMTP 直连**（QQ / 163 / 企业邮箱 / Gmail / Outlook，附带卡片 HTML / 标准 / 极简 3 套邮件模板）、Resend、Brevo，以及企业微信、Telegram、Bark、飞书、钉钉、Discord、Ntfy 与 **自定义模板 Webhook**（内置 Server酱 / Gotify / PushPlus / WxPusher / Slack 预设）并行推送（面板直配均 AES-256-GCM 加密）。支持节点多标签分组筛选、**单节点告警阈值覆盖**、**夜间静默窗口（Quiet Hours，紧急告警自动穿透）**、国内节点 12 分钟防抖、内核 OOM、CPU/IO Wait/磁盘/Inode/只读文件系统（ROFS）/Swap/TCP 连接数持续异常告警、硬件温度（可选）、单节点维护静音与每周摘要。
-- **跨平台、免密且可扩展**：单条安装脚本兼容常规 Linux（`amd64`/`arm64` 及可选 32 位 `armv7`）、非特权 LXC 容器、Alpine（OpenRC）、OpenWrt 软路由与 FreeBSD，并支持基于上报响应 `Date` 头的零外联时钟校准与嵌套容器真实核数识别；面板原生中/英双语、深浅主题、支持指纹 / Face ID（Passkey）免密登录、脱敏配置备份、可按节点范围授权的 `qpro_` 只读令牌（附官方 [iOS Scriptable](docs/widgets/quietpulse-scriptable.js)、[macOS SwiftBar](docs/widgets/quietpulse-swiftbar.1m.sh) 与 [Homepage](docs/widgets/homepage-customapi.yaml) 模板）与可选 Cloudflare GraphQL 真实免费额度面板。
+- **把月流量与成本算准**：支持单向 / 双向 / 取大值、自然月与固定天数滚动周期（如每 30 天）、`1000` (GB) 与 `1024` (GiB) 进制、独立计费时区、重启续算与**纯前端周期流量燃尽超额预测**；自动过滤 Docker / WAF / WireGuard 等虚拟网桥并去重 ZFS 同池容量；支持总览 8 维排序、**多节点原子批量治理**（维护静音 / 标签 / 间隔阈值）、**24 期历史账单归档与 CSV 导出**、离线多币种持机成本、剩余价值估值、可选自动顺延到期日与一键导出 **`.ics` 续费日历**。
+- **全通道告警 + 恢复上下文 + 审计检索**：支持 Cloudflare 邮件、**通用 SMTP 直连**（QQ / 163 / 企业邮箱 / Gmail / Outlook，附带卡片 HTML / 标准 / 极简 3 套邮件模板）、Resend、Brevo，以及企业微信、Telegram、Bark、飞书、钉钉、Discord、Ntfy 与 **自定义模板 Webhook**（内置 Server酱 / Gotify / PushPlus / WxPusher / Slack 预设）并行推送（面板直配均 AES-256-GCM 加密）。支持节点多标签分组筛选、**单节点告警阈值覆盖**、**夜间静默窗口（Quiet Hours，紧急告警自动穿透）**、国内节点 12 分钟防抖、内核 OOM、7 类持续资源异常告警与**恢复通知自动附带持续时长与峰值**、事件页服务端多维检索（含投递失败与系统审计）及防公式注入 CSV 导出、硬件温度（可选）、单节点维护静音与每周摘要。
+- **跨平台、免密且可扩展**：单条安装脚本兼容常规 Linux（`amd64`/`arm64` 及可选 32 位 `armv7`）、非特权 LXC 容器、Alpine（OpenRC）、OpenWrt 软路由与 FreeBSD，支持 `--upgrade-only --interval 120s` 无损调参并自动同步至面板与 `3×` 离线阈值护栏，内置零外联 HTTP `Date` 时钟校准与嵌套容器真实核数识别；面板原生中/英双语、深浅主题、支持指纹 / Face ID（Passkey）免密登录、脱敏配置备份、可按节点白名单与可选有效期授权的 `qpro_` 只读令牌（附官方 [iOS Scriptable](docs/widgets/quietpulse-scriptable.js)、[macOS SwiftBar](docs/widgets/quietpulse-swiftbar.1m.sh) 与 [Homepage](docs/widgets/homepage-customapi.yaml) 模板）与 D1 免费额度精准预警/可选 Cloudflare GraphQL 真实用量面板。
 
 ---
 

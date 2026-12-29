@@ -4760,6 +4760,11 @@ input.qp-input[aria-invalid="true"] {
   .qp-filter-pills {
     inline-size: 100%;
   }
+  .qp-events-toolbar .qp-filter-pills {
+    flex-wrap: wrap;
+    overflow: visible;
+    row-gap: 0.25rem;
+  }
   .qp-pill {
     padding: 0.28rem 0.55rem;
     font-size: var(--fs-xs);

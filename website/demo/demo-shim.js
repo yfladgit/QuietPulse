@@ -1,6 +1,6 @@
 /* =========================================================================
    QuietPulse Zero-Backend Interactive Static Demo Shim
-   Intercepts /api/v1/* in browser memory so the authentic v1.6.1 QuietPulse
+   Intercepts /api/v1/* in browser memory so the authentic v1.7.0 QuietPulse
    dashboard runs with zero servers, zero secrets, and zero external requests.
    ========================================================================= */
 (function initQuietPulseDemo() {
@@ -10,7 +10,7 @@
   const GB_BIN = 1024 ** 3;
   const GB_DEC = 1_000_000_000;
   const MB = 1024 ** 2;
-  const WORKER_VERSION = "1.6.1";
+  const WORKER_VERSION = "1.7.0";
   const DEMO_ORIGIN = "https://pulse.example.com";
 
   // Allow explicit ?theme=dark or ?theme=light embed/link override (per Modern Web Guidance)
@@ -322,6 +322,9 @@
         primary_nic: "eth0",
         billing_mode: "tx_only",
         billing_reset_day: 5,
+        billing_cycle_type: "rolling_days",
+        billing_cycle_days: 30,
+        billing_anchor_date: futureDateStr(-15, 480),
         monthly_quota_gb: 1000,
         traffic_unit_base: 1024,
         billing_tz_offset_min: 480,
@@ -332,7 +335,7 @@
         price_label: "¥99/年",
         offline_threshold_sec: 720,
         report_interval_sec: 60,
-        notes: "国内主力业务 · 12m 晚高峰防抖缓存保护（83.4% 预警 + 6 天到期）",
+        notes: "国内主力业务 · 12m 晚高峰防抖缓存保护（83.4% 预警 + 预计超额 + 6 天到期）",
         tags: ["国内", "prod"],
         alert_overrides: {},
         status: "online",
@@ -645,6 +648,20 @@
 
     const events = [
       {
+        id: 109,
+        ts: t - 42 * 60,
+        server_id: "cn-shanghai",
+        server_name: "CN-Shanghai-ECS",
+        category: "resource",
+        severity: "warn",
+        title: "磁盘空间预警 (/data 86.2%)",
+        title_en: "Disk space warning (/data 86.2%)",
+        detail: "挂载点 /data 使用率达到 86.2%（投递失败原因: Webhook 上游 502 超时；将在冷却后自动重试）。",
+        detail_en: "Mount /data usage reached 86.2% (Delivery failed: Webhook upstream 502 timeout; will retry after cooldown).",
+        notified: -1,
+        notify_channel: "custom_webhook",
+      },
+      {
         id: 108,
         ts: t - 16 * 60,
         server_id: "us-lax-backup",
@@ -665,10 +682,10 @@
         server_name: "Oracle-Seoul-ARM",
         category: "resource",
         severity: "ok",
-        title: "CPU 持续高负载已恢复",
-        title_en: "Sustained high CPU recovered",
-        detail: "连续 6 分钟 CPU ≥ 90%（容器镜像构建峰值）现已回落至 19.4%，状态位清零，防挖矿边沿监测恢复正常。",
-        detail_en: "CPU stayed ≥ 90% for 6 minutes during container build and has returned to 19.4%.",
+        title: "CPU 持续高负载已恢复 (19.4% · 历时 6分钟 · 峰值 96.4%)",
+        title_en: "CPU recovered (19.4% · lasted 6m · peak 96.4%)",
+        detail: "CPU 已回落至 19.4%，异常持续 6分钟，期间峰值 96.4%（容器镜像构建），状态位清零恢复正常。",
+        detail_en: "CPU returned to 19.4% after 6m high load (peak 96.4% during container build); alert cleared.",
         notified: 1,
         notify_channel: "telegram",
       },
@@ -742,6 +759,21 @@
         notified: 1,
         notify_channel: "cf_email, telegram",
       },
+      {
+        id: 101,
+        ts: t - 5 * 86400,
+        server_id: "system",
+        server_name: "QuietPulse 安全",
+        server_name_en: "QuietPulse Security",
+        category: "system",
+        severity: "info",
+        title: "已签发只读 API 令牌",
+        title_en: "Issued read-only API token",
+        detail: "已通过管理员口令确认签发只读令牌「Homepage Prod Group (Demo)」(qpro_demo2...4c1e)，范围：限定 2 台节点白名单，有效期 30 天。",
+        detail_en: "Issued read-only token 'Homepage Prod Group (Demo)' (qpro_demo2...4c1e), scope: 2 nodes, expires in 30 days.",
+        notified: 0,
+        notify_channel: "",
+      },
     ];
 
     const todayStr = futureDateStr(0, 480);
@@ -770,6 +802,7 @@
           include_notes: false,
           allowed_server_ids: [],
           created_at: t - 5 * 86400,
+          expires_at: null,
         },
         {
           id: "demo0002e6f70819",
@@ -778,6 +811,16 @@
           include_notes: false,
           allowed_server_ids: ["tokyo-edge-01", "oracle-seoul"],
           created_at: t - 2 * 86400,
+          expires_at: t + 28 * 86400,
+        },
+        {
+          id: "demo000399aabbcc",
+          label: "Temp Audit Token (Demo)",
+          hint: "qpro_demo3...f012",
+          include_notes: false,
+          allowed_server_ids: ["cn-shanghai"],
+          created_at: t - 8 * 86400,
+          expires_at: t - 3600,
         },
       ],
       cfUsage: {
@@ -1151,10 +1194,25 @@
     if (path === "/api/v1/overview" && method === "GET") {
       tickTelemetry();
       const sorted = [...state.servers].sort((a, b) => a.sort_order - b.sort_order);
-      const nCount = Math.max(1, sorted.length);
-      const estDailyReports = 1440 * nCount;
-      const estDailyWrites = estDailyReports * 3 + 120 * nCount + 25;
-      const estDailyReads = 1440 * (nCount + 2) + estDailyReports * 6;
+      const activeCount = sorted.length;
+      const estDailyReports = Math.round(
+        sorted.reduce((acc, s) => acc + 86400 / Math.max(30, s.report_interval_sec || 60), 0)
+      );
+      const estDailyWrites = estDailyReports * 3 + 120 * activeCount + 25;
+      const estDailyReads = 1440 * (activeCount + 3) + estDailyReports * 6;
+      const writesPct = Math.round((estDailyWrites / 100000) * 1000) / 10;
+      const readsPct = Math.round((estDailyReads / 5000000) * 1000) / 10;
+      const warningLevel = writesPct >= 90 ? "critical" : writesPct >= 75 ? "warn" : "ok";
+      let recommendedIntervalSec = null;
+      if (warningLevel !== "ok" && activeCount > 0) {
+        recommendedIntervalSec = 600;
+        for (const cand of [90, 120, 150, 180, 240, 300, 600]) {
+          if (Math.round((86400 / cand) * activeCount) * 3 + 120 * activeCount + 25 < 75000) {
+            recommendedIntervalSec = cand;
+            break;
+          }
+        }
+      }
       return jsonResponse({
         ok: true,
         worker_version: WORKER_VERSION,
@@ -1167,10 +1225,12 @@
         d1_budget_estimate: {
           daily_writes: estDailyWrites,
           daily_writes_limit: 100000,
-          writes_pct: Math.round((estDailyWrites / 100000) * 1000) / 10,
+          writes_pct: writesPct,
           daily_reads: estDailyReads,
           daily_reads_limit: 5000000,
-          reads_pct: Math.round((estDailyReads / 5000000) * 1000) / 10,
+          reads_pct: readsPct,
+          warning_level: warningLevel,
+          recommended_interval_sec: recommendedIntervalSec,
         },
       });
     }
@@ -1201,6 +1261,100 @@
         if (srv) srv.sort_order = (idx + 1) * 10;
       });
       return jsonResponse({ ok: true });
+    }
+
+    if (path === "/api/v1/servers/batch" && method === "POST") {
+      const body = parseBody(init);
+      const action = String(body.action || "").trim();
+      const ids = Array.isArray(body.server_ids)
+        ? [...new Set(body.server_ids.map((x) => String(x || "").trim()).filter(Boolean))]
+        : [];
+      if (!["mute", "add_tags", "remove_tags", "update_timing"].includes(action)) {
+        return jsonResponse({ ok: false, error: "不支持的批量操作类型" }, 400);
+      }
+      if (ids.length < 1 || ids.length > 64) {
+        return jsonResponse({ ok: false, error: "单次批量操作仅支持 1 ~ 64 台节点" }, 400);
+      }
+      const targets = state.servers.filter((s) => ids.includes(s.id));
+      if (targets.length === 0) return jsonResponse({ ok: false, error: "未找到匹配的目标节点" }, 404);
+      let auditTitle = "";
+      let auditTitleEn = "";
+      let auditDetail = "";
+      let auditDetailEn = "";
+      const summaryNames = targets.slice(0, 5).map((s) => s.name).join("、");
+      if (action === "mute") {
+        const mins = Math.max(0, Math.min(10080, Math.floor(Number(body.minutes) || 0)));
+        const mutedUntil = mins > 0 ? t + mins * 60 : 0;
+        targets.forEach((s) => { s.muted_until = mutedUntil; });
+        const durZh = mins >= 60 && mins % 60 === 0 ? `${mins / 60} 小时` : `${mins} 分钟`;
+        const durEn = mins >= 60 && mins % 60 === 0 ? `${mins / 60}h` : `${mins}m`;
+        auditTitle = mins > 0 ? `批量开启维护静音 (${durZh})` : "批量解除节点维护静音";
+        auditTitleEn = mins > 0 ? `Batch muted (${durEn})` : "Batch unmuted";
+        auditDetail = `已对 ${summaryNames} (${targets.length} 台) 更新维护静音状态。`;
+        auditDetailEn = `Updated mute status for ${targets.length} node(s).`;
+      } else if (action === "add_tags" || action === "remove_tags") {
+        const delta = sanitizeDemoTags(body.tags);
+        if (delta.length === 0) return jsonResponse({ ok: false, error: "请提供至少 1 个有效标签" }, 400);
+        const rmSet = new Set(delta.map((x) => x.toLowerCase()));
+        targets.forEach((s) => {
+          const cur = Array.isArray(s.tags) ? s.tags : [];
+          s.tags =
+            action === "add_tags"
+              ? sanitizeDemoTags([...cur, ...delta])
+              : cur.filter((x) => !rmSet.has(x.toLowerCase()));
+        });
+        auditTitle = action === "add_tags" ? "批量追加节点标签" : "批量移除节点标签";
+        auditTitleEn = action === "add_tags" ? "Batch added tags" : "Batch removed tags";
+        auditDetail = `已对 ${summaryNames} (${targets.length} 台) 更新标签：${delta.map((x) => `#${x}`).join(" ")}。`;
+        auditDetailEn = `Updated tags (${delta.map((x) => `#${x}`).join(" ")}) on ${targets.length} node(s).`;
+      } else {
+        const hasI = body.report_interval_sec !== undefined && body.report_interval_sec !== null && body.report_interval_sec !== "";
+        const hasT = body.offline_threshold_sec !== undefined && body.offline_threshold_sec !== null && body.offline_threshold_sec !== "";
+        if (!hasI && !hasT) return jsonResponse({ ok: false, error: "请至少填写上报间隔或离线阈值中的一项" }, 400);
+        const nextI = hasI ? Math.floor(Number(body.report_interval_sec)) : null;
+        const nextT = hasT ? Math.floor(Number(body.offline_threshold_sec)) : null;
+        if (nextI !== null && (!Number.isFinite(nextI) || nextI < 30 || nextI > 600)) {
+          return jsonResponse({ ok: false, error: "上报间隔需在 30 ~ 600 秒之间" }, 400);
+        }
+        if (nextT !== null && (!Number.isFinite(nextT) || nextT < 60 || nextT > 7200)) {
+          return jsonResponse({ ok: false, error: "离线阈值需在 60 ~ 7200 秒之间" }, 400);
+        }
+        for (const s of targets) {
+          const effI = nextI ?? (s.report_interval_sec || 60);
+          if (nextT !== null && nextT < effI * 3) {
+            return jsonResponse(
+              { ok: false, error: `离线告警阈值必须 >= 上报间隔的 3 倍（至少 ${effI * 3}s）` },
+              400
+            );
+          }
+        }
+        targets.forEach((s) => {
+          const effI = nextI ?? (s.report_interval_sec || 60);
+          const effT = nextT !== null ? nextT : Math.min(7200, Math.max(s.offline_threshold_sec || 180, effI * 3));
+          s.report_interval_sec = effI;
+          s.offline_threshold_sec = effT;
+        });
+        auditTitle = "批量更新节点上报与离线阈值";
+        auditTitleEn = "Batch updated interval & offline threshold";
+        auditDetail = `已为 ${summaryNames} (${targets.length} 台) 更新心跳与离线判定参数。`;
+        auditDetailEn = `Updated timing settings on ${targets.length} node(s).`;
+      }
+      state.events.unshift({
+        id: state.nextEventId++,
+        ts: t,
+        server_id: "system",
+        server_name: "QuietPulse 批量治理",
+        server_name_en: "QuietPulse Batch",
+        category: "system",
+        severity: "info",
+        title: auditTitle,
+        title_en: auditTitleEn,
+        detail: auditDetail,
+        detail_en: auditDetailEn,
+        notified: 0,
+        notify_channel: "",
+      });
+      return jsonResponse({ ok: true, action, updated: targets.length, server_ids: targets.map((s) => s.id) });
     }
 
     if (path === "/api/v1/servers" && method === "POST") {
@@ -1429,17 +1583,35 @@
 
     if (path === "/api/v1/events" && method === "GET") {
       const cat = (url.searchParams.get("category") || "all").trim();
-      const limit = Math.min(200, Math.max(10, Number(url.searchParams.get("limit")) || 100));
+      const srvFilter = (url.searchParams.get("server_id") || "").trim();
+      const sevFilter = (url.searchParams.get("severity") || "all").trim();
+      const daysParam = Number(url.searchParams.get("days") || "0");
+      const limit = Math.min(500, Math.max(10, Number(url.searchParams.get("limit")) || 150));
       let filtered = state.events;
+      if (daysParam > 0 && Number.isFinite(daysParam)) {
+        const sinceTs = t - Math.min(365, Math.floor(daysParam)) * 86400;
+        filtered = filtered.filter((e) => e.ts >= sinceTs);
+      }
       if (cat === "offline") {
         const set = new Set(["offline", "recovery", "jitter_healed", "reboot"]);
-        filtered = state.events.filter((e) => set.has(e.category));
+        filtered = filtered.filter((e) => set.has(e.category));
       } else if (cat !== "all") {
-        filtered = state.events.filter((e) => e.category === cat);
+        filtered = filtered.filter((e) => e.category === cat);
+      }
+      if (srvFilter && srvFilter !== "all") {
+        filtered = filtered.filter((e) => e.server_id === srvFilter);
+      }
+      if (sevFilter === "alerts") {
+        filtered = filtered.filter((e) => e.severity === "warn" || e.severity === "critical");
+      } else if (sevFilter === "critical") {
+        filtered = filtered.filter((e) => e.severity === "critical");
+      } else if (sevFilter === "delivery_failed") {
+        filtered = filtered.filter((e) => e.notified === -1);
       }
       const en = isEnUiActive();
       const mapped = filtered.slice(0, limit).map((e) => ({
         ...e,
+        server_name: en && e.server_name_en ? e.server_name_en : e.server_name,
         title: en && e.title_en ? e.title_en : e.title,
         detail: en && e.detail_en ? e.detail_en : e.detail,
       }));
@@ -1932,6 +2104,8 @@
       const allowedIds = Array.isArray(body.allowed_server_ids)
         ? [...new Set(body.allowed_server_ids.map((x) => String(x || "").trim()).filter((x) => /^[a-z0-9-]{1,64}$/.test(x)))].slice(0, 64)
         : [];
+      const ttlDaysRaw = Number(body.ttl_days || 0);
+      const ttlDays = Number.isInteger(ttlDaysRaw) && ttlDaysRaw >= 0 && ttlDaysRaw <= 365 ? ttlDaysRaw : 0;
       const item = {
         id: randomHex(16),
         label: String(body.label || "iOS Scriptable").trim().slice(0, 40) || "iOS Scriptable",
@@ -1939,6 +2113,7 @@
         include_notes: Boolean(body.include_notes),
         allowed_server_ids: allowedIds,
         created_at: t,
+        expires_at: ttlDays > 0 ? t + ttlDays * 86400 : null,
       };
       state.roTokens.push(item);
       return jsonResponse({ ok: true, token: rawToken, item, tokens: [...state.roTokens] });

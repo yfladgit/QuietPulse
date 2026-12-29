@@ -103,7 +103,7 @@ export const appState = {
 };
 
 // Version bridge keeps `let workerVersion = "x.y.z";` anchored in app.ts for version scripts.
-let versionGetter: () => string = () => "1.6.1";
+let versionGetter: () => string = () => "1.7.0";
 let versionSetter: (next: string) => void = () => {};
 
 export function bindWorkerVersion(getter: () => string, setter: (next: string) => void): void {

@@ -1,6 +1,6 @@
 # QuietPulse 部署与运维排障手册（小白 & AI 实施版）
 
-> **适用版本**：QuietPulse Worker `v1.6.1`（D1 Migrations `0001`–`0010`） / Go Agent `v1.6.1`（兼容 `v1.5.x` / `v1.6.0`）
+> **适用版本**：QuietPulse Worker `v1.7.0`（D1 Migrations `0001`–`0011`） / Go Agent `v1.7.0`（兼容 `v1.5.x` / `v1.6.x`）
 > **适用对象**：零基础运维小白（按步骤复制执行即可） & 接手本项目的 AI Coding Agent（附机器可执行规范、约束红线与验收断言）  
 > **文档范围**：覆盖从 0 到 1 部署、节点接入/升级/轮换/卸载、日常发版与备份回滚、12 类高频故障排查与速查命令。  
 > **安全声明**：本文档不含任何密码、Token、私钥、真实域名或个人邮箱；首次部署前请先执行 `cp worker/wrangler.example.jsonc worker/wrangler.jsonc` 并按实际环境替换其中的 `<YOUR_DOMAIN>` / `<YOUR_D1_DATABASE_ID>`（`worker/wrangler.jsonc` 已被 `.gitignore` 忽略，切勿提交个人生产配置）。
@@ -60,6 +60,7 @@
 | `worker/migrations/0008_v150_billing_and_alerts.sql` | 新增固定 N 天滚动计费周期、自动顺延到期日与持续 TCP 连接异常连击计数 |
 | `worker/migrations/0009_report_reliability.sql` | 新增网卡有效计数基线、启动周期样本游标与报告并发修订号 |
 | `worker/migrations/0010_v160_governance_and_archive.sql` | 新增节点标签、单节点告警覆盖、`cpu_iowait_pct` / `disk_inode_pct` / `disk_ro_mounts_json` / `temp_c` 列，以及 24 期账单周期归档表 `billing_cycle_history` |
+| `worker/migrations/0011_v170_alert_context.sql` | 新增 `servers.resource_alert_state_json`（≤512B 有界 JSON 状态机），为 7 类资源告警恢复通知提供持续时长与峰值追踪（稳态零额外 D1 写） |
 | `worker/src/index.ts` | Worker 路由入口、同源 CSRF 防护、`qpro_` 只读令牌 4 路由白名单与节点范围隔离、`Cache-Control: no-store` 安全响应头、`/releases/*` 边缘代理分发与 `scheduled` Cron 入口 |
 | `worker/src/governance.ts` | 节点标签规范化、单节点告警阈值覆盖解析与夜间静默窗口（Quiet Hours）跨日区间判定 |
 | `worker/src/auth.ts` | HMAC-SHA256 签名 Cookie 鉴权、内存态 IP 登录与 Passkey 挑战限流、生产 fail-closed 保护 |
@@ -76,7 +77,7 @@
 | `worker/src/releases.ts` | `/releases/*` 静态资产优先 + 可选版本锁定 GitHub Release 边缘缓存代理（`AGENT_RELEASE_EDGE_PROXY=true`，严格白名单含可选 `linux-armv7` 与 ELF 校验） |
 | `worker/src/updates.ts` | 隐私优先的 GitHub 稳定版只读检测（边缘匿名代理、10 分钟 Isolate 内存缓存、防 SSRF 与可禁用开关） |
 | `worker/src/installer.ts` | 动态生成纯 POSIX `/bin/sh` 安装脚本（systemd/LXC、OpenRC、OpenWrt procd、FreeBSD rc.d、Fail-Closed ELF + SHA-256 校验） |
-| `worker/web/*` | 模块化前端源码（`index.html`、`styles.css`、`types.ts`、`format.ts`、`charts.ts`、`reorder.ts`、`i18n.ts`、`app.ts`、`manifest.webmanifest`、`_headers`） |
+| `worker/web/*` | 模块化前端源码（`index.html`、`styles.css`、`types.ts`、`state.ts`、`format.ts`、`csv.ts`、`charts.ts`、`reorder.ts`、`i18n.ts`、`overview.ts`、`events.ts`、`modals.ts`、`manage-nodes.ts`、`manage-notify.ts`、`manage-system.ts`、`app.ts`、`manifest.webmanifest`、`_headers`） |
 | `worker/scripts/build-web.mjs` | 使用 esbuild 将 `worker/web/*` 构建并复制到 `worker/public/`（含 PWA 图标生成） |
 | `worker/scripts/deploy-lib.mjs` | 零依赖共享部署底座（JSONC 解析、代理感知与 120s 限幅重试拉取、ELF64/SHA-256 原子校验、多测试套件执行与 6 项线上冒烟检测） |
 | `worker/scripts/check-version.mjs` | 跨模块版本号一致性校验（`pnpm run check:version`，校验 Worker/Web/Agent/官网/Demo 与可选 `CHANGELOG.md`） |
@@ -181,7 +182,7 @@ npx wrangler d1 create quietpulse-db --location apac
 
 > 将终端输出的 `database_id` 填入 `worker/wrangler.jsonc` 的 `d1_databases[0].database_id`。
 
-3. **对远程与本地 D1 执行全部表结构迁移**（当前包含 `0001_init.sql`–`0010_v160_governance_and_archive.sql` 共 10 份）：
+3. **对远程与本地 D1 执行全部表结构迁移**（当前包含 `0001_init.sql`–`0011_v170_alert_context.sql` 共 11 份）：
 
 ```powershell
 Set-Location "<PROJECT_DIR>\worker"
@@ -190,7 +191,7 @@ pnpm run db:migrate:remote
 pnpm run db:migrate:local
 ```
 
-> **预期结果**：10 份迁移均已应用。升级已有库时，Wrangler 只执行新增的迁移。
+> **预期结果**：11 份迁移均已应用。升级已有库时，Wrangler 只执行新增的迁移。
 
 ### 2.4 配置域名、变量与生产 Secret
 
@@ -455,12 +456,12 @@ curl -fsSL https://pulse.example.com/install-agent.sh | sudo sh -s -- \
 | `--release-base <url>` | 自定义二进制下载基址 | `https://<当前域名>/releases` |
 | `--binary <path>` | 使用本机已有二进制路径（离线安装，强制校验 ELF 架构） | 空 |
 | `--skip-checksum` | 显式跳过 SHA-256 校验（默认 Fail-Closed 强校验，仅应急使用） | 关闭 |
-| `--upgrade-only` | 原地无感升级二进制与服务配置（systemd/OpenRC），保留现有 `/etc/quietpulse/agent.env` | 关闭 |
+| `--upgrade-only` | 原地无感升级二进制与服务配置（systemd/OpenRC/procd/rc.d）；不传覆写参数时保持 `/etc/quietpulse/agent.env` 原封不动，叠加 `--interval 120s` 等显式参数时保留 `QP_TOKEN`/`QP_ENDPOINT` 等全部原配置仅原子覆写指定项 | 关闭 |
 | `--uninstall` | 彻底卸载服务、二进制与配置目录 | 关闭 |
 
 ### 3.3 已有节点无感原地升级 Agent（不更换 Token，通用一条命令）
 
-升级到 `v1.6.0` 时，**先执行远程 D1 迁移 `0010`**（`pnpm run db:migrate:remote`），再部署 Worker 并完成冒烟验收，最后按需升级 Agent（已有 `v1.5.x` Agent 100% 兼容；升级至 `v1.6.0` 后即可上报 IO Wait、Inode %、ROFS 只读挂载与可选硬件温度，并可在主机直接执行 `/usr/local/bin/qp-agent --version` 或 `--dry-sample` 进行离线自检）。静态托管时，请确认 `worker/public/releases/` 中的二进制和校验清单来自本次构建或同一版本的 Release。
+升级到 `v1.7.0` 时，**先执行远程 D1 迁移 `0011`**（`pnpm run db:migrate:remote`），再部署 Worker 并完成冒烟验收，最后按需升级 Agent（已有 `v1.5.x` / `v1.6.x` Agent 100% 兼容；升级至 `v1.7.0` 后心跳将自动把实际 `QP_INTERVAL` 同步回面板 D1 预算与 `3×` 离线阈值护栏，且支持 `--upgrade-only --interval 120s` 无损调参）。静态托管时，请确认 `worker/public/releases/` 中的二进制和校验清单来自本次构建或同一版本的 Release。
 
 在已接入的 `amd64` 或 `arm64` 主机执行以下命令。安装器会校验 ELF 与 SHA-256，沿用 `/etc/quietpulse/agent.env` 中的 Token、优选 IP 和挂载点配置。流量累计保存在 D1。
 

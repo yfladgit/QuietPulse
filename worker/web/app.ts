@@ -54,7 +54,7 @@ import {
 import type { OverviewResponse } from "./types";
 
 // Keep workerVersion anchored in app.ts for check-version.mjs & bump-version.mjs
-let workerVersion = "1.6.1";
+let workerVersion = "1.7.0";
 bindWorkerVersion(
   () => workerVersion,
   (next) => {
