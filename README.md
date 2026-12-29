@@ -5,7 +5,7 @@
 [![CI](https://github.com/yfladgit/QuietPulse/actions/workflows/ci.yml/badge.svg)](https://github.com/yfladgit/QuietPulse/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/yfladgit/QuietPulse?display_name=tag&color=10b981)](https://github.com/yfladgit/QuietPulse/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-06b6d4.svg)](LICENSE)
-[![Cloudflare Free Tier](https://img.shields.io/badge/Cloudflare_Free_Tier-Workers_%2B_D1-6366f1.svg)](https://yfladgit.github.io/QuietPulse/guide/billing-and-alerts)
+[![Cloudflare Free Tier](https://img.shields.io/badge/Cloudflare_Free_Tier-Workers_%2B_D1-0e7490.svg)](https://yfladgit.github.io/QuietPulse/guide/billing-and-alerts)
 
 托管在 **Cloudflare Workers + D1** 上的私有服务器监控探针：只读单向推送、零入站端口、不用额外维护中心机，专为海内外混合 VPS、软路由与个人小鸡设计。
 

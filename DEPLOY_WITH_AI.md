@@ -35,7 +35,7 @@
 1. 在 worker/ 执行 pnpm install，运行 npx wrangler whoami 检查登录；未登录则执行 npx wrangler login 并提醒我在浏览器点击授权（若本机使用代理导致 wrangler / curl 超时，Windows PowerShell 5.1 请先读取系统代理或设置 `$env:HTTP_PROXY` / `$env:HTTPS_PROXY` 后再执行）。
 2. 可直接使用 `pnpm run setup -- --domain <域名> --location <区域> --release-mode <static|edge_proxy|github> --skip-secrets --skip-smoke` 一键建库、生成无 `send_email` 报错的 `worker/wrangler.jsonc`、迁移并拉取校验二进制；若手工配置，则复制 `wrangler.example.jsonc`（默认已是 `ALERT_EMAIL_PROVIDER: "none"` 且不强绑定 `send_email`），填入自定义域名、D1 `database_id` 与对应托管选项（仅当选择 `cf_email` 时才取消注释 `send_email`）。
 3. 检查是否已有同名 D1 数据库，若无则执行 npx wrangler d1 create quietpulse-db --location <所选区域>，自动把输出的 database_id 填入 worker/wrangler.jsonc。
-4. 执行远程与本地全量表结构迁移：pnpm run db:migrate:remote 与 pnpm run db:migrate:local（确认 0001–0009 全部成功）。升级已有环境时，先完成 Worker 发布和冒烟验收，再升级节点 Agent。
+4. 执行远程与本地全量表结构迁移：pnpm run db:migrate:remote 与 pnpm run db:migrate:local（确认 0001–0010 全部成功）。升级已有环境时，先完成 Worker 发布和冒烟验收，再升级节点 Agent。
 5. 安全写入 Secret：
    - 自动用 Node crypto 生成 256-bit 随机 SESSION_SECRET 并直接管道传入 npx wrangler secret put SESSION_SECRET（不落盘、不打印明文）。
    - 暂停并给我一条可在本机终端盲输执行的 `npx wrangler secret put ADMIN_PASSWORD` 命令（同时提供 Cloudflare 网页端 Settings → Variables and Secrets 替代入口），等我确认「已设置好密码」后继续。

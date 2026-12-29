@@ -5,7 +5,7 @@
 [![CI](https://github.com/yfladgit/QuietPulse/actions/workflows/ci.yml/badge.svg)](https://github.com/yfladgit/QuietPulse/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/yfladgit/QuietPulse?display_name=tag&color=10b981)](https://github.com/yfladgit/QuietPulse/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-06b6d4.svg)](LICENSE)
-[![Cloudflare Free Tier](https://img.shields.io/badge/Cloudflare_Free_Tier-Workers_%2B_D1-6366f1.svg)](https://yfladgit.github.io/QuietPulse/guide/billing-and-alerts)
+[![Cloudflare Free Tier](https://img.shields.io/badge/Cloudflare_Free_Tier-Workers_%2B_D1-0e7490.svg)](https://yfladgit.github.io/QuietPulse/guide/billing-and-alerts)
 
 A **read-only, zero-inbound-port** private server monitor running on **Cloudflare Workers + D1** — no central monitoring server to maintain, built for mixed Linux, Alpine, OpenWrt, and FreeBSD fleets.
 
