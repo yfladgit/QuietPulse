@@ -798,6 +798,16 @@ body {
   gap: 0.55rem;
 }
 
+.qp-events-controls {
+  flex: 1 1 auto;
+  justify-content: flex-end;
+}
+
+.qp-ev-search-wrap {
+  min-inline-size: 11.5rem;
+  flex: 0 1 14rem;
+}
+
 .qp-search-wrap {
   position: relative;
   display: inline-flex;

@@ -38,6 +38,79 @@ const RES_ALERT_ROFS_BIT = 64;
 const TCP_ALERT_REQUIRED_TICKS = 3;
 const MIN_SWAP_BYTES_FOR_ALERT = 128 * 1024 * 1024;
 const CLOCK_SKEW_ALIGN_THRESHOLD_SEC = 300; // Only shift timestamps when host clock deviates >5m from UTC
+const MAX_RESOURCE_ALERT_STATE_BYTES = 512;
+const VALID_RESOURCE_ALERT_BITS = new Set<string>(["1", "2", "4", "8", "16", "32", "64"]);
+
+interface ResourceAlertStateEntry {
+  since: number;
+  peak: number;
+  mount?: string;
+}
+
+type ResourceAlertStateMap = Record<string, ResourceAlertStateEntry>;
+
+function parseResourceAlertState(raw?: string | null): ResourceAlertStateMap {
+  if (!raw || raw === "{}") return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: ResourceAlertStateMap = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!VALID_RESOURCE_ALERT_BITS.has(k) || !v || typeof v !== "object" || Array.isArray(v)) {
+        continue;
+      }
+      const rec = v as Record<string, unknown>;
+      const since = Math.floor(Number(rec.since) || 0);
+      const peak = Number(rec.peak);
+      if (since <= 0 || !Number.isFinite(peak) || peak < 0) continue;
+      const entry: ResourceAlertStateEntry = {
+        since,
+        peak: Math.round(peak * 10) / 10,
+      };
+      if (typeof rec.mount === "string" && rec.mount.trim()) {
+        entry.mount = rec.mount.trim().slice(0, 64);
+      }
+      out[k] = entry;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function serializeResourceAlertState(state: ResourceAlertStateMap, mask: number): string {
+  const pruned: ResourceAlertStateMap = {};
+  for (const [k, v] of Object.entries(state)) {
+    const bit = Number(k);
+    if (!VALID_RESOURCE_ALERT_BITS.has(k) || (mask & bit) === 0) continue;
+    pruned[k] = {
+      since: Math.floor(v.since),
+      peak: Math.round(v.peak * 10) / 10,
+      ...(v.mount ? { mount: v.mount.slice(0, 64) } : {}),
+    };
+  }
+  const keys = Object.keys(pruned);
+  if (keys.length === 0) return "{}";
+
+  const encoder = new TextEncoder();
+  let json = JSON.stringify(pruned);
+  if (encoder.encode(json).byteLength <= MAX_RESOURCE_ALERT_STATE_BYTES) return json;
+
+  // Trim mount labels progressively to enforce <= 512 byte bound
+  for (const k of keys) {
+    if (pruned[k].mount) {
+      pruned[k].mount = pruned[k].mount!.slice(0, 24);
+    }
+  }
+  json = JSON.stringify(pruned);
+  if (encoder.encode(json).byteLength <= MAX_RESOURCE_ALERT_STATE_BYTES) return json;
+
+  for (const k of keys) {
+    delete pruned[k].mount;
+  }
+  json = JSON.stringify(pruned);
+  return encoder.encode(json).byteLength <= MAX_RESOURCE_ALERT_STATE_BYTES ? json : "{}";
+}
 
 function sanitizeDiskMounts(raw?: DiskMountItem[]): DiskMountItem[] {
   if (!Array.isArray(raw) || raw.length === 0) return [];
@@ -759,6 +832,71 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   let nextCpuHighStreak = Math.max(0, Math.floor(server.cpu_high_streak || 0));
   let nextTcpHighStreak = Math.max(0, Math.floor(server.tcp_high_streak || 0));
   const curResourceMask = Math.max(0, Math.floor(server.resource_alert_mask || 0));
+  // Fast steady-state path: when curResourceMask === 0, avoid parsing JSON unless an alert triggers
+  const alertState: ResourceAlertStateMap =
+    curResourceMask !== 0 ? parseResourceAlertState(server.resource_alert_state_json) : {};
+
+  // Compute batch-wide peak metrics across all fresh samples (only needed when monitoring or firing alerts)
+  const computeBatchPeaks = () => {
+    let cpuPeak = latestRaw.cpuPct;
+    let diskPeak = latestRaw.diskPct;
+    let diskMount = hottestMount?.path || "";
+    let swapPeak = latestRaw.swapPct;
+    let tcpInusePeak = latestTcpInuse;
+    let tcpTwPeak = latestTcpTw;
+    let inodePeak = latestDiskInodePct;
+    let inodeMount = hottestInodeMount?.path || "";
+    let roCountPeak = latestRoMounts.length;
+    const roMountSet = new Set<string>(latestRoMounts);
+
+    for (const pt of fresh) {
+      cpuPeak = Math.max(cpuPeak, clampPct(pt.cpu_pct));
+      const ptRootDisk =
+        pt.disk_total_bytes > 0 ? clampPct((pt.disk_used_bytes / pt.disk_total_bytes) * 100) : 0;
+      if (ptRootDisk > diskPeak) diskPeak = ptRootDisk;
+      const ptMounts = sanitizeDiskMounts(pt.disk_mounts);
+      for (const m of ptMounts) {
+        const mp = m.total_bytes > 0 ? clampPct((m.used_bytes / m.total_bytes) * 100) : 0;
+        if (mp > diskPeak) {
+          diskPeak = mp;
+          diskMount = m.path;
+        }
+        if (typeof m.inode_pct === "number" && m.inode_pct > inodePeak) {
+          inodePeak = clampPct(m.inode_pct);
+          inodeMount = m.path;
+        }
+        if (m.read_only) roMountSet.add(m.path);
+      }
+      if (typeof pt.disk_inode_pct === "number" && Number.isFinite(pt.disk_inode_pct)) {
+        inodePeak = Math.max(inodePeak, clampPct(pt.disk_inode_pct));
+      }
+      const ptRo = sanitizeRoMounts(pt.disk_ro_mounts);
+      if (ptRo.length > roCountPeak) roCountPeak = ptRo.length;
+      for (const r of ptRo) roMountSet.add(r);
+      const ptSwapTot = Math.max(0, Math.floor(pt.swap_total_bytes || 0));
+      if (ptSwapTot > 0) {
+        const ptSwapPct = clampPct(((pt.swap_used_bytes || 0) / ptSwapTot) * 100);
+        if (ptSwapPct > swapPeak) swapPeak = ptSwapPct;
+      }
+      if (pt.tcp_inuse !== undefined && Number.isFinite(pt.tcp_inuse) && pt.tcp_inuse >= 0) {
+        tcpInusePeak = Math.max(tcpInusePeak, Math.floor(pt.tcp_inuse));
+      }
+      if (pt.tcp_tw !== undefined && Number.isFinite(pt.tcp_tw) && pt.tcp_tw >= 0) {
+        tcpTwPeak = Math.max(tcpTwPeak, Math.floor(pt.tcp_tw));
+      }
+    }
+    const roListStr = Array.from(roMountSet).slice(0, 4).join(", ").slice(0, 64);
+    roCountPeak = Math.max(roCountPeak, roMountSet.size);
+    return {
+      [RES_ALERT_CPU_BIT]: { peak: cpuPeak },
+      [RES_ALERT_DISK_BIT]: { peak: diskPeak, mount: diskMount },
+      [RES_ALERT_SWAP_BIT]: { peak: swapPeak },
+      [RES_ALERT_TCP_INUSE_BIT]: { peak: tcpInusePeak },
+      [RES_ALERT_TCP_TW_BIT]: { peak: tcpTwPeak },
+      [RES_ALERT_INODE_BIT]: { peak: inodePeak, mount: inodeMount },
+      [RES_ALERT_ROFS_BIT]: { peak: roCountPeak, mount: roListStr },
+    } as Record<number, { peak: number; mount?: string }>;
+  };
 
   interface PendingResourceAlert {
     bit: number; // 0 for stateless edge events like OOM kill
@@ -769,8 +907,15 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     title: string;
     detail: string;
     details: string[];
+    peak?: number;
+    mount?: string;
   }
   const pendingResourceAlerts: PendingResourceAlert[] = [];
+  let batchPeaks: Record<number, { peak: number; mount?: string }> | null = null;
+  const getBatchPeaks = () => {
+    if (!batchPeaks) batchPeaks = computeBatchPeaks();
+    return batchPeaks;
+  };
   const nodeOverrides = parseStoredAlertOverrides(server.alert_overrides_json);
   const cpuCheckFloor =
     typeof nodeOverrides.cpu_pct === "number" && nodeOverrides.cpu_pct > 0
@@ -864,12 +1009,30 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       }
 
       // 1. Sustained high CPU (anti-cryptominer / runaway process)
+      const peaks = getBatchPeaks();
+      const getRecoveryCtx = (bit: number) => {
+        const prev = alertState[String(bit)];
+        if (!prev || prev.since <= 0) return null;
+        const durSec = Math.max(1, nowSec - prev.since);
+        const curBitPeak = peaks[bit]?.peak ?? 0;
+        const peak = Math.round(Math.max(prev.peak, curBitPeak) * 10) / 10;
+        const mount = prev.mount || peaks[bit]?.mount || "";
+        return {
+          durSec,
+          durZh: formatDurationSec(durSec, "zh"),
+          durEn: formatDurationSec(durSec, "en"),
+          peak,
+          mount,
+        };
+      };
+
       const cpuActive = (curResourceMask & RES_ALERT_CPU_BIT) !== 0;
       if (cpuThresh > 0 && !cpuActive && nextCpuHighStreak >= reqCpuTicks && !isMuted && !inRetryCooldown) {
         pendingResourceAlerts.push({
           bit: RES_ALERT_CPU_BIT,
           isRecovery: false,
           severity: "critical",
+          peak: peaks[RES_ALERT_CPU_BIT].peak,
           subject: isEn
             ? `[High CPU] ${server.name} sustained CPU >= ${cpuThresh}% (${latestRaw.cpuPct}%)`
             : `[高负载预警] ${server.name} CPU 持续 ≥ ${cpuThresh}% (${latestRaw.cpuPct}%)`,
@@ -892,21 +1055,42 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         });
       } else if (cpuActive && (cpuThresh === 0 || latestRaw.cpuPct <= Math.max(0, cpuThresh - 15))) {
         nextCpuHighStreak = 0;
+        const ctx = getRecoveryCtx(RES_ALERT_CPU_BIT);
         pendingResourceAlerts.push({
           bit: RES_ALERT_CPU_BIT,
           isRecovery: true,
           severity: "ok",
           subject: isEn
-            ? `[CPU Recovered] ${server.name} CPU dropped back to ${latestRaw.cpuPct}%`
-            : `[负载恢复] ${server.name} CPU 占用已回落至 ${latestRaw.cpuPct}%`,
+            ? ctx
+              ? `[CPU Recovered] ${server.name} CPU dropped to ${latestRaw.cpuPct}% (lasted ${ctx.durEn} · peak ${ctx.peak}%)`
+              : `[CPU Recovered] ${server.name} CPU dropped back to ${latestRaw.cpuPct}%`
+            : ctx
+              ? `[负载恢复] ${server.name} CPU 已回落至 ${latestRaw.cpuPct}%（历时 ${ctx.durZh} · 峰值 ${ctx.peak}%）`
+              : `[负载恢复] ${server.name} CPU 占用已回落至 ${latestRaw.cpuPct}%`,
           summary: isEn
-            ? `CPU returned below safe threshold (current ${latestRaw.cpuPct}%)`
-            : `CPU 已回落至安全水位以下（当前 ${latestRaw.cpuPct}%）`,
-          title: `CPU 负载恢复正常 (${latestRaw.cpuPct}%)`,
-          detail: `CPU 占用率已回落至 ${latestRaw.cpuPct}%（Load1 ${latestRaw.load1}），高负载状态解除。`,
+            ? ctx
+              ? `CPU returned below safe threshold (current ${latestRaw.cpuPct}%, lasted ${ctx.durEn}, peak ${ctx.peak}%)`
+              : `CPU returned below safe threshold (current ${latestRaw.cpuPct}%)`
+            : ctx
+              ? `CPU 已回落至安全水位以下（当前 ${latestRaw.cpuPct}%，异常历时 ${ctx.durZh}，峰值 ${ctx.peak}%）`
+              : `CPU 已回落至安全水位以下（当前 ${latestRaw.cpuPct}%）`,
+          title: ctx
+            ? `CPU 负载恢复正常 (${latestRaw.cpuPct}% · 历时 ${ctx.durZh} · 峰值 ${ctx.peak}%)`
+            : `CPU 负载恢复正常 (${latestRaw.cpuPct}%)`,
+          detail: ctx
+            ? `CPU 占用率已回落至 ${latestRaw.cpuPct}%（Load1 ${latestRaw.load1}），高负载持续 ${ctx.durZh}，期间峰值 ${ctx.peak}%，告警解除。`
+            : `CPU 占用率已回落至 ${latestRaw.cpuPct}%（Load1 ${latestRaw.load1}），高负载状态解除。`,
           details: isEn
-            ? [`Current CPU: ${latestRaw.cpuPct}%`, `Load1: ${latestRaw.load1}`]
-            : [`当前 CPU: ${latestRaw.cpuPct}%`, `平均负载: Load1 ${latestRaw.load1}`],
+            ? [
+                `Current CPU: ${latestRaw.cpuPct}%`,
+                `Load1: ${latestRaw.load1}`,
+                ...(ctx ? [`Alert duration: ${ctx.durEn}`, `Peak CPU: ${ctx.peak}%`] : []),
+              ]
+            : [
+                `当前 CPU: ${latestRaw.cpuPct}%`,
+                `平均负载: Load1 ${latestRaw.load1}`,
+                ...(ctx ? [`异常持续时长: ${ctx.durZh}`, `期间峰值 CPU: ${ctx.peak}%`] : []),
+              ],
         });
       }
 
@@ -921,6 +1105,8 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
           bit: RES_ALERT_DISK_BIT,
           isRecovery: false,
           severity: latestRaw.diskPct >= 95 ? "critical" : "warn",
+          peak: peaks[RES_ALERT_DISK_BIT].peak,
+          mount: peaks[RES_ALERT_DISK_BIT].mount,
           subject: isEn
             ? `[Disk Alert] ${server.name} ${mountLabelEn} usage reached ${latestRaw.diskPct}%`
             : `[磁盘预警] ${server.name} ${mountLabel}使用率已达 ${latestRaw.diskPct}%`,
@@ -940,21 +1126,42 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
               ],
         });
       } else if (diskActive && (diskThresh === 0 || latestRaw.diskPct <= Math.max(0, diskThresh - 8))) {
+        const ctx = getRecoveryCtx(RES_ALERT_DISK_BIT);
+        const mSuffixZh = ctx?.mount ? ` (${ctx.mount})` : "";
+        const mSuffixEn = ctx?.mount ? ` (${ctx.mount})` : "";
         pendingResourceAlerts.push({
           bit: RES_ALERT_DISK_BIT,
           isRecovery: true,
           severity: "ok",
           subject: isEn
-            ? `[Disk Recovered] ${server.name} disk usage dropped to ${latestRaw.diskPct}%`
-            : `[磁盘恢复] ${server.name} 磁盘使用率已回落至 ${latestRaw.diskPct}%`,
+            ? ctx
+              ? `[Disk Recovered] ${server.name} disk usage dropped to ${latestRaw.diskPct}% (lasted ${ctx.durEn} · peak ${ctx.peak}%)`
+              : `[Disk Recovered] ${server.name} disk usage dropped to ${latestRaw.diskPct}%`
+            : ctx
+              ? `[磁盘恢复] ${server.name} 磁盘使用率已回落至 ${latestRaw.diskPct}%（历时 ${ctx.durZh} · 峰值 ${ctx.peak}%）`
+              : `[磁盘恢复] ${server.name} 磁盘使用率已回落至 ${latestRaw.diskPct}%`,
           summary: isEn
-            ? `Disk space recovered below safe threshold (${latestRaw.diskPct}%)`
-            : `磁盘空间已释放回安全水位（当前 ${latestRaw.diskPct}%）`,
-          title: `磁盘空间恢复正常 (${latestRaw.diskPct}%)`,
-          detail: `磁盘最高使用率已降至 ${latestRaw.diskPct}%，磁盘预警状态解除。`,
+            ? ctx
+              ? `Disk space recovered below safe threshold (${latestRaw.diskPct}%, lasted ${ctx.durEn}, peak ${ctx.peak}%${mSuffixEn})`
+              : `Disk space recovered below safe threshold (${latestRaw.diskPct}%)`
+            : ctx
+              ? `磁盘空间已释放回安全水位（当前 ${latestRaw.diskPct}%，历时 ${ctx.durZh}，峰值 ${ctx.peak}%${mSuffixZh}）`
+              : `磁盘空间已释放回安全水位（当前 ${latestRaw.diskPct}%）`,
+          title: ctx
+            ? `磁盘空间恢复正常 (${latestRaw.diskPct}% · 历时 ${ctx.durZh} · 峰值 ${ctx.peak}%)`
+            : `磁盘空间恢复正常 (${latestRaw.diskPct}%)`,
+          detail: ctx
+            ? `磁盘最高使用率已降至 ${latestRaw.diskPct}%，异常持续 ${ctx.durZh}，期间峰值 ${ctx.peak}%${mSuffixZh}，磁盘预警状态解除。`
+            : `磁盘最高使用率已降至 ${latestRaw.diskPct}%，磁盘预警状态解除。`,
           details: isEn
-            ? [`Current disk usage: ${latestRaw.diskPct}%`]
-            : [`当前磁盘使用率: ${latestRaw.diskPct}%`],
+            ? [
+                `Current disk usage: ${latestRaw.diskPct}%`,
+                ...(ctx ? [`Alert duration: ${ctx.durEn}`, `Peak disk usage: ${ctx.peak}%${mSuffixEn}`] : []),
+              ]
+            : [
+                `当前磁盘使用率: ${latestRaw.diskPct}%`,
+                ...(ctx ? [`异常持续时长: ${ctx.durZh}`, `期间峰值磁盘: ${ctx.peak}%${mSuffixZh}`] : []),
+              ],
         });
       }
 
@@ -973,6 +1180,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
           bit: RES_ALERT_SWAP_BIT,
           isRecovery: false,
           severity: "warn",
+          peak: peaks[RES_ALERT_SWAP_BIT].peak,
           subject: isEn
             ? `[RAM/Swap Pressure] ${server.name} RAM ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`
             : `[内存/Swap 预警] ${server.name} 内存 ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`,
@@ -997,21 +1205,42 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         swapActive &&
         (swapThresh === 0 || latestRaw.memPct < 70 || latestRaw.swapPct <= Math.max(0, swapThresh - 15))
       ) {
+        const ctx = getRecoveryCtx(RES_ALERT_SWAP_BIT);
         pendingResourceAlerts.push({
           bit: RES_ALERT_SWAP_BIT,
           isRecovery: true,
           severity: "ok",
           subject: isEn
-            ? `[RAM/Swap Recovered] ${server.name} memory pressure relieved`
-            : `[内存/Swap 恢复] ${server.name} 内存与 Swap 压力已缓解`,
+            ? ctx
+              ? `[RAM/Swap Recovered] ${server.name} relieved (lasted ${ctx.durEn} · peak Swap ${ctx.peak}%)`
+              : `[RAM/Swap Recovered] ${server.name} memory pressure relieved`
+            : ctx
+              ? `[内存/Swap 恢复] ${server.name} 压力已缓解（历时 ${ctx.durZh} · Swap 峰值 ${ctx.peak}%）`
+              : `[内存/Swap 恢复] ${server.name} 内存与 Swap 压力已缓解`,
           summary: isEn
-            ? `RAM ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`
-            : `内存 ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`,
-          title: `内存与 Swap 压力缓解`,
-          detail: `当前物理内存 ${latestRaw.memPct}%、Swap ${latestRaw.swapPct}%，高压预警解除。`,
+            ? ctx
+              ? `RAM ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}% (lasted ${ctx.durEn}, peak Swap ${ctx.peak}%)`
+              : `RAM ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`
+            : ctx
+              ? `内存 ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%（历时 ${ctx.durZh}，Swap 峰值 ${ctx.peak}%）`
+              : `内存 ${latestRaw.memPct}% · Swap ${latestRaw.swapPct}%`,
+          title: ctx
+            ? `内存与 Swap 压力缓解 (历时 ${ctx.durZh} · 峰值 ${ctx.peak}%)`
+            : `内存与 Swap 压力缓解`,
+          detail: ctx
+            ? `当前物理内存 ${latestRaw.memPct}%、Swap ${latestRaw.swapPct}%，高压持续 ${ctx.durZh}，期间 Swap 峰值 ${ctx.peak}%，预警解除。`
+            : `当前物理内存 ${latestRaw.memPct}%、Swap ${latestRaw.swapPct}%，高压预警解除。`,
           details: isEn
-            ? [`Physical RAM: ${latestRaw.memPct}%`, `Swap usage: ${latestRaw.swapPct}%`]
-            : [`物理内存: ${latestRaw.memPct}%`, `Swap 占用: ${latestRaw.swapPct}%`],
+            ? [
+                `Physical RAM: ${latestRaw.memPct}%`,
+                `Swap usage: ${latestRaw.swapPct}%`,
+                ...(ctx ? [`Alert duration: ${ctx.durEn}`, `Peak Swap: ${ctx.peak}%`] : []),
+              ]
+            : [
+                `物理内存: ${latestRaw.memPct}%`,
+                `Swap 占用: ${latestRaw.swapPct}%`,
+                ...(ctx ? [`异常持续时长: ${ctx.durZh}`, `期间 Swap 峰值: ${ctx.peak}%`] : []),
+              ],
         });
       }
 
@@ -1065,6 +1294,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
           bit: RES_ALERT_TCP_INUSE_BIT,
           isRecovery: false,
           severity: "warn",
+          peak: peaks[RES_ALERT_TCP_INUSE_BIT].peak,
           subject: isEn
             ? `[High TCP Active] ${server.name} active connections reached ${latestTcpInuse}`
             : `[TCP 活跃连接过高] ${server.name} 活跃连接达 ${latestTcpInuse}`,
@@ -1090,21 +1320,43 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         (tcpInuseThresh === 0 || latestTcpInuse <= Math.floor(tcpInuseThresh * 0.8))
       ) {
         if (!tcpTwActive) nextTcpHighStreak = 0;
+        const ctx = getRecoveryCtx(RES_ALERT_TCP_INUSE_BIT);
+        const peakInt = ctx ? Math.round(ctx.peak) : 0;
         pendingResourceAlerts.push({
           bit: RES_ALERT_TCP_INUSE_BIT,
           isRecovery: true,
           severity: "ok",
           subject: isEn
-            ? `[TCP Active Recovered] ${server.name} dropped to ${latestTcpInuse}`
-            : `[TCP 活跃连接恢复] ${server.name} 活跃连接已回落至 ${latestTcpInuse}`,
+            ? ctx
+              ? `[TCP Active Recovered] ${server.name} dropped to ${latestTcpInuse} (lasted ${ctx.durEn} · peak ${peakInt})`
+              : `[TCP Active Recovered] ${server.name} dropped to ${latestTcpInuse}`
+            : ctx
+              ? `[TCP 活跃连接恢复] ${server.name} 已回落至 ${latestTcpInuse}（历时 ${ctx.durZh} · 峰值 ${peakInt}）`
+              : `[TCP 活跃连接恢复] ${server.name} 活跃连接已回落至 ${latestTcpInuse}`,
           summary: isEn
-            ? `Active TCP connections returned below safe threshold (${latestTcpInuse})`
-            : `活跃 TCP 连接已回落至安全水位（当前 ${latestTcpInuse}）`,
-          title: `TCP 活跃连接恢复正常 (${latestTcpInuse})`,
-          detail: `当前活跃 TCP 连接 ${latestTcpInuse}（TIME_WAIT ${latestTcpTw}），高连接预警解除。`,
+            ? ctx
+              ? `Active TCP connections returned below safe threshold (${latestTcpInuse}, lasted ${ctx.durEn}, peak ${peakInt})`
+              : `Active TCP connections returned below safe threshold (${latestTcpInuse})`
+            : ctx
+              ? `活跃 TCP 连接已回落至安全水位（当前 ${latestTcpInuse}，历时 ${ctx.durZh}，峰值 ${peakInt}）`
+              : `活跃 TCP 连接已回落至安全水位（当前 ${latestTcpInuse}）`,
+          title: ctx
+            ? `TCP 活跃连接恢复正常 (${latestTcpInuse} · 历时 ${ctx.durZh} · 峰值 ${peakInt})`
+            : `TCP 活跃连接恢复正常 (${latestTcpInuse})`,
+          detail: ctx
+            ? `当前活跃 TCP 连接 ${latestTcpInuse}（TIME_WAIT ${latestTcpTw}），异常持续 ${ctx.durZh}，期间峰值 ${peakInt}，高连接预警解除。`
+            : `当前活跃 TCP 连接 ${latestTcpInuse}（TIME_WAIT ${latestTcpTw}），高连接预警解除。`,
           details: isEn
-            ? [`Active TCP: ${latestTcpInuse}`, `TIME_WAIT: ${latestTcpTw}`]
-            : [`当前活跃 TCP: ${latestTcpInuse}`, `TIME_WAIT: ${latestTcpTw}`],
+            ? [
+                `Active TCP: ${latestTcpInuse}`,
+                `TIME_WAIT: ${latestTcpTw}`,
+                ...(ctx ? [`Alert duration: ${ctx.durEn}`, `Peak active TCP: ${peakInt}`] : []),
+              ]
+            : [
+                `当前活跃 TCP: ${latestTcpInuse}`,
+                `TIME_WAIT: ${latestTcpTw}`,
+                ...(ctx ? [`异常持续时长: ${ctx.durZh}`, `期间峰值活跃连接: ${peakInt}`] : []),
+              ],
         });
       }
 
@@ -1120,6 +1372,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
           bit: RES_ALERT_TCP_TW_BIT,
           isRecovery: false,
           severity: "warn",
+          peak: peaks[RES_ALERT_TCP_TW_BIT].peak,
           subject: isEn
             ? `[High TCP TIME_WAIT] ${server.name} TIME_WAIT reached ${latestTcpTw}`
             : `[TCP TIME_WAIT 堆积] ${server.name} TIME_WAIT 达 ${latestTcpTw}`,
@@ -1145,21 +1398,43 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         (tcpTwThresh === 0 || latestTcpTw <= Math.floor(tcpTwThresh * 0.8))
       ) {
         if (!tcpInuseActive) nextTcpHighStreak = 0;
+        const ctx = getRecoveryCtx(RES_ALERT_TCP_TW_BIT);
+        const peakInt = ctx ? Math.round(ctx.peak) : 0;
         pendingResourceAlerts.push({
           bit: RES_ALERT_TCP_TW_BIT,
           isRecovery: true,
           severity: "ok",
           subject: isEn
-            ? `[TCP TIME_WAIT Recovered] ${server.name} dropped to ${latestTcpTw}`
-            : `[TCP TIME_WAIT 恢复] ${server.name} TIME_WAIT 已回落至 ${latestTcpTw}`,
+            ? ctx
+              ? `[TCP TIME_WAIT Recovered] ${server.name} dropped to ${latestTcpTw} (lasted ${ctx.durEn} · peak ${peakInt})`
+              : `[TCP TIME_WAIT Recovered] ${server.name} dropped to ${latestTcpTw}`
+            : ctx
+              ? `[TCP TIME_WAIT 恢复] ${server.name} 已回落至 ${latestTcpTw}（历时 ${ctx.durZh} · 峰值 ${peakInt}）`
+              : `[TCP TIME_WAIT 恢复] ${server.name} TIME_WAIT 已回落至 ${latestTcpTw}`,
           summary: isEn
-            ? `TCP TIME_WAIT sockets returned below safe threshold (${latestTcpTw})`
-            : `TCP TIME_WAIT 连接已回落至安全水位（当前 ${latestTcpTw}）`,
-          title: `TCP TIME_WAIT 恢复正常 (${latestTcpTw})`,
-          detail: `当前 TIME_WAIT ${latestTcpTw}（活跃连接 ${latestTcpInuse}），堆积预警解除。`,
+            ? ctx
+              ? `TCP TIME_WAIT sockets returned below safe threshold (${latestTcpTw}, lasted ${ctx.durEn}, peak ${peakInt})`
+              : `TCP TIME_WAIT sockets returned below safe threshold (${latestTcpTw})`
+            : ctx
+              ? `TCP TIME_WAIT 连接已回落至安全水位（当前 ${latestTcpTw}，历时 ${ctx.durZh}，峰值 ${peakInt}）`
+              : `TCP TIME_WAIT 连接已回落至安全水位（当前 ${latestTcpTw}）`,
+          title: ctx
+            ? `TCP TIME_WAIT 恢复正常 (${latestTcpTw} · 历时 ${ctx.durZh} · 峰值 ${peakInt})`
+            : `TCP TIME_WAIT 恢复正常 (${latestTcpTw})`,
+          detail: ctx
+            ? `当前 TIME_WAIT ${latestTcpTw}（活跃连接 ${latestTcpInuse}），异常持续 ${ctx.durZh}，期间峰值 ${peakInt}，堆积预警解除。`
+            : `当前 TIME_WAIT ${latestTcpTw}（活跃连接 ${latestTcpInuse}），堆积预警解除。`,
           details: isEn
-            ? [`TIME_WAIT: ${latestTcpTw}`, `Active TCP: ${latestTcpInuse}`]
-            : [`当前 TIME_WAIT: ${latestTcpTw}`, `活跃连接: ${latestTcpInuse}`],
+            ? [
+                `TIME_WAIT: ${latestTcpTw}`,
+                `Active TCP: ${latestTcpInuse}`,
+                ...(ctx ? [`Alert duration: ${ctx.durEn}`, `Peak TIME_WAIT: ${peakInt}`] : []),
+              ]
+            : [
+                `当前 TIME_WAIT: ${latestTcpTw}`,
+                `活跃连接: ${latestTcpInuse}`,
+                ...(ctx ? [`异常持续时长: ${ctx.durZh}`, `期间峰值 TIME_WAIT: ${peakInt}`] : []),
+              ],
         });
       }
 
@@ -1182,6 +1457,8 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
           bit: RES_ALERT_INODE_BIT,
           isRecovery: false,
           severity: latestDiskInodePct >= 95 ? "critical" : "warn",
+          peak: peaks[RES_ALERT_INODE_BIT].peak,
+          mount: peaks[RES_ALERT_INODE_BIT].mount,
           subject: isEn
             ? `[Inode Alert] ${server.name} ${inodeMountEn} Inode usage reached ${latestDiskInodePct}%`
             : `[Inode 耗尽预警] ${server.name} ${inodeMountZh} Inode 使用率达 ${latestDiskInodePct}%`,
@@ -1206,21 +1483,41 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         inodeActive &&
         (inodeThresh === 0 || latestDiskInodePct <= Math.max(0, inodeThresh - 5))
       ) {
+        const ctx = getRecoveryCtx(RES_ALERT_INODE_BIT);
+        const mSuffix = ctx?.mount ? ` (${ctx.mount})` : "";
         pendingResourceAlerts.push({
           bit: RES_ALERT_INODE_BIT,
           isRecovery: true,
           severity: "ok",
           subject: isEn
-            ? `[Inode Recovered] ${server.name} Inode usage dropped to ${latestDiskInodePct}%`
-            : `[Inode 恢复] ${server.name} Inode 使用率已回落至 ${latestDiskInodePct}%`,
+            ? ctx
+              ? `[Inode Recovered] ${server.name} Inode dropped to ${latestDiskInodePct}% (lasted ${ctx.durEn} · peak ${ctx.peak}%)`
+              : `[Inode Recovered] ${server.name} Inode usage dropped to ${latestDiskInodePct}%`
+            : ctx
+              ? `[Inode 恢复] ${server.name} Inode 使用率已回落至 ${latestDiskInodePct}%（历时 ${ctx.durZh} · 峰值 ${ctx.peak}%）`
+              : `[Inode 恢复] ${server.name} Inode 使用率已回落至 ${latestDiskInodePct}%`,
           summary: isEn
-            ? `Filesystem Inode usage returned below safe threshold (${latestDiskInodePct}%)`
-            : `文件系统 Inode 使用率已回落至安全水位（当前 ${latestDiskInodePct}%）`,
-          title: `Inode 使用率恢复正常 (${latestDiskInodePct}%)`,
-          detail: `文件系统最高 Inode 使用率已降至 ${latestDiskInodePct}%，Inode 预警状态解除。`,
+            ? ctx
+              ? `Filesystem Inode usage returned below safe threshold (${latestDiskInodePct}%, lasted ${ctx.durEn}, peak ${ctx.peak}%${mSuffix})`
+              : `Filesystem Inode usage returned below safe threshold (${latestDiskInodePct}%)`
+            : ctx
+              ? `文件系统 Inode 使用率已回落至安全水位（当前 ${latestDiskInodePct}%，历时 ${ctx.durZh}，峰值 ${ctx.peak}%${mSuffix}）`
+              : `文件系统 Inode 使用率已回落至安全水位（当前 ${latestDiskInodePct}%）`,
+          title: ctx
+            ? `Inode 使用率恢复正常 (${latestDiskInodePct}% · 历时 ${ctx.durZh} · 峰值 ${ctx.peak}%)`
+            : `Inode 使用率恢复正常 (${latestDiskInodePct}%)`,
+          detail: ctx
+            ? `文件系统最高 Inode 使用率已降至 ${latestDiskInodePct}%，异常持续 ${ctx.durZh}，期间峰值 ${ctx.peak}%${mSuffix}，Inode 预警状态解除。`
+            : `文件系统最高 Inode 使用率已降至 ${latestDiskInodePct}%，Inode 预警状态解除。`,
           details: isEn
-            ? [`Current Inode usage: ${latestDiskInodePct}%`]
-            : [`当前 Inode 使用率: ${latestDiskInodePct}%`],
+            ? [
+                `Current Inode usage: ${latestDiskInodePct}%`,
+                ...(ctx ? [`Alert duration: ${ctx.durEn}`, `Peak Inode usage: ${ctx.peak}%${mSuffix}`] : []),
+              ]
+            : [
+                `当前 Inode 使用率: ${latestDiskInodePct}%`,
+                ...(ctx ? [`异常持续时长: ${ctx.durZh}`, `期间峰值 Inode: ${ctx.peak}%${mSuffix}`] : []),
+              ],
         });
       }
 
@@ -1239,6 +1536,8 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
           bit: RES_ALERT_ROFS_BIT,
           isRecovery: false,
           severity: "critical",
+          peak: peaks[RES_ALERT_ROFS_BIT].peak,
+          mount: peaks[RES_ALERT_ROFS_BIT].mount || roList,
           subject: isEn
             ? `[Read-Only FS] ${server.name} mounted read-only: ${roList}`
             : `[文件系统只读告警] ${server.name} 检测到只读挂载点: ${roList}`,
@@ -1258,21 +1557,52 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
               ],
         });
       } else if (rofsActive && (!rofsEnabled || latestRoMounts.length === 0)) {
+        const ctx = getRecoveryCtx(RES_ALERT_ROFS_BIT);
+        const roPeakCnt = ctx ? Math.max(1, Math.round(ctx.peak)) : 0;
+        const roMountsDesc = ctx?.mount ? ctx.mount : "";
         pendingResourceAlerts.push({
           bit: RES_ALERT_ROFS_BIT,
           isRecovery: true,
           severity: "ok",
           subject: isEn
-            ? `[Filesystem Writable] ${server.name} read-only mount state cleared`
-            : `[文件系统恢复可写] ${server.name} 只读挂载状态已解除`,
+            ? ctx
+              ? `[Filesystem Writable] ${server.name} read-only cleared (lasted ${ctx.durEn} · peak ${roPeakCnt} mount(s))`
+              : `[Filesystem Writable] ${server.name} read-only mount state cleared`
+            : ctx
+              ? `[文件系统恢复可写] ${server.name} 只读状态已解除（历时 ${ctx.durZh} · 峰值 ${roPeakCnt} 处）`
+              : `[文件系统恢复可写] ${server.name} 只读挂载状态已解除`,
           summary: isEn
-            ? `All monitored mount points are writable again`
-            : `所有监控挂载点已恢复正常读写状态`,
-          title: `文件系统只读状态已解除`,
-          detail: `监控挂载点已恢复可写，文件系统只读告警解除。`,
+            ? ctx
+              ? `All monitored mount points are writable again (lasted ${ctx.durEn}, peak ${roPeakCnt} RO mount(s)${roMountsDesc ? `: ${roMountsDesc}` : ""})`
+              : `All monitored mount points are writable again`
+            : ctx
+              ? `所有监控挂载点已恢复正常读写状态（历时 ${ctx.durZh}，期间最多 ${roPeakCnt} 处只读${roMountsDesc ? `：${roMountsDesc}` : ""}）`
+              : `所有监控挂载点已恢复正常读写状态`,
+          title: ctx
+            ? `文件系统只读状态已解除 (历时 ${ctx.durZh} · 峰值 ${roPeakCnt} 处)`
+            : `文件系统只读状态已解除`,
+          detail: ctx
+            ? `监控挂载点已恢复可写，只读状态持续 ${ctx.durZh}，期间峰值 ${roPeakCnt} 处只读${roMountsDesc ? ` [${roMountsDesc}]` : ""}，告警解除。`
+            : `监控挂载点已恢复可写，文件系统只读告警解除。`,
           details: isEn
-            ? [`Read-only mounts: none`]
-            : [`当前只读挂载点: 无`],
+            ? [
+                `Read-only mounts: none`,
+                ...(ctx
+                  ? [
+                      `Alert duration: ${ctx.durEn}`,
+                      `Peak affected mounts: ${roPeakCnt}${roMountsDesc ? ` (${roMountsDesc})` : ""}`,
+                    ]
+                  : []),
+              ]
+            : [
+                `当前只读挂载点: 无`,
+                ...(ctx
+                  ? [
+                      `异常持续时长: ${ctx.durZh}`,
+                      `期间峰值只读挂载: ${roPeakCnt} 处${roMountsDesc ? ` (${roMountsDesc})` : ""}`,
+                    ]
+                  : []),
+              ],
         });
       }
     } else {
@@ -1280,6 +1610,35 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       nextTcpHighStreak = 0;
     }
   }
+
+  // Update in-flight alert peaks inside the existing heartbeat UPDATE servers (0 extra D1 writes!)
+  if (curResourceMask !== 0) {
+    const peaks = getBatchPeaks();
+    for (const bit of [
+      RES_ALERT_CPU_BIT,
+      RES_ALERT_DISK_BIT,
+      RES_ALERT_SWAP_BIT,
+      RES_ALERT_TCP_INUSE_BIT,
+      RES_ALERT_TCP_TW_BIT,
+      RES_ALERT_INODE_BIT,
+      RES_ALERT_ROFS_BIT,
+    ]) {
+      if ((curResourceMask & bit) === 0) continue;
+      const key = String(bit);
+      const prev = alertState[key];
+      const cur = peaks[bit];
+      if (prev && cur) {
+        if (cur.peak > prev.peak) {
+          prev.peak = Math.round(cur.peak * 10) / 10;
+          if (cur.mount) prev.mount = cur.mount.slice(0, 64);
+        } else if (!prev.mount && cur.mount) {
+          prev.mount = cur.mount.slice(0, 64);
+        }
+      }
+    }
+  }
+  const heartbeatAlertStateJson =
+    curResourceMask === 0 ? "{}" : serializeResourceAlertState(alertState, curResourceMask);
 
   const reportedCpuModel = (body.cpu_model || "").trim().slice(0, 120);
   const reportedVirtType = (body.virt_type || "").trim().slice(0, 32);
@@ -1309,6 +1668,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         cpu_iowait_pct = ?,
         cpu_high_streak = ?,
         tcp_high_streak = ?,
+        resource_alert_state_json = ?,
         load_1 = ?,
         load_5 = ?,
         load_15 = ?,
@@ -1374,6 +1734,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       latestCpuIowaitPct,
       nextCpuHighStreak,
       nextTcpHighStreak,
+      heartbeatAlertStateJson,
       latestRaw.load1,
       Math.max(0, Math.round((latest.load_5 || 0) * 100) / 100),
       Math.max(0, Math.round((latest.load_15 || 0) * 100) / 100),
@@ -1663,8 +2024,24 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
   if (pendingResourceAlerts.length > 0) {
     const resStmts: D1PreparedStatement[] = [];
     let updatedMask = curResourceMask;
+    const nextAlertState: ResourceAlertStateMap = { ...alertState };
     let anyDeliveryFailed = false;
     const notifyCfgForOom = await loadRuntimeNotifySettings(env);
+
+    const recordBitTransition = (item: PendingResourceAlert) => {
+      if (item.bit === 0) return;
+      if (item.isRecovery) {
+        updatedMask = updatedMask & ~item.bit;
+        delete nextAlertState[String(item.bit)];
+      } else {
+        updatedMask = updatedMask | item.bit;
+        nextAlertState[String(item.bit)] = {
+          since: nowSec,
+          peak: Math.round((item.peak ?? 0) * 10) / 10,
+          ...(item.mount ? { mount: item.mount.slice(0, 64) } : {}),
+        };
+      }
+    };
 
     for (const item of pendingResourceAlerts) {
       const oomDisabledByNode = item.bit === 0 && nodeOverrides.oom_enabled === false;
@@ -1680,7 +2057,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         if (isMuted) {
           detailMsg += "（处于节点维护静音期，事件已静默归档）";
           if (item.isRecovery && item.bit !== 0) {
-            updatedMask = updatedMask & ~item.bit;
+            recordBitTransition(item);
           }
         } else if (oomDisabledByNode) {
           detailMsg += "（该节点已关闭 OOM 告警推送，事件已静默记录）";
@@ -1719,7 +2096,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         }
 
         if (item.bit !== 0 && (alertRes.sent || isDisabled || isQuiet)) {
-          updatedMask = item.isRecovery ? updatedMask & ~item.bit : updatedMask | item.bit;
+          recordBitTransition(item);
         }
       }
 
@@ -1741,10 +2118,11 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     }
 
     if (updatedMask !== curResourceMask) {
+      const nextStateJson = serializeResourceAlertState(nextAlertState, updatedMask);
       resStmts.push(
         env.DB.prepare(
-          `UPDATE servers SET resource_alert_mask = ?, updated_at = ? WHERE id = ?`
-        ).bind(updatedMask, nowSec, server.id)
+          `UPDATE servers SET resource_alert_mask = ?, resource_alert_state_json = ?, updated_at = ? WHERE id = ?`
+        ).bind(updatedMask, nextStateJson, nowSec, server.id)
       );
     }
     if (anyDeliveryFailed) {

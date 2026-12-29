@@ -96,6 +96,8 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
   "ev-pill-traffic": { zh: "流量", en: "Traffic" },
   "ev-pill-resource": { zh: "资源", en: "Resources" },
   "ev-pill-expiry": { zh: "续费", en: "Renewal" },
+  "ev-pill-system": { zh: "系统", en: "System" },
+  "btn-export-events-csv": { zh: "导出 CSV", en: "Export CSV" },
   "btn-run-cron": { zh: "立即巡检", en: "Run Check" },
   "th-ev-time": { zh: "时间", en: "Time" },
   "th-ev-node": { zh: "节点", en: "Node" },
@@ -280,6 +282,7 @@ const STATIC_ID_HTML: Record<string, DomTextEntry> = {
 const PLACEHOLDER_MAP: Record<string, DomTextEntry> = {
   "auth-password": { zh: "输入访问口令", en: "Enter password" },
   "node-search": { zh: "搜索节点、地区、备注", en: "Search nodes, locations, notes" },
+  "ev-search": { zh: "搜索事件标题或详情", en: "Search title or details" },
   "manage-node-search": { zh: "搜索节点、ID、版本", en: "Search nodes, IDs, versions" },
   "enroll-preset-name": { zh: "留空则使用主机名", en: "Defaults to hostname" },
   "enroll-preset-tags": { zh: "如：prod, 落地, jp", en: "e.g. prod, proxy, jp" },

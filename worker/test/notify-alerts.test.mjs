@@ -2531,3 +2531,265 @@ test("v1.6.0 M2: cpu_iowait_pct, Inode (bit 32), Read-Only FS (bit 64 critical b
   srv = ov.servers.find((s) => s.id === cr.id);
   assert.equal(srv.resource_alert_mask & 64, 0, "rofs_enabled=false must prevent ROFS alert bit");
 });
+
+test("v1.7.0 M2: 0011 resource_alert_state_json tracks duration & peak across all 7 bits with 0 extra heartbeat writes, ZH/EN recovery, and legacy fallback", async () => {
+  const queryLog = [];
+  const db = createTestD1(queryLog);
+  const sentMessages = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).includes("hooks.example.com")) {
+      sentMessages.push(JSON.parse(String(init?.body || "{}")));
+      return new Response("ok", { status: 200 });
+    }
+    return origFetch(url, init);
+  };
+
+  try {
+    const env = {
+      DB: db,
+      ALERT_EMAIL_PROVIDER: "console",
+      ADMIN_PASSWORD: "m2-password-2026",
+      SESSION_SECRET: "m2-session-secret-0123456789abcdef0123456789",
+    };
+
+    // Enable webhook + all 7 resource alert thresholds (ZH first)
+    const putZh = await api.handlePutSettings(
+      new Request("https://pulse.example.com/api/v1/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          enabled: true,
+          provider: "none",
+          alertLocale: "zh",
+          resourceAlertsEnabled: true,
+          customWebhookEnabled: true,
+          customWebhookUrl: "https://hooks.example.com/quietpulse",
+          cpuAlertPct: 80,
+          cpuAlertMinutes: 3,
+          diskAlertPct: 85,
+          swapAlertPct: 70,
+          tcpInuseAlertThreshold: 500,
+          tcpTwAlertThreshold: 400,
+          inodeAlertPct: 90,
+        }),
+      }),
+      env
+    );
+    assert.equal(putZh.status, 200);
+
+    const cr = await (
+      await api.handleCreateServer(
+        new Request("https://pulse.example.com/api/v1/servers", {
+          method: "POST",
+          body: JSON.stringify({ name: "M2-All7-Node", region_code: "JP", monthly_quota_gb: 1000 }),
+        }),
+        env
+      )
+    ).json();
+
+    const GB = 1024 ** 3;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const sendBatch = (samples) =>
+      ingest.handleAgentReport(
+        new Request("https://pulse.example.com/api/v1/report", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${cr.token}` },
+          body: JSON.stringify({ samples }),
+        }),
+        env
+      );
+
+    // 1. Trigger all 7 bits (CPU needs 3 ticks, TCP needs 3 ticks; Disk/Swap/Inode/ROFS trigger immediately)
+    const highSample = (ts, overrides = {}) => ({
+      ts,
+      boot_id: "b-m2-all7",
+      uptime_sec: 1000 + (ts - nowSec + 600),
+      cpu_pct: 88.5,
+      load_1: 3.1,
+      mem_used_bytes: 900,
+      mem_total_bytes: 1000,
+      swap_used_bytes: 750 * 1024 * 1024,
+      swap_total_bytes: 1000 * 1024 * 1024,
+      disk_used_bytes: 88 * GB,
+      disk_total_bytes: 100 * GB,
+      disk_inode_pct: 91.5,
+      disk_ro_mounts: ["/mnt/ro"],
+      disk_mounts: [
+        { path: "/", used_bytes: 20 * GB, total_bytes: 100 * GB, inode_pct: 10 },
+        { path: "/mnt/ro", used_bytes: 88 * GB, total_bytes: 100 * GB, inode_pct: 91.5, read_only: true },
+      ],
+      tcp_inuse: 620,
+      tcp_tw: 480,
+      rx_total_bytes: 10000,
+      tx_total_bytes: 10000,
+      nic: "eth0",
+      ...overrides,
+    });
+
+    await sendBatch([
+      highSample(nowSec - 300),
+      highSample(nowSec - 240),
+      highSample(nowSec - 180),
+    ]);
+
+    let stateRow = await db
+      .prepare("SELECT resource_alert_mask, resource_alert_state_json FROM servers WHERE id = ?")
+      .bind(cr.id)
+      .first();
+    assert.equal(stateRow.resource_alert_mask, 1 | 2 | 4 | 8 | 16 | 32 | 64, "all 7 resource alert bits must be active");
+    const st1 = JSON.parse(stateRow.resource_alert_state_json);
+    for (const bit of ["1", "2", "4", "8", "16", "32", "64"]) {
+      assert.ok(st1[bit] && st1[bit].since > 0, `bit ${bit} must record since`);
+    }
+    assert.equal(st1["1"].peak, 88.5);
+    assert.equal(st1["2"].peak, 88);
+    assert.equal(st1["2"].mount, "/mnt/ro");
+    assert.equal(st1["64"].mount, "/mnt/ro");
+
+    // Backdate `since` by 15 minutes so duration text is clearly non-zero ("15 分钟" / "15m")
+    for (const bit of Object.keys(st1)) {
+      st1[bit].since = nowSec - 900;
+    }
+    await db
+      .prepare("UPDATE servers SET resource_alert_state_json = ? WHERE id = ?")
+      .bind(JSON.stringify(st1), cr.id)
+      .run();
+
+    // 2. Sustained higher peak heartbeat: MUST update peaks inside the SINGLE heartbeat UPDATE servers (0 extra UPDATEs)
+    queryLog.length = 0;
+    await sendBatch([
+      highSample(nowSec - 120, {
+        cpu_pct: 97.4,
+        swap_used_bytes: 910 * 1024 * 1024,
+        disk_used_bytes: 94 * GB,
+        disk_inode_pct: 96.2,
+        disk_mounts: [
+          { path: "/", used_bytes: 20 * GB, total_bytes: 100 * GB, inode_pct: 10 },
+          { path: "/mnt/ro", used_bytes: 94 * GB, total_bytes: 100 * GB, inode_pct: 96.2, read_only: true },
+        ],
+        tcp_inuse: 980,
+        tcp_tw: 770,
+        rx_total_bytes: 20000,
+        tx_total_bytes: 20000,
+      }),
+    ]);
+    const serverUpdatesDuringSustained = queryLog.filter((q) => /^UPDATE\s+servers\b/i.test(q));
+    assert.equal(
+      serverUpdatesDuringSustained.length,
+      1,
+      `sustained alert peak update must use exactly 1 heartbeat UPDATE servers, got ${serverUpdatesDuringSustained.length}`
+    );
+
+    stateRow = await db
+      .prepare("SELECT resource_alert_state_json FROM servers WHERE id = ?")
+      .bind(cr.id)
+      .first();
+    const st2 = JSON.parse(stateRow.resource_alert_state_json);
+    assert.equal(st2["1"].peak, 97.4);
+    assert.equal(st2["2"].peak, 94);
+    assert.equal(st2["4"].peak, 91);
+    assert.equal(st2["8"].peak, 980);
+    assert.equal(st2["16"].peak, 770);
+    assert.equal(st2["32"].peak, 96.2);
+    assert.ok(stateRow.resource_alert_state_json.length <= 512, "state JSON must stay <= 512 bytes");
+
+    // 3. Recovery of all 7 bits in ZH -> checks duration + updated peaks + state reset to '{}'
+    sentMessages.length = 0;
+    await sendBatch([
+      {
+        ts: nowSec - 60,
+        boot_id: "b-m2-all7",
+        uptime_sec: 1600,
+        cpu_pct: 15.0,
+        load_1: 0.4,
+        mem_used_bytes: 300,
+        mem_total_bytes: 1000,
+        swap_used_bytes: 50 * 1024 * 1024,
+        swap_total_bytes: 1000 * 1024 * 1024,
+        disk_used_bytes: 40 * GB,
+        disk_total_bytes: 100 * GB,
+        disk_inode_pct: 50.0,
+        disk_ro_mounts: [],
+        disk_mounts: [{ path: "/", used_bytes: 40 * GB, total_bytes: 100 * GB, inode_pct: 50 }],
+        tcp_inuse: 50,
+        tcp_tw: 20,
+        rx_total_bytes: 30000,
+        tx_total_bytes: 30000,
+        nic: "eth0",
+      },
+    ]);
+
+    stateRow = await db
+      .prepare("SELECT resource_alert_mask, resource_alert_state_json FROM servers WHERE id = ?")
+      .bind(cr.id)
+      .first();
+    assert.equal(stateRow.resource_alert_mask, 0);
+    assert.equal(stateRow.resource_alert_state_json, "{}", "recovery of all bits must reset state JSON to '{}'");
+
+    const recEvents = (
+      await db
+        .prepare(
+          "SELECT title, detail FROM events WHERE server_id = ? AND category = 'resource' AND severity = 'ok' ORDER BY id ASC"
+        )
+        .bind(cr.id)
+        .all()
+    ).results;
+    assert.equal(recEvents.length, 7, "all 7 bits must emit recovery events");
+    const recCombined = recEvents.map((e) => `${e.title} | ${e.detail}`).join("\n");
+    assert.ok(recCombined.includes("97.4%"), "CPU recovery must include peak 97.4%");
+    assert.ok(recCombined.includes("94%"), "Disk recovery must include peak 94%");
+    assert.ok(recCombined.includes("91%"), "Swap recovery must include peak 91%");
+    assert.ok(recCombined.includes("980"), "TCP active recovery must include peak 980");
+    assert.ok(recCombined.includes("770"), "TCP TIME_WAIT recovery must include peak 770");
+    assert.ok(recCombined.includes("96.2%"), "Inode recovery must include peak 96.2%");
+    assert.ok(recCombined.includes("/mnt/ro"), "ROFS recovery must include mount /mnt/ro");
+    assert.ok(recCombined.includes("历时 15分钟"), "ZH recovery must include 15m duration");
+
+    // 4. EN locale recovery + legacy pre-0011 graceful fallback (active bit with '{}')
+    const putEn = await api.handlePutSettings(
+      new Request("https://pulse.example.com/api/v1/settings", {
+        method: "PUT",
+        body: JSON.stringify({ alertLocale: "en" }),
+      }),
+      env
+    );
+    assert.equal(putEn.status, 200);
+    // Simulate legacy pre-0011 active Disk bit (2) with empty state JSON '{}'
+    // AND active CPU bit (1) with valid since+peak
+    await db
+      .prepare("UPDATE servers SET resource_alert_mask = ?, resource_alert_state_json = ? WHERE id = ?")
+      .bind(1 | 2, JSON.stringify({ "1": { since: nowSec - 720, peak: 93.3 } }), cr.id)
+      .run();
+
+    sentMessages.length = 0;
+    await sendBatch([
+      {
+        ts: nowSec,
+        boot_id: "b-m2-all7",
+        uptime_sec: 1660,
+        cpu_pct: 12.0,
+        load_1: 0.2,
+        mem_used_bytes: 300,
+        mem_total_bytes: 1000,
+        disk_used_bytes: 35 * GB,
+        disk_total_bytes: 100 * GB,
+        rx_total_bytes: 40000,
+        tx_total_bytes: 40000,
+        nic: "eth0",
+      },
+    ]);
+
+    assert.equal(sentMessages.length, 2, "EN recovery must dispatch both CPU and legacy Disk recovery");
+    const cpuMsg = sentMessages.find((m) => String(m.title || "").includes("CPU"));
+    const diskMsg = sentMessages.find((m) => String(m.title || "").includes("Disk"));
+    assert.ok(cpuMsg && JSON.stringify(cpuMsg).includes("93.3%") && JSON.stringify(cpuMsg).includes("12m"));
+    assert.ok(
+      diskMsg &&
+        !JSON.stringify(diskMsg).includes("NaN") &&
+        !JSON.stringify(diskMsg).includes("undefined"),
+      "legacy pre-0011 active alert with empty state JSON must recover cleanly"
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

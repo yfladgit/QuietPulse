@@ -287,6 +287,8 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   appState.activeTag = "";
   appState.activeBatchUpgradeTag = "";
   appState.selectedManageNodeIds.clear();
+  appState.eventsCache = [];
+  appState.eventSearchQuery = "";
   appState.notifyFormDirty = false;
   appState.notifySettingsLoaded = false;
   appState.savedTgApiBase = "";
@@ -323,6 +325,8 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   $("manage-batch-bar").hidden = true;
   setManageBatchMsg("", "ok");
   $("events-tbody").innerHTML = "";
+  ($("ev-search") as HTMLInputElement).value = "";
+  $("btn-clear-ev-search").hidden = true;
   [
     "passkey-password-input",
     "passkey-label-input",
@@ -413,6 +417,8 @@ function toggleUiLanguage(): void {
       void loadAndRenderEvents();
     } else {
       $("events-tbody").innerHTML = "";
+  ($("ev-search") as HTMLInputElement).value = "";
+  $("btn-clear-ev-search").hidden = true;
     }
     if (appState.activeTab === "manage") {
       renderManagePanel();

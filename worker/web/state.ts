@@ -6,6 +6,7 @@ import type {
   ClientServer,
   CronHealthInfo,
   EnrollTokenItem,
+  EventRecord,
   HistoryPoint,
   NotifyBindings,
   OverviewResponse,
@@ -70,6 +71,10 @@ export const appState = {
   isDraggingCard: false,
   activeEventCat: "all",
   activeEventNode: "all",
+  activeEventSeverity: "all" as "all" | "alerts" | "critical" | "delivery_failed",
+  activeEventDays: "30" as "1" | "7" | "30" | "90" | "365",
+  eventSearchQuery: "",
+  eventsCache: [] as EventRecord[],
   scriptServerId: "",
   freshPlainTokens: new Map<string, string>(), // In-memory only right after create/rotate
   freshEnrollToken: null as FreshEnrollTokenState | null,

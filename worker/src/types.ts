@@ -153,6 +153,7 @@ export interface ServerRow {
   cpu_high_streak?: number;
   tcp_high_streak?: number;
   resource_alert_mask?: number;
+  resource_alert_state_json?: string;
   load_1: number;
   load_5: number;
   load_15?: number;

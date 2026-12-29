@@ -2619,3 +2619,175 @@ test("v1.7.0 M1: POST /api/v1/servers/batch enforces auth/CSRF/403 on qpro_, 1..
     .all();
   assert.equal(auditEvents.results.length, 6);
 });
+
+test("v1.7.0 M2: GET /api/v1/events supports server-side server_id/severity/days/category=system filtering and scoped qpro_ 0-read deny", async () => {
+  const queryLog = [];
+  const db = createTestD1(queryLog);
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: "events-m2-password-2026",
+    SESSION_SECRET: "events-m2-secret-0123456789abcdef0123456789abcdef",
+    ALERT_EMAIL_PROVIDER: "console",
+  };
+
+  // Seed 2 nodes
+  const mkNode = async (id, name) =>
+    (
+      await api.handleCreateServer(
+        new Request("https://pulse.example.com/api/v1/servers", {
+          method: "POST",
+          body: JSON.stringify({ id, name, region_code: "US", monthly_quota_gb: 500 }),
+        }),
+        env
+      )
+    ).json();
+  await mkNode("ev-alpha", "Ev-Alpha");
+  await mkNode("ev-beta", "Ev-Beta");
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const insertEv = db.prepare(
+    "INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+  );
+
+  // Seed:
+  // - 1 early critical event on ev-alpha (5 days ago)
+  // - 1 old warn event on ev-alpha (45 days ago -> excluded by days=30, included by days=90)
+  // - 1 delivery_failed event on ev-alpha (2 hours ago, notified=-1)
+  // - 1 global system event (1 hour ago)
+  // - 160 newer info events on ev-beta (to prove server_id SQL filter beats LIMIT 150!)
+  const batch = [
+    insertEv.bind(nowSec - 5 * 86400, "ev-alpha", "Ev-Alpha", "offline", "critical", "Alpha Offline", "lost heartbeat", 1, "telegram"),
+    insertEv.bind(nowSec - 45 * 86400, "ev-alpha", "Ev-Alpha", "resource", "warn", "Alpha Old Warn", "disk 88%", 1, "email"),
+    insertEv.bind(nowSec - 7200, "ev-alpha", "Ev-Alpha", "resource", "warn", "Alpha Failed Delivery", "webhook timeout", -1, "webhook"),
+    insertEv.bind(nowSec - 3600, "system", "QuietPulse 系统", "system", "info", "Admin Audit", "config updated", 0, "none"),
+  ];
+  for (let i = 0; i < 160; i++) {
+    batch.push(
+      insertEv.bind(nowSec - 3000 + i, "ev-beta", "Ev-Beta", "resource", "ok", `Beta OK ${i}`, "normal", 0, "none")
+    );
+  }
+  await db.batch(batch);
+
+  // Login as admin + issue scoped qpro_ token restricted to ev-alpha
+  const loginResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/login", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: JSON.stringify({ password: env.ADMIN_PASSWORD }),
+    }),
+    env
+  );
+  const cookiePair = (loginResp.headers.get("Set-Cookie") || "").split(";")[0];
+
+  const roIssue = await (
+    await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/auth/ro-tokens", {
+        method: "POST",
+        headers: { Cookie: cookiePair, Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          label: "Scoped-Alpha-M2",
+          current_password: env.ADMIN_PASSWORD,
+          allowed_server_ids: ["ev-alpha"],
+        }),
+      }),
+      env
+    )
+  ).json();
+
+  // 1. Admin server_id=ev-alpha&days=30 finds the 2 recent alpha events even behind 160 newer beta events
+  const rAlpha30 = await (
+    await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/events?server_id=ev-alpha&days=30", {
+        headers: { Cookie: cookiePair },
+      }),
+      env
+    )
+  ).json();
+  assert.equal(rAlpha30.events.length, 2);
+  assert.ok(rAlpha30.events.every((e) => e.server_id === "ev-alpha"));
+
+  // 2. days=90 includes the 45-day-old event as well
+  const rAlpha90 = await (
+    await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/events?server_id=ev-alpha&days=90", {
+        headers: { Cookie: cookiePair },
+      }),
+      env
+    )
+  ).json();
+  assert.equal(rAlpha90.events.length, 3);
+
+  // 3. severity=critical & severity=delivery_failed & severity=alerts
+  const rCrit = await (
+    await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/events?severity=critical&days=30", {
+        headers: { Cookie: cookiePair },
+      }),
+      env
+    )
+  ).json();
+  assert.equal(rCrit.events.length, 1);
+  assert.equal(rCrit.events[0].title, "Alpha Offline");
+
+  const rFail = await (
+    await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/events?severity=delivery_failed&days=30", {
+        headers: { Cookie: cookiePair },
+      }),
+      env
+    )
+  ).json();
+  assert.equal(rFail.events.length, 1);
+  assert.equal(rFail.events[0].notified, -1);
+
+  const rAlerts = await (
+    await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/events?severity=alerts&days=30", {
+        headers: { Cookie: cookiePair },
+      }),
+      env
+    )
+  ).json();
+  assert.equal(rAlerts.events.length, 2);
+  assert.ok(rAlerts.events.every((e) => e.severity === "warn" || e.severity === "critical"));
+
+  // 4. category=system returns system audit events for admin
+  const rSys = await (
+    await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/events?category=system&days=30", {
+        headers: { Cookie: cookiePair },
+      }),
+      env
+    )
+  ).json();
+  assert.ok(rSys.events.some((e) => e.title === "Admin Audit" && e.category === "system"));
+
+  // 5. Scoped qpro_ requesting unauthorized server_id=ev-beta returns [] with ZERO events table D1 reads
+  queryLog.length = 0;
+  const rScopedDeny = await (
+    await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/events?server_id=ev-beta&days=30", {
+        headers: { Authorization: `Bearer ${roIssue.token}` },
+      }),
+      env
+    )
+  ).json();
+  assert.equal(rScopedDeny.ok, true);
+  assert.deepEqual(rScopedDeny.events, []);
+  assert.equal(
+    queryLog.some((q) => /FROM\s+events\b/i.test(q)),
+    false,
+    "scoped qpro_ requesting unauthorized server_id must perform 0 reads against events table"
+  );
+
+  // Scoped qpro_ requesting category=system gets [] (global system events excluded)
+  const rScopedSys = await (
+    await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/events?category=system&days=30", {
+        headers: { Authorization: `Bearer ${roIssue.token}` },
+      }),
+      env
+    )
+  ).json();
+  assert.deepEqual(rScopedSys.events, []);
+});

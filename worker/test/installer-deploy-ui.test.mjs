@@ -16,6 +16,7 @@ import {
   runInstallerShell,
   setupHelper,
   upgradeHelper,
+  webCsv,
   webFormat,
   workerEntry,
 } from "./helpers/harness.mjs";
@@ -1149,4 +1150,49 @@ test("v1.7.0 M1: pure-frontend traffic burn-rate forecast (day-1 guard & rolling
   assert.deepEqual(webFormat.sortServersList(fleet, "mem_pct", "desc", nowSec).map((s) => s.id), ["a", "c", "b"]);
   assert.deepEqual(webFormat.sortServersList(fleet, "disk_pct", "desc", nowSec).map((s) => s.id), ["a", "c", "b"]);
   assert.deepEqual(webFormat.sortServersList(fleet, "expiry", "asc", nowSec).map((s) => s.id), ["c", "b", "a"]);
+});
+
+test("v1.7.0 M2: events CSV export outputs UTF-8 BOM, RFC 4180 escaping, and neutralizes spreadsheet formula injection", () => {
+  // Neutralizes =, +, -, @, \t, \r prefixes
+  assert.equal(webCsv.escapeCsvCell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+  assert.equal(webCsv.escapeCsvCell("=HYPERLINK(\"http://evil\")"), `"'=HYPERLINK(""http://evil"")"`);
+  assert.equal(webCsv.escapeCsvCell("+1+1"), "'+1+1");
+  assert.equal(webCsv.escapeCsvCell("-2+3"), "'-2+3");
+  assert.equal(webCsv.escapeCsvCell("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+  assert.equal(webCsv.escapeCsvCell("\t=1"), "'\t=1");
+  assert.equal(webCsv.escapeCsvCell("\r=1"), `"'` + "\r=1" + `"`);
+  assert.equal(webCsv.escapeCsvCell('hello, "world"\nline2'), '"hello, ""world""\nline2"');
+
+  const csv = webCsv.buildEventsCsv([
+    {
+      id: 1,
+      ts: 1780000000,
+      server_id: "node-1",
+      server_name: "=Malicious,Node",
+      category: "resource",
+      severity: "critical",
+      title: "+Injected Title",
+      detail: 'Line1, "quoted"\nLine2',
+      notified: -1,
+      notify_channel: "webhook",
+    },
+    {
+      id: 2,
+      ts: 1780000060,
+      server_id: "node-2",
+      server_name: "Safe-Node",
+      category: "offline",
+      severity: "ok",
+      title: "Recovered",
+      detail: "ok",
+      notified: 0,
+      notify_channel: "quiet_hours",
+    },
+  ]);
+
+  assert.ok(csv.startsWith("\uFEFFTime (UTC+8),Timestamp,Server ID,Server Name,Category,Severity,Title,Detail,Delivery Status,Channel\r\n"));
+  assert.ok(csv.includes('"\'=Malicious,Node"'));
+  assert.ok(csv.includes("'+Injected Title"));
+  assert.ok(csv.includes('"Line1, ""quoted""\nLine2",failed,webhook'));
+  assert.ok(csv.includes(",quiet_hours,quiet_hours\r\n"));
 });

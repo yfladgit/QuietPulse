@@ -866,50 +866,76 @@ export async function handleServerHistory(
   return Response.json(payload, { headers: { "X-History-Cache": "MISS" } });
 }
 
+const VALID_EVENT_DAYS = new Set<number>([1, 7, 30, 90, 365]);
+
 export async function handleEventsList(
   url: URL,
   env: Env,
   allowedServerIds?: string[]
 ): Promise<Response> {
   const category = (url.searchParams.get("category") || "all").trim();
-  const rawLimit = Number(url.searchParams.get("limit") || "100");
-  const limit = Number.isFinite(rawLimit) ? Math.min(200, Math.max(10, Math.floor(rawLimit))) : 100;
+  const serverIdParam = (url.searchParams.get("server_id") || "all").trim();
+  const severity = (url.searchParams.get("severity") || "all").trim();
+  const rawDays = (url.searchParams.get("days") || "").trim();
+  const parsedDays = rawDays ? Math.floor(Number(rawDays)) : 0;
+  const days = VALID_EVENT_DAYS.has(parsedDays) ? parsedDays : 0;
+  const rawLimit = Number(url.searchParams.get("limit") || "150");
+  const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(10, Math.floor(rawLimit))) : 150;
 
-  if (allowedServerIds && allowedServerIds.length > 0) {
+  const isScopedRo = Boolean(allowedServerIds && allowedServerIds.length > 0);
+  const whereClauses: string[] = [];
+  const binds: unknown[] = [];
+
+  if (isScopedRo) {
     // Defense-in-depth: scoped qpro_ tokens strictly read events belonging to whitelisted server IDs
-    // (excludes other nodes AND global 'system' / 'weekly-digest' events; single IN keeps bind count <= 66).
-    const placeholders = allowedServerIds.map(() => "?").join(", ");
-    if (category === "offline") {
-      const { results } = await env.DB.prepare(
-        `SELECT * FROM events
-         WHERE server_id IN (${placeholders})
-           AND category IN ('offline', 'recovery', 'jitter_healed', 'reboot')
-         ORDER BY ts DESC LIMIT ?`
-      )
-        .bind(...allowedServerIds, limit)
-        .all();
-      return Response.json({ ok: true, events: results });
+    // and never leak unauthorized server IDs or global 'system' / 'weekly-digest' audit events.
+    if (serverIdParam && serverIdParam !== "all") {
+      if (!allowedServerIds!.includes(serverIdParam)) {
+        return Response.json({ ok: true, events: [] });
+      }
+      whereClauses.push("server_id = ?");
+      binds.push(serverIdParam);
+    } else {
+      const placeholders = allowedServerIds!.map(() => "?").join(", ");
+      whereClauses.push(`server_id IN (${placeholders})`);
+      binds.push(...allowedServerIds!);
     }
-    if (category !== "all") {
-      const { results } = await env.DB.prepare(
-        `SELECT * FROM events
-         WHERE server_id IN (${placeholders}) AND category = ?
-         ORDER BY ts DESC LIMIT ?`
-      )
-        .bind(...allowedServerIds, category, limit)
-        .all();
-      return Response.json({ ok: true, events: results });
-    }
-    const { results } = await env.DB.prepare(
-      `SELECT * FROM events WHERE server_id IN (${placeholders}) ORDER BY ts DESC LIMIT ?`
-    )
-      .bind(...allowedServerIds, limit)
-      .all();
-    return Response.json({ ok: true, events: results });
+    whereClauses.push("server_id != 'system' AND server_id != 'weekly-digest'");
+  } else if (serverIdParam && serverIdParam !== "all") {
+    whereClauses.push("server_id = ?");
+    binds.push(serverIdParam);
   }
 
   if (category === "offline") {
-    // 4-way indexed top-N UNION ALL keeps rows scanned bounded at <= 4 * limit instead of full category history
+    whereClauses.push("category IN ('offline', 'recovery', 'jitter_healed', 'reboot')");
+  } else if (category !== "all") {
+    whereClauses.push("category = ?");
+    binds.push(category);
+  }
+
+  if (severity === "alerts") {
+    whereClauses.push("severity IN ('critical', 'warn')");
+  } else if (severity === "critical") {
+    whereClauses.push("severity = 'critical'");
+  } else if (severity === "delivery_failed") {
+    whereClauses.push("notified = -1");
+  }
+
+  if (days > 0) {
+    const cutoffSec = Math.floor(Date.now() / 1000) - days * 86400;
+    whereClauses.push("ts >= ?");
+    binds.push(cutoffSec);
+  }
+
+  // Fast indexed 4-way UNION ALL path only for unfiltered global offline queries;
+  // all filtered queries scan existing idx_events_ts (ts DESC) without adding any secondary index.
+  if (
+    !isScopedRo &&
+    category === "offline" &&
+    (!serverIdParam || serverIdParam === "all") &&
+    severity === "all" &&
+    days === 0
+  ) {
     const { results } = await env.DB.prepare(
       `SELECT * FROM (
          SELECT * FROM (SELECT * FROM events WHERE category = 'offline' ORDER BY ts DESC LIMIT ?)
@@ -926,19 +952,11 @@ export async function handleEventsList(
     return Response.json({ ok: true, events: results });
   }
 
-  if (category !== "all") {
-    const { results } = await env.DB.prepare(
-      `SELECT * FROM events WHERE category = ? ORDER BY ts DESC LIMIT ?`
-    )
-      .bind(category, limit)
-      .all();
-    return Response.json({ ok: true, events: results });
-  }
-
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
   const { results } = await env.DB.prepare(
-    `SELECT * FROM events ORDER BY ts DESC LIMIT ?`
+    `SELECT * FROM events ${whereSql} ORDER BY ts DESC LIMIT ?`
   )
-    .bind(limit)
+    .bind(...binds, limit)
     .all();
   return Response.json({ ok: true, events: results });
 }

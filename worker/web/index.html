@@ -310,19 +310,51 @@
     <!-- ========================================================= -->
     <section id="panel-events" role="tabpanel" aria-labelledby="tab-events" class="qp-panel" hidden>
       <div class="qp-panel-inner">
-        <div class="qp-toolbar">
+        <div class="qp-toolbar qp-events-toolbar">
           <div class="qp-filter-pills" role="group" aria-label="事件类型筛选" data-en-aria="Filter events">
             <button type="button" id="ev-pill-all" data-evcat="all" class="qp-pill ev-pill active">全部</button>
             <button type="button" id="ev-pill-offline" data-evcat="offline" class="qp-pill ev-pill">在线状态</button>
             <button type="button" id="ev-pill-traffic" data-evcat="traffic" class="qp-pill ev-pill">流量</button>
             <button type="button" id="ev-pill-resource" data-evcat="resource" class="qp-pill ev-pill">资源</button>
             <button type="button" id="ev-pill-expiry" data-evcat="expiry" class="qp-pill ev-pill">续费</button>
+            <button type="button" id="ev-pill-system" data-evcat="system" class="qp-pill ev-pill">系统</button>
           </div>
-          <div class="qp-toolbar-right">
+          <div class="qp-toolbar-right qp-events-controls">
+            <label for="ev-severity-filter" class="qp-sr-only" data-en="Filter by severity">按严重度筛选</label>
+            <select id="ev-severity-filter" class="qp-select-compact" aria-label="严重度筛选" data-en-aria="Severity filter">
+              <option value="all" data-en="All levels">全部级别</option>
+              <option value="alerts" data-en="Alerts only">仅告警</option>
+              <option value="critical" data-en="Critical only">仅严重</option>
+              <option value="delivery_failed" data-en="Delivery failed">投递失败</option>
+            </select>
+            <label for="ev-days-filter" class="qp-sr-only" data-en="Time range">时间跨度</label>
+            <select id="ev-days-filter" class="qp-select-compact" aria-label="时间跨度" data-en-aria="Time range">
+              <option value="1" data-en="Last 24h">近 24 小时</option>
+              <option value="7" data-en="Last 7d">近 7 天</option>
+              <option value="30" selected data-en="Last 30d">近 30 天</option>
+              <option value="90" data-en="Last 90d">近 90 天</option>
+              <option value="365" data-en="Last 365d">近 365 天</option>
+            </select>
             <label for="ev-node-filter" class="qp-sr-only" data-en="Filter by node">按节点筛选</label>
             <select id="ev-node-filter" class="qp-select-compact">
               <option value="all" data-en="All nodes">全部节点</option>
             </select>
+            <div class="qp-search-wrap qp-ev-search-wrap">
+              <label for="ev-search" class="qp-sr-only" data-en="Search events">搜索事件</label>
+              <svg class="qp-search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <input
+                type="search"
+                id="ev-search"
+                class="qp-search-input"
+                placeholder="搜索事件标题或详情"
+                autocomplete="off"
+                spellcheck="false"
+              />
+              <button type="button" id="btn-clear-ev-search" class="qp-search-clear" aria-label="清空事件搜索" data-en-aria="Clear event search" hidden>✕</button>
+            </div>
+            <button type="button" id="btn-export-events-csv" class="qp-btn qp-btn-ghost qp-btn-sm">
+              导出 CSV
+            </button>
             <button type="button" id="btn-run-cron" class="qp-btn qp-btn-ghost qp-btn-sm" hidden>
               立即巡检
             </button>

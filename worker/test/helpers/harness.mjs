@@ -34,6 +34,7 @@ await build({
     resolve(root, "src/releases.ts"),
     resolve(root, "src/updates.ts"),
     resolve(root, "web/format.ts"),
+    resolve(root, "web/csv.ts"),
     resolve(root, "web/i18n.ts"),
   ],
   outdir: tmp,
@@ -62,6 +63,7 @@ export const installer = await import(pathToFileURL(join(tmp, "src/installer.js"
 export const releases = await import(pathToFileURL(join(tmp, "src/releases.js")).href);
 export const updates = await import(pathToFileURL(join(tmp, "src/updates.js")).href);
 export const webFormat = await import(pathToFileURL(join(tmp, "web/format.js")).href);
+export const webCsv = await import(pathToFileURL(join(tmp, "web/csv.js")).href);
 export const deployLib = await import(pathToFileURL(resolve(root, "scripts/deploy-lib.mjs")).href);
 export const setupHelper = await import(pathToFileURL(resolve(root, "scripts/setup.mjs")).href);
 export const upgradeHelper = await import(pathToFileURL(resolve(root, "scripts/upgrade.mjs")).href);
