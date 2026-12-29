@@ -526,6 +526,16 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
     txDelta: number;
   }
 
+  const rawReportedInterval = Number(body.report_interval_sec);
+  const reportedIntervalSec =
+    Number.isFinite(rawReportedInterval) &&
+    Math.floor(rawReportedInterval) >= 30 &&
+    Math.floor(rawReportedInterval) <= 600
+      ? Math.floor(rawReportedInterval)
+      : 0;
+  const effectiveReportIntervalSec =
+    reportedIntervalSec > 0 ? reportedIntervalSec : Math.max(30, server.report_interval_sec || 60);
+
   const rawRows: RawRowValues[] = [];
   let rebootDetected = false;
   let newBootIdForLog = "";
@@ -582,7 +592,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
 
     const uptimeDt = nicBootId && nicBootId === sampleBoot && nicUptime > 0 ? sampleUptimeSec - nicUptime : 0;
     const rawDt = nicSampleTs > 0 ? sampleRawTs - nicSampleTs : 0;
-    const dt = uptimeDt > 0 ? uptimeDt : rawDt > 0 ? rawDt : Math.max(1, server.report_interval_sec);
+    const dt = uptimeDt > 0 ? uptimeDt : rawDt > 0 ? rawDt : Math.max(1, effectiveReportIntervalSec);
     const rxRate =
       !validNic ? 0 : pt.rx_rate_bps !== undefined && Number.isFinite(pt.rx_rate_bps)
         ? Math.max(0, Math.floor(pt.rx_rate_bps))
@@ -992,7 +1002,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       const swapThresh = resolveEffectiveThreshold(nodeOverrides.swap_pct, notifyCfg.swapAlertPct);
       const reqCpuTicks = Math.max(
         2,
-        Math.ceil((notifyCfg.cpuAlertMinutes * 60) / Math.max(30, server.report_interval_sec || 60))
+        Math.ceil((notifyCfg.cpuAlertMinutes * 60) / Math.max(30, effectiveReportIntervalSec))
       );
 
       if (cpuThresh > 0) {
@@ -1661,6 +1671,7 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
         cpu_model = CASE WHEN ? != '' THEN ? ELSE cpu_model END,
         virt_type = CASE WHEN ? != '' THEN ? ELSE virt_type END,
         agent_version = CASE WHEN ? != '' THEN ? ELSE agent_version END,
+        report_interval_sec = CASE WHEN ? > 0 THEN ? ELSE report_interval_sec END,
         boot_id = ?,
         uptime_sec = ?,
         cpu_pct = ?,
@@ -1727,6 +1738,8 @@ export async function handleAgentReport(req: Request, env: Env): Promise<Respons
       reportedVirtType,
       reportedAgentVersion,
       reportedAgentVersion,
+      reportedIntervalSec,
+      reportedIntervalSec,
       curBootId,
       curUptimeSec,
       latestRaw.cpuPct,

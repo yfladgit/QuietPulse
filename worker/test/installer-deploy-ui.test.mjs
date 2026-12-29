@@ -1196,3 +1196,110 @@ test("v1.7.0 M2: events CSV export outputs UTF-8 BOM, RFC 4180 escaping, and neu
   assert.ok(csv.includes('"Line1, ""quoted""\nLine2",failed,webhook'));
   assert.ok(csv.includes(",quiet_hours,quiet_hours\r\n"));
 });
+
+test("v1.7.0 M3: installer --upgrade-only with explicit overrides atomically updates QP_INTERVAL while preserving QP_TOKEN, QP_ENDPOINT and all other vars", (t) => {
+  const script = installer.buildAgentInstallScript("https://pulse.example.com", {});
+  assert.ok(script.includes("INTERVAL_EXPLICIT=1"));
+  assert.ok(script.includes("UPGRADE_ENV_OVERRIDE=1"));
+  assert.ok(script.includes("merge_upgrade_env_overrides"));
+  assert.ok(script.includes("write_agent_env_file"));
+  assert.ok(!script.includes("[[ "), "installer must remain pure POSIX sh without bashisms");
+
+  const extractFn = (name) => {
+    const m = new RegExp(`${name}\\(\\) \\{[\\s\\S]*?\\n\\}`).exec(script);
+    assert.ok(m, `missing function ${name} in installer script`);
+    return m[0];
+  };
+
+  const sandbox = mkdtempSync(join(tmpdir(), "qp-upg-env-"));
+  try {
+    const envPath = join(sandbox, "agent.env").replace(/\\/g, "/");
+    writeFileSync(
+      envPath,
+      [
+        "QP_ENDPOINT=https://custom.example.com/api/v1/report",
+        "QP_TOKEN=qp_node_keep_me_secret_1234567890",
+        "QP_INTERVAL=60s",
+        "QP_BUFFER_POINTS=180",
+        "QP_IFACE=eth0",
+        "QP_DISK_PATH=/,/data",
+        "QP_RESOLVE_IP=104.16.1.1,104.16.1.2",
+        "QP_CF_ACCESS_CLIENT_ID=cf-id-xyz",
+        "QP_CF_ACCESS_CLIENT_SECRET=cf-sec-xyz",
+        "QP_IP_FAMILY=v4",
+        "QP_CGROUP_CPU=1",
+        "QP_CGROUP_SCOPE=container",
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    const res = runInstallerShell(t, [
+      `AGENT_ENV_FILE="${envPath}"`,
+      'QP_GROUP="qpagent"',
+      'ENDPOINT="https://pulse.example.com/api/v1/report"',
+      "ENDPOINT_EXPLICIT=0",
+      'TOKEN=""',
+      'INTERVAL="120s"',
+      "INTERVAL_EXPLICIT=1",
+      'BUFFER_POINTS="120"',
+      "BUFFER_EXPLICIT=0",
+      'IFACE=""',
+      "IFACE_EXPLICIT=0",
+      'DISK_PATH=""',
+      "DISK_EXPLICIT=0",
+      'RESOLVE_IP=""',
+      "RESOLVE_EXPLICIT=0",
+      'CF_ACCESS_ID=""',
+      "CF_ACCESS_ID_EXPLICIT=0",
+      'CF_ACCESS_SECRET=""',
+      "CF_ACCESS_SECRET_EXPLICIT=0",
+      'IP_FAMILY=""',
+      "IP_FAMILY_EXPLICIT=0",
+      'CGROUP_CPU=""',
+      "CGROUP_CPU_EXPLICIT=0",
+      'CGROUP_SCOPE=""',
+      extractFn("env_clean"),
+      extractFn("read_existing_env"),
+      extractFn("write_agent_env_file"),
+      extractFn("merge_upgrade_env_overrides"),
+      "merge_upgrade_env_overrides",
+      'write_agent_env_file "$AGENT_ENV_FILE"',
+      "echo UPG_ENV_OK",
+    ]);
+    if (!res) return;
+    assert.equal(res.status, 0, res.stderr);
+    assert.ok(res.stdout.includes("UPG_ENV_OK"));
+
+    const updated = readFileSync(envPath, "utf8");
+    assert.ok(updated.includes("QP_INTERVAL=120s\n"), "QP_INTERVAL must be updated to 120s");
+    assert.ok(updated.includes("QP_TOKEN=qp_node_keep_me_secret_1234567890\n"), "QP_TOKEN must be preserved");
+    assert.ok(updated.includes("QP_ENDPOINT=https://custom.example.com/api/v1/report\n"), "QP_ENDPOINT must be preserved");
+    assert.ok(updated.includes("QP_BUFFER_POINTS=180\n"), "QP_BUFFER_POINTS must be preserved");
+    assert.ok(updated.includes("QP_IFACE=eth0\n"), "QP_IFACE must be preserved");
+    assert.ok(updated.includes("QP_DISK_PATH=/,/data\n"), "QP_DISK_PATH must be preserved");
+    assert.ok(updated.includes("QP_RESOLVE_IP=104.16.1.1,104.16.1.2\n"), "QP_RESOLVE_IP must be preserved");
+    assert.ok(updated.includes("QP_CF_ACCESS_CLIENT_ID=cf-id-xyz\n"), "QP_CF_ACCESS_CLIENT_ID must be preserved");
+    assert.ok(updated.includes("QP_CF_ACCESS_CLIENT_SECRET=cf-sec-xyz\n"), "QP_CF_ACCESS_CLIENT_SECRET must be preserved");
+    assert.ok(updated.includes("QP_IP_FAMILY=v4\n"), "QP_IP_FAMILY must be preserved");
+    assert.ok(updated.includes("QP_CGROUP_CPU=1\n"), "QP_CGROUP_CPU must be preserved");
+    assert.ok(updated.includes("QP_CGROUP_SCOPE=container\n"), "QP_CGROUP_SCOPE must be preserved");
+
+    // Fail-closed when QP_TOKEN is missing in agent.env
+    const badPath = join(sandbox, "broken.env").replace(/\\/g, "/");
+    writeFileSync(badPath, "QP_ENDPOINT=https://pulse.example.com/api/v1/report\n", "utf8");
+    const badRes = runInstallerShell(t, [
+      `AGENT_ENV_FILE="${badPath}"`,
+      "ENDPOINT_EXPLICIT=0",
+      extractFn("read_existing_env"),
+      extractFn("merge_upgrade_env_overrides"),
+      "if merge_upgrade_env_overrides 2>/dev/null; then exit 99; fi",
+      "echo FAIL_CLOSED_OK",
+    ]);
+    if (badRes) {
+      assert.equal(badRes.status, 0, badRes.stderr);
+      assert.ok(badRes.stdout.includes("FAIL_CLOSED_OK"));
+    }
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});

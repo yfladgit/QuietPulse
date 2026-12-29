@@ -235,6 +235,7 @@ export interface AgentReportPayload {
   cpu_model?: string;
   virt_type?: string;
   agent_version?: string;
+  report_interval_sec?: number;
   request_ack?: boolean;
   sent_at?: number;
   sample?: AgentSamplePoint;

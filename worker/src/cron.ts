@@ -384,7 +384,7 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
     // Offline edge transition: online -> offline (optimistic lock prevents racing with incoming heartbeat)
     if (s.status === "online" && s.last_seen_at > 0) {
       const elapsed = nowSec - s.last_seen_at;
-      const threshold = Math.max(60, s.offline_threshold_sec || 180);
+      const threshold = Math.max(60, s.offline_threshold_sec || 180, (s.report_interval_sec || 60) * 3);
       if (elapsed >= threshold) {
         const claim = await env.DB.prepare(
           `UPDATE servers
@@ -502,7 +502,7 @@ export async function runScheduledTasks(env: Env, nowMs = Date.now()): Promise<{
         const isEn = cfg.alertLocale === "en";
         const elapsed = Math.max(0, nowSec - s.last_seen_at);
         const mins = Math.round(elapsed / 60);
-        const threshold = Math.max(60, s.offline_threshold_sec || 180);
+        const threshold = Math.max(60, s.offline_threshold_sec || 180, (s.report_interval_sec || 60) * 3);
         const res = await dispatchAlert(env, {
           serverId: s.id,
           serverName: s.name,

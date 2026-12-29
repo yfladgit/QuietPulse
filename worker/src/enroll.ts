@@ -363,6 +363,10 @@ export async function handleAgentEnroll(req: Request, env: Env): Promise<Respons
   const reportIntervalSec = Number.isFinite(rawInterval)
     ? Math.max(30, Math.min(600, Math.floor(rawInterval)))
     : 60;
+  const effectiveOfflineThresholdSec = Math.min(
+    7200,
+    Math.max(geo.offlineThresholdSec, reportIntervalSec * 3)
+  );
   const rawCpuCores = Number(body.cpu_cores);
   const safeCpuCores = Number.isFinite(rawCpuCores)
     ? Math.max(1, Math.min(256, Math.floor(rawCpuCores)))
@@ -370,7 +374,7 @@ export async function handleAgentEnroll(req: Request, env: Env): Promise<Respons
   const resetDay = 1;
   const cycleKey = computeBillingCycleKey(nowSec, resetDay);
   const groupLabel = geo.isDomestic ? "国内节点" : "海外节点";
-  const thresholdMin = Math.round(geo.offlineThresholdSec / 60);
+  const thresholdMin = Math.round(effectiveOfflineThresholdSec / 60);
 
   const maxSortRow = await env.DB.prepare("SELECT MAX(sort_order) AS m FROM servers").first<{
     m: number | null;
@@ -400,7 +404,7 @@ export async function handleAgentEnroll(req: Request, env: Env): Promise<Respons
       (body.primary_nic || "").trim().slice(0, 32),
       resetDay,
       cycleKey,
-      geo.offlineThresholdSec,
+      effectiveOfflineThresholdSec,
       reportIntervalSec,
       JSON.stringify(presetTags),
       (body.os_info || "").trim().slice(0, 80),
@@ -430,7 +434,7 @@ export async function handleAgentEnroll(req: Request, env: Env): Promise<Respons
     region_code: geo.regionCode,
     region_label: geo.regionLabel,
     is_domestic: geo.isDomestic,
-    offline_threshold_sec: geo.offlineThresholdSec,
+    offline_threshold_sec: effectiveOfflineThresholdSec,
     report_interval_sec: reportIntervalSec,
     tags: presetTags,
   });

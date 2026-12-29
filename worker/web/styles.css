@@ -2131,6 +2131,18 @@ html.qp-dragging * {
   background: var(--tint-ok);
 }
 
+.qp-mini-pill-warn {
+  color: var(--warn-fg);
+  border-color: var(--line-warn);
+  background: var(--tint-warn);
+}
+
+.qp-mini-pill-danger {
+  color: var(--crit-fg);
+  border-color: var(--line-crit);
+  background: var(--tint-crit);
+}
+
 .qp-notify-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 17.5rem;
@@ -2588,6 +2600,11 @@ html.qp-dragging * {
   min-inline-size: 0;
   max-inline-size: 20rem;
   margin: 0;
+}
+
+.qp-passkey-field-sm {
+  flex: 0 1 8.5rem;
+  max-inline-size: 10rem;
 }
 
 .qp-passkey-controls .qp-input {
@@ -3944,6 +3961,50 @@ input.qp-input[aria-invalid="true"] {
 .qp-cron-list dd {
   margin: 0;
   color: var(--fg);
+}
+
+.qp-cron-list dd.qp-d1-usage-warn {
+  color: var(--warn-fg);
+  font-weight: 600;
+}
+
+.qp-cron-list dd.qp-d1-usage-crit {
+  color: var(--crit-fg);
+  font-weight: 600;
+}
+
+.qp-d1-guard {
+  margin-block-start: 0.75rem;
+  padding: 0.7rem 0.85rem;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-warn);
+  background: var(--tint-warn);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.qp-d1-guard.is-crit {
+  border-color: var(--line-crit);
+  background: var(--tint-crit);
+}
+
+.qp-d1-guard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  font-size: var(--fs-xs);
+  color: var(--warn-fg);
+}
+
+.qp-d1-guard.is-crit .qp-d1-guard-head {
+  color: var(--crit-fg);
+}
+
+.qp-d1-guard p {
+  margin: 0;
 }
 
 .qp-field-indent {

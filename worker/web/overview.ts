@@ -37,6 +37,7 @@ import {
   cssEscapeAttr,
   downloadTextFile,
   getActiveTagLabel,
+  getScriptOrigin,
   loadCustomFxRates,
   serverHasTag,
   setServerMuteMinutes,
@@ -226,18 +227,61 @@ export function renderHeroKpis(data: OverviewResponse): void {
 
   // D1 quota is platform metadata, not fleet health: surface it on the System page instead.
   const d1El = document.getElementById("sys-d1-usage");
+  const liveUsage = appState.cfUsageCache?.enabled ? appState.cfUsageCache.usage : null;
+  const effectiveWritesPct = liveUsage ? liveUsage.d1_writes_pct : d1.writes_pct;
+  const d1Level: "ok" | "warn" | "critical" =
+    d1.warning_level === "critical" || effectiveWritesPct >= 90
+      ? "critical"
+      : d1.warning_level === "warn" || effectiveWritesPct >= 75
+        ? "warn"
+        : "ok";
   if (d1El) {
-    if (appState.cfUsageCache?.enabled && appState.cfUsageCache.usage) {
-      const u = appState.cfUsageCache.usage;
+    d1El.classList.remove("qp-d1-usage-warn", "qp-d1-usage-crit");
+    if (d1Level === "critical") d1El.classList.add("qp-d1-usage-crit");
+    else if (d1Level === "warn") d1El.classList.add("qp-d1-usage-warn");
+    if (liveUsage) {
       d1El.textContent = tr(
-        `写入 ${u.d1_writes_pct}% · 读取 ${u.d1_reads_pct}%（真实 · UTC ${u.date_utc}）`,
-        `Writes ${u.d1_writes_pct}% · Reads ${u.d1_reads_pct}% (Live · UTC ${u.date_utc})`
+        `写入 ${liveUsage.d1_writes_pct}% · 读取 ${liveUsage.d1_reads_pct}%（真实 · UTC ${liveUsage.date_utc}）`,
+        `Writes ${liveUsage.d1_writes_pct}% · Reads ${liveUsage.d1_reads_pct}% (Live · UTC ${liveUsage.date_utc})`
       );
     } else {
       d1El.textContent = tr(
         `写入 ${d1.writes_pct}% · 读取 ${d1.reads_pct}%（估算 · 免费额度/日）`,
         `Writes ${d1.writes_pct}% · Reads ${d1.reads_pct}% (Est. · free tier / day)`
       );
+    }
+  }
+  const d1Banner = document.getElementById("sys-d1-guard-banner");
+  if (d1Banner) {
+    if (d1Level === "ok") {
+      d1Banner.hidden = true;
+      d1Banner.innerHTML = "";
+    } else {
+      const recSec = d1.recommended_interval_sec && d1.recommended_interval_sec >= 60 ? d1.recommended_interval_sec : 90;
+      const tuneCmd = `curl -fsSL ${getScriptOrigin()}/install-agent.sh | sudo sh -s -- --upgrade-only --interval ${recSec}s`;
+      d1Banner.hidden = false;
+      d1Banner.classList.toggle("is-crit", d1Level === "critical");
+      d1Banner.innerHTML = `
+        <div class="qp-d1-guard-head">
+          <strong>${
+            d1Level === "critical"
+              ? tr(
+                  `D1 日写入预计 ${effectiveWritesPct}%（已逼近免费额度上限）`,
+                  `D1 daily writes at ${effectiveWritesPct}% (near free tier cap)`
+                )
+              : tr(
+                  `D1 日写入预计 ${effectiveWritesPct}%（建议放宽上报间隔）`,
+                  `D1 daily writes at ${effectiveWritesPct}% (consider slower interval)`
+                )
+          }</strong>
+          <button type="button" class="qp-mini-action" data-copy-d1-tune="${esc(tuneCmd)}">${tr("复制调参命令", "Copy command")}</button>
+        </div>
+        <p class="qp-muted-xs">${tr(
+          `建议将部分节点上报间隔调整为 ${recSec}s（保留原 Token 与优选 IP，Agent 上报后自动同步间隔，且 Cron 自动维持 ≥3× 离线阈值防误报）：`,
+          `Recommend tuning nodes to ${recSec}s (preserves Token & edge IPs; Agent auto-syncs interval and Cron enforces ≥3× offline floor):`
+        )}</p>
+        <pre class="qp-code-block qp-code-compact">${esc(tuneCmd)}</pre>
+      `;
     }
   }
 

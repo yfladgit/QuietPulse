@@ -275,6 +275,7 @@ export function renderReadOnlyTokensList(): void {
     return;
   }
 
+  const nowSec = appState.serverTimeSec || Math.floor(Date.now() / 1000);
   listEl.innerHTML = appState.roTokensCache
     .map((tk) => {
       const scopeTag = tk.include_notes
@@ -285,6 +286,19 @@ export function renderReadOnlyTokensList(): void {
         allowed.length > 0
           ? `<span class="qp-mini-pill" title="${esc(allowed.join(", "))}">${tr(`限 ${allowed.length} 台节点`, `${allowed.length} node(s)`)}</span>`
           : `<span class="qp-mini-pill">${tr("全部节点", "All nodes")}</span>`;
+      let expiryTag = `<span class="qp-mini-pill">${tr("长期有效", "Never expires")}</span>`;
+      if (typeof tk.expires_at === "number" && tk.expires_at > 0) {
+        const expStr = fmtTimeCN(tk.expires_at, true);
+        if (tk.expires_at <= nowSec) {
+          expiryTag = `<span class="qp-mini-pill qp-mini-pill-danger" title="${esc(expStr)}">${tr("已过期", "Expired")}</span>`;
+        } else {
+          const remSec = tk.expires_at - nowSec;
+          const remDays = Math.ceil(remSec / 86400);
+          const cls = remDays <= 3 ? "qp-mini-pill qp-mini-pill-warn" : "qp-mini-pill";
+          const txt = remSec < 86400 ? tr("< 1 天到期", "< 1d left") : tr(`剩 ${remDays} 天`, `${remDays}d left`);
+          expiryTag = `<span class="${cls}" title="${esc(tr(`到期时间: ${expStr}`, `Expires: ${expStr}`))}">${txt}</span>`;
+        }
+      }
       const createdTxt = tk.created_at > 0 ? fmtTimeCN(tk.created_at, true) : "—";
       return `
         <div class="qp-manage-row">
@@ -293,6 +307,7 @@ export function renderReadOnlyTokensList(): void {
               <strong>${esc(tk.label)}</strong>
               ${scopeTag}
               ${nodeScopeTag}
+              ${expiryTag}
             </div>
             <div class="qp-manage-meta qp-mono">
               <span>${esc(tk.hint)}</span>
@@ -1001,6 +1016,7 @@ export function wireManageSystemEvents(): void {
     btn.disabled = true;
     try {
       const label = ($("ro-token-label-input") as HTMLInputElement).value.trim();
+      const ttlDays = Number(($("ro-token-ttl") as HTMLSelectElement).value || "0");
       const includeNotes = ($("ro-token-include-notes") as HTMLInputElement).checked;
       const allowedServerIds = Array.from(
         $("ro-token-scope-list").querySelectorAll<HTMLInputElement>('input[type="checkbox"]:checked')
@@ -1010,6 +1026,7 @@ export function wireManageSystemEvents(): void {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           label,
+          ttl_days: ttlDays,
           include_notes: includeNotes,
           allowed_server_ids: allowedServerIds,
           current_password: currentPassword,
@@ -1031,6 +1048,7 @@ export function wireManageSystemEvents(): void {
         roPwdInput.value = "";
         setRoPasswordInvalid(roPwdInput, false);
         ($("ro-token-label-input") as HTMLInputElement).value = "";
+        ($("ro-token-ttl") as HTMLSelectElement).value = "0";
         ($("ro-token-include-notes") as HTMLInputElement).checked = false;
         $("ro-token-scope-list")
           .querySelectorAll<HTMLInputElement>('input[type="checkbox"]')
@@ -1148,6 +1166,14 @@ export function wireManageSystemEvents(): void {
     } finally {
       btn.disabled = false;
     }
+  });
+
+  // D1 quota guard banner copy delegation
+  $("sys-d1-guard-banner").addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>("[data-copy-d1-tune]");
+    if (!btn) return;
+    const cmd = btn.dataset.copyD1Tune || "";
+    if (cmd) void copyTextWithFeedback(btn, cmd);
   });
 
   // System cheatsheet copy buttons & batch upgrade tag filter

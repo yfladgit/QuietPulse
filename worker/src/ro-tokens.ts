@@ -50,6 +50,7 @@ export interface StoredReadOnlyToken {
   include_notes: boolean;
   allowed_server_ids?: string[];
   created_at: number;
+  expires_at?: number | null;
 }
 
 export interface PublicReadOnlyToken {
@@ -59,6 +60,7 @@ export interface PublicReadOnlyToken {
   include_notes: boolean;
   allowed_server_ids: string[];
   created_at: number;
+  expires_at: number | null;
 }
 
 export interface ReadOnlyAuthScope {
@@ -70,7 +72,7 @@ export interface ReadOnlyAuthScope {
 
 export type VerifyReadOnlyResult =
   | { ok: true; scope: ReadOnlyAuthScope }
-  | { ok: false; kind: "none" | "invalid" }
+  | { ok: false; kind: "none" | "invalid" | "expired" }
   | { ok: false; kind: "rate_limited"; retryAfterSec: number };
 
 function pruneRoAttempts(nowMs: number): void {
@@ -155,6 +157,11 @@ export async function loadStoredReadOnlyTokens(env: Env): Promise<StoredReadOnly
       ) {
         continue;
       }
+      const rawExpires = obj.expires_at;
+      const expiresAt =
+        typeof rawExpires === "number" && Number.isFinite(rawExpires) && rawExpires > 0
+          ? Math.floor(rawExpires)
+          : null;
       out.push({
         id: obj.id.trim(),
         label: typeof obj.label === "string" ? obj.label.trim().slice(0, 48) : "Read-Only Token",
@@ -163,6 +170,7 @@ export async function loadStoredReadOnlyTokens(env: Env): Promise<StoredReadOnly
         include_notes: Boolean(obj.include_notes),
         allowed_server_ids: sanitizeAllowedServerIds(obj.allowed_server_ids),
         created_at: Number(obj.created_at || 0) || 0,
+        expires_at: expiresAt,
       });
     }
     return out.slice(0, MAX_READONLY_TOKENS);
@@ -179,6 +187,10 @@ export function toPublicReadOnlyTokens(list: StoredReadOnlyToken[]): PublicReadO
     include_notes: Boolean(t.include_notes),
     allowed_server_ids: sanitizeAllowedServerIds(t.allowed_server_ids),
     created_at: t.created_at,
+    expires_at:
+      typeof t.expires_at === "number" && Number.isFinite(t.expires_at) && t.expires_at > 0
+        ? Math.floor(t.expires_at)
+        : null,
   }));
 }
 
@@ -236,6 +248,16 @@ export async function verifyReadOnlyToken(
   }
 
   roTokenAttempts.delete(ip);
+  const nowSec = Math.floor(nowMs / 1000);
+  if (
+    typeof matched.expires_at === "number" &&
+    Number.isFinite(matched.expires_at) &&
+    matched.expires_at > 0 &&
+    matched.expires_at <= nowSec
+  ) {
+    return { ok: false, kind: "expired" };
+  }
+
   return {
     ok: true,
     scope: {
@@ -249,7 +271,7 @@ export async function verifyReadOnlyToken(
 
 export async function createReadOnlyToken(
   env: Env,
-  opts: { label?: string; includeNotes?: boolean; allowedServerIds?: unknown }
+  opts: { label?: string; includeNotes?: boolean; allowedServerIds?: unknown; ttlDays?: unknown }
 ): Promise<
   | {
       ok: true;
@@ -268,8 +290,22 @@ export async function createReadOnlyToken(
     };
   }
 
+  let ttlDays = 0;
+  if (opts.ttlDays !== undefined && opts.ttlDays !== null && opts.ttlDays !== "") {
+    const parsedTtl = Number(opts.ttlDays);
+    if (!Number.isFinite(parsedTtl) || parsedTtl < 0 || parsedTtl > 365 || !Number.isInteger(parsedTtl)) {
+      return {
+        ok: false,
+        status: 400,
+        error: "只读令牌有效期需为 0（长期有效）或 1 ~ 365 天之间的整数",
+      };
+    }
+    ttlDays = parsedTtl;
+  }
+
   const cleanLabel = (opts.label || "").trim().slice(0, 40) || "iOS Scriptable";
   const nowSec = Math.floor(Date.now() / 1000);
+  const expiresAt = ttlDays > 0 ? nowSec + ttlDays * 86400 : null;
   const id = randomHex(8);
   const rawToken = `qpro_${randomHex(24)}`; // 48 hex chars = 192-bit entropy
   const tokenHash = await sha256Hex(rawToken);
@@ -284,6 +320,7 @@ export async function createReadOnlyToken(
     include_notes: Boolean(opts.includeNotes),
     allowed_server_ids: allowedServerIds,
     created_at: nowSec,
+    expires_at: expiresAt,
   };
   const nextList = [...existing, entry];
   await saveStoredReadOnlyTokens(env, nextList, nowSec);
@@ -295,6 +332,7 @@ export async function createReadOnlyToken(
     include_notes: entry.include_notes,
     allowed_server_ids: allowedServerIds,
     created_at: entry.created_at,
+    expires_at: expiresAt,
   };
 
   return {
@@ -330,6 +368,10 @@ export async function deleteReadOnlyToken(
       include_notes: target.include_notes,
       allowed_server_ids: sanitizeAllowedServerIds(target.allowed_server_ids),
       created_at: target.created_at,
+      expires_at:
+        typeof target.expires_at === "number" && Number.isFinite(target.expires_at) && target.expires_at > 0
+          ? Math.floor(target.expires_at)
+          : null,
     },
     tokens: toPublicReadOnlyTokens(nextList),
   };

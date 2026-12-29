@@ -1961,3 +1961,196 @@ test("v1.6.0 M3: Billing cycle atomic archival (Cron & Ingest), 24-month purge, 
   assert.ok(csv.includes("'=CMD"), "spreadsheet formula prefix must be neutralized with leading apostrophe");
   assert.ok(csv.includes("30.00,100,30.0%,GiB,bidirectional"));
 });
+
+test("v1.7.0 M3: exact D1 per-node quota summation & warning guard, 3x interval offline floor, and Agent report_interval_sec auto-sync", async () => {
+  const queryLog = [];
+  const db = createTestD1(queryLog);
+  const env = { DB: db, ALERT_EMAIL_PROVIDER: "console" };
+
+  // 1. Mixed-interval fleet (30s + 300s): exact per-node sum = 2880 + 288 = 3168 reports/day
+  // (Old arithmetic mean avgInterval=165s would wrongly give ~1047 reports/day!)
+  const nFast = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({ name: "Fast-30s", report_interval_sec: 30 }),
+      }),
+      env
+    )
+  ).json();
+  const nSlow = await (
+    await api.handleCreateServer(
+      new Request("https://pulse.example.com/api/v1/servers", {
+        method: "POST",
+        body: JSON.stringify({ name: "Slow-300s", report_interval_sec: 300 }),
+      }),
+      env
+    )
+  ).json();
+
+  // handleCreateServer must enforce offline_threshold_sec >= report_interval_sec * 3 (300*3 = 900)
+  const slowRow = await db
+    .prepare("SELECT report_interval_sec, offline_threshold_sec FROM servers WHERE id = ?")
+    .bind(nSlow.id)
+    .first();
+  assert.equal(slowRow.report_interval_sec, 300);
+  assert.equal(slowRow.offline_threshold_sec, 900);
+
+  let ov = await (await api.handleOverview(env)).json();
+  assert.equal(ov.d1_budget_estimate.daily_writes, 3168 * 3 + 120 * 2 + 25);
+  assert.equal(ov.d1_budget_estimate.warning_level, "ok");
+  assert.equal(ov.d1_budget_estimate.recommended_interval_sec, null);
+
+  // 2. Quick Enroll with report_interval_sec=150 auto-enforces offline_threshold_sec >= 450
+  const enrollTok = await (
+    await enroll.handleCreateEnrollToken(
+      new Request("https://pulse.example.com/api/v1/enroll-tokens", {
+        method: "POST",
+        body: JSON.stringify({ preset_name: "Enroll-150s" }),
+      }),
+      env
+    )
+  ).json();
+  const enrolled = await (
+    await enroll.handleAgentEnroll(
+      new Request("https://pulse.example.com/api/v1/enroll", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${enrollTok.enroll_key}` },
+        body: JSON.stringify({ hostname: "enroll-150", report_interval_sec: 150 }),
+      }),
+      env
+    )
+  ).json();
+  assert.equal(enrolled.ok, true);
+  assert.equal(enrolled.report_interval_sec, 150);
+  assert.ok(enrolled.offline_threshold_sec >= 450);
+
+  // 3. Agent heartbeat with report_interval_sec=120 syncs servers.report_interval_sec inside single UPDATE servers
+  const nowSec = Math.floor(Date.now() / 1000);
+  queryLog.length = 0;
+  const rep1 = await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${nFast.token}` },
+      body: JSON.stringify({
+        agent_version: "1.7.0",
+        report_interval_sec: 120,
+        samples: [
+          {
+            ts: nowSec - 60,
+            boot_id: "b-sync-1",
+            uptime_sec: 300,
+            cpu_pct: 12,
+            load_1: 0.2,
+            mem_used_bytes: 100,
+            mem_total_bytes: 1000,
+            disk_used_bytes: 100,
+            disk_total_bytes: 1000,
+            rx_total_bytes: 1000,
+            tx_total_bytes: 1000,
+            nic: "eth0",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  assert.equal(rep1.status, 200);
+  const fastAfterSync = await db
+    .prepare("SELECT report_interval_sec, offline_threshold_sec FROM servers WHERE id = ?")
+    .bind(nFast.id)
+    .first();
+  assert.equal(fastAfterSync.report_interval_sec, 120);
+  assert.equal(queryLog.filter((q) => /^UPDATE\s+servers\b/i.test(q)).length, 1);
+
+  // Legacy Agent omitting report_interval_sec preserves existing 120s
+  const repLegacy = await ingest.handleAgentReport(
+    new Request("https://pulse.example.com/api/v1/report", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${nFast.token}` },
+      body: JSON.stringify({
+        agent_version: "1.6.1",
+        samples: [
+          {
+            ts: nowSec,
+            boot_id: "b-sync-1",
+            uptime_sec: 420,
+            cpu_pct: 10,
+            load_1: 0.1,
+            mem_used_bytes: 100,
+            mem_total_bytes: 1000,
+            disk_used_bytes: 100,
+            disk_total_bytes: 1000,
+            rx_total_bytes: 2000,
+            tx_total_bytes: 2000,
+            nic: "eth0",
+          },
+        ],
+      }),
+    }),
+    env
+  );
+  assert.equal(repLegacy.status, 200);
+  const fastAfterLegacy = await db
+    .prepare("SELECT report_interval_sec FROM servers WHERE id = ?")
+    .bind(nFast.id)
+    .first();
+  assert.equal(fastAfterLegacy.report_interval_sec, 120);
+
+  // 4. Cron anti-false-offline guard: nFast has offline_threshold_sec=180 but synced report_interval_sec=120
+  //    Effective threshold = max(180, 120*3) = 360s -> 240s elapsed MUST stay online, 370s elapsed goes offline!
+  await db
+    .prepare("UPDATE servers SET status = 'online', last_seen_at = ?, offline_threshold_sec = 180, report_interval_sec = 120 WHERE id = ?")
+    .bind(nowSec - 240, nFast.id)
+    .run();
+  await cron.runScheduledTasks(env, nowSec * 1000);
+  const st240 = await db.prepare("SELECT status FROM servers WHERE id = ?").bind(nFast.id).first("status");
+  assert.equal(st240, "online", "240s < 3*120s must NOT falsely trigger offline");
+
+  await db
+    .prepare("UPDATE servers SET last_seen_at = ? WHERE id = ?")
+    .bind(nowSec - 370, nFast.id)
+    .run();
+  await cron.runScheduledTasks(env, nowSec * 1000);
+  const st370 = await db.prepare("SELECT status FROM servers WHERE id = ?").bind(nFast.id).first("status");
+  assert.equal(st370, "offline", "370s >= 3*120s must trigger offline");
+
+  // 5. D1 quota warning_level ("warn" >=75%, "critical" >=90%) & recommended_interval_sec
+  const db2 = createTestD1();
+  const env2 = { DB: db2 };
+  const seedN = async (count) => {
+    const stmts = [];
+    for (let i = 0; i < count; i++) {
+      stmts.push(
+        db2
+          .prepare(
+            `INSERT INTO servers (id, name, token_hash, token_hint, report_interval_sec, offline_threshold_sec, created_at, updated_at)
+             VALUES (?, ?, ?, 'qp_...', 60, 180, ?, ?)`
+          )
+          .bind(`n-${i}`, `Node-${i}`, `hash-${i}`, nowSec, nowSec)
+      );
+    }
+    await db2.batch(stmts);
+  };
+  await seedN(20);
+  const ov20 = await (await api.handleOverview(env2)).json();
+  assert.equal(ov20.d1_budget_estimate.warning_level, "warn");
+  assert.equal(ov20.d1_budget_estimate.recommended_interval_sec, 90);
+
+  // Add 10 more nodes (total 30 @ 60s -> 133.2% critical, recommend 120s)
+  const extraStmts = [];
+  for (let i = 20; i < 30; i++) {
+    extraStmts.push(
+      db2
+        .prepare(
+          `INSERT INTO servers (id, name, token_hash, token_hint, report_interval_sec, offline_threshold_sec, created_at, updated_at)
+           VALUES (?, ?, ?, 'qp_...', 60, 180, ?, ?)`
+        )
+        .bind(`n-${i}`, `Node-${i}`, `hash-${i}`, nowSec, nowSec)
+    );
+  }
+  await db2.batch(extraStmts);
+  const ov30 = await (await api.handleOverview(env2)).json();
+  assert.equal(ov30.d1_budget_estimate.warning_level, "critical");
+  assert.equal(ov30.d1_budget_estimate.recommended_interval_sec, 120);
+});

@@ -1360,6 +1360,7 @@
                   <span class="qp-mono">MIT</span>
                 </dd>
               </dl>
+              <div id="sys-d1-guard-banner" class="qp-d1-guard" role="status" aria-live="polite" hidden></div>
               <div class="qp-btn-row qp-system-actions">
                 <button type="button" id="btn-run-cron-manage" class="qp-btn qp-btn-ghost qp-btn-sm">
                   立即执行一次巡检与小时归档
@@ -1487,6 +1488,17 @@
                     data-lpignore="true"
                     data-bwignore
                   />
+                </div>
+                <div class="qp-field qp-passkey-field qp-passkey-field-sm">
+                  <label for="ro-token-ttl" class="qp-muted-xs" data-en="Expiry">有效期</label>
+                  <select id="ro-token-ttl" name="ro_token_ttl" class="qp-input">
+                    <option value="0" data-en="Never expires">永久有效</option>
+                    <option value="1" data-en="1 day">1 天</option>
+                    <option value="7" data-en="7 days">7 天</option>
+                    <option value="30" data-en="30 days">30 天</option>
+                    <option value="90" data-en="90 days">90 天</option>
+                    <option value="365" data-en="365 days">365 天</option>
+                  </select>
                 </div>
                 <button type="submit" id="btn-create-ro-token" class="qp-btn qp-btn-primary qp-btn-sm" data-en="+ Issue Read-Only Token">
                   + 生成只读令牌

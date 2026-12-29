@@ -2791,3 +2791,105 @@ test("v1.7.0 M2: GET /api/v1/events supports server-side server_id/severity/days
   ).json();
   assert.deepEqual(rScopedSys.events, []);
 });
+
+test("v1.7.0 M3: qpro_ optional TTL expiry returns 401 TOKEN_EXPIRED with 0 D1 writes and preserves permanent backward compatibility", async () => {
+  roTokens.resetRoTokenRateLimiterForTest();
+  const queryLog = [];
+  const db = createTestD1(queryLog);
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: "ttl-m3-password-2026",
+    SESSION_SECRET: "ttl-m3-secret-0123456789abcdef0123456789abcdef",
+    ALERT_EMAIL_PROVIDER: "console",
+  };
+
+  const loginResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/login", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: JSON.stringify({ password: env.ADMIN_PASSWORD }),
+    }),
+    env
+  );
+  const cookiePair = (loginResp.headers.get("Set-Cookie") || "").split(";")[0];
+  const postRo = (payload) =>
+    workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/auth/ro-tokens", {
+        method: "POST",
+        headers: {
+          Cookie: cookiePair,
+          Origin: "https://pulse.example.com",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ current_password: env.ADMIN_PASSWORD, ...payload }),
+      }),
+      env
+    );
+
+  // 1. Reject invalid ttl_days
+  assert.equal((await postRo({ label: "Bad-Neg", ttl_days: -1 })).status, 400);
+  assert.equal((await postRo({ label: "Bad-Over", ttl_days: 366 })).status, 400);
+  assert.equal((await postRo({ label: "Bad-Float", ttl_days: 7.5 })).status, 400);
+
+  // 2. Permanent token (ttl_days=0) has expires_at=null and succeeds
+  const perm = await (await postRo({ label: "Perm-Widget", ttl_days: 0 })).json();
+  assert.equal(perm.ok, true);
+  assert.equal(perm.item.expires_at, null);
+  const permCheck = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/overview", {
+      headers: { Authorization: `Bearer ${perm.token}` },
+    }),
+    env
+  );
+  assert.equal(permCheck.status, 200);
+
+  // 3. Expiring token (ttl_days=7) sets expires_at = created_at + 7*86400 and works while valid
+  const temp = await (await postRo({ label: "Temp-7d", ttl_days: 7 })).json();
+  assert.equal(temp.ok, true);
+  assert.equal(temp.item.expires_at, temp.item.created_at + 7 * 86400);
+  const validCheck = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/overview", {
+      headers: { Authorization: `Bearer ${temp.token}` },
+    }),
+    env
+  );
+  assert.equal(validCheck.status, 200);
+
+  // 4. Backdate expires_at in kv_meta to simulate expiry -> 401 TOKEN_EXPIRED with ZERO D1 writes!
+  const storedRaw = await db.prepare("SELECT value FROM kv_meta WHERE key = 'readonly_tokens'").first("value");
+  const storedList = JSON.parse(storedRaw);
+  const targetEntry = storedList.find((t) => t.id === temp.item.id);
+  targetEntry.expires_at = Math.floor(Date.now() / 1000) - 60;
+  // Also simulate legacy token without expires_at property
+  delete storedList.find((t) => t.id === perm.item.id).expires_at;
+  await db
+    .prepare("UPDATE kv_meta SET value = ? WHERE key = 'readonly_tokens'")
+    .bind(JSON.stringify(storedList))
+    .run();
+
+  queryLog.length = 0;
+  const expiredResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/overview", {
+      headers: { Authorization: `Bearer ${temp.token}` },
+    }),
+    env
+  );
+  assert.equal(expiredResp.status, 401);
+  const expiredBody = await expiredResp.json();
+  assert.equal(expiredBody.ok, false);
+  assert.equal(expiredBody.code, "TOKEN_EXPIRED");
+  assert.equal(
+    queryLog.some((q) => /^(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(q)),
+    false,
+    `expired token verification must perform 0 D1 writes, got: ${JSON.stringify(queryLog)}`
+  );
+
+  // Legacy token lacking expires_at continues to work seamlessly
+  const legacyResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/overview", {
+      headers: { Authorization: `Bearer ${perm.token}` },
+    }),
+    env
+  );
+  assert.equal(legacyResp.status, 200);
+});

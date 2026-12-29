@@ -56,16 +56,17 @@ func buildDrySampleJSON(meta collector.HostMeta, effectiveCores int, sample coll
 }
 
 type reportPayload struct {
-	OSInfo       string                  `json:"os_info,omitempty"`
-	KernelInfo   string                  `json:"kernel_info,omitempty"`
-	Arch         string                  `json:"arch,omitempty"`
-	CPUCores     int                     `json:"cpu_cores,omitempty"`
-	CPUModel     string                  `json:"cpu_model,omitempty"`
-	VirtType     string                  `json:"virt_type,omitempty"`
-	AgentVersion string                  `json:"agent_version,omitempty"`
-	RequestAck   bool                    `json:"request_ack"`
-	SentAt       int64                   `json:"sent_at"`
-	Samples      []collector.SamplePoint `json:"samples"`
+	OSInfo            string                  `json:"os_info,omitempty"`
+	KernelInfo        string                  `json:"kernel_info,omitempty"`
+	Arch              string                  `json:"arch,omitempty"`
+	CPUCores          int                     `json:"cpu_cores,omitempty"`
+	CPUModel          string                  `json:"cpu_model,omitempty"`
+	VirtType          string                  `json:"virt_type,omitempty"`
+	AgentVersion      string                  `json:"agent_version,omitempty"`
+	ReportIntervalSec int                     `json:"report_interval_sec,omitempty"`
+	RequestAck        bool                    `json:"request_ack"`
+	SentAt            int64                   `json:"sent_at"`
+	Samples           []collector.SamplePoint `json:"samples"`
 }
 
 const (
@@ -548,16 +549,17 @@ func main() {
 		now := time.Now()
 		reanchorRingTimestamps(ring, ringCapture, now, clockCal.Offset())
 		payload := reportPayload{
-			OSInfo:       meta.OSInfo,
-			KernelInfo:   meta.KernelInfo,
-			Arch:         meta.Arch,
-			CPUCores:     col.EffectiveCPUCores(meta.CPUCores),
-			CPUModel:     meta.CPUModel,
-			VirtType:     meta.VirtType,
-			AgentVersion: agentVersion,
-			RequestAck:   true,
-			SentAt:       clockCal.NowUnix(now),
-			Samples:      ring,
+			OSInfo:            meta.OSInfo,
+			KernelInfo:        meta.KernelInfo,
+			Arch:              meta.Arch,
+			CPUCores:          col.EffectiveCPUCores(meta.CPUCores),
+			CPUModel:          meta.CPUModel,
+			VirtType:          meta.VirtType,
+			AgentVersion:      agentVersion,
+			ReportIntervalSec: int(interval / time.Second),
+			RequestAck:        true,
+			SentAt:            clockCal.NowUnix(now),
+			Samples:           ring,
 		}
 		confirmed, err := drainReports(payload, func(bodyBytes []byte, sent int) (reportAck, error) {
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSpace(*endpoint), bytes.NewReader(bodyBytes))

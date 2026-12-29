@@ -158,6 +158,8 @@ export interface OverviewResponse {
     daily_reads: number;
     daily_reads_limit: number;
     reads_pct: number;
+    warning_level?: "ok" | "warn" | "critical";
+    recommended_interval_sec?: number | null;
   };
 }
 
@@ -260,6 +262,7 @@ export interface ReadOnlyTokenItem {
   include_notes: boolean;
   allowed_server_ids?: string[];
   created_at: number;
+  expires_at?: number | null;
 }
 
 export interface CfUsagePublicConfig {

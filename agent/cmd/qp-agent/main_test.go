@@ -389,3 +389,32 @@ func TestFormatVersionLineAndDrySampleJSON(t *testing.T) {
 		t.Errorf("unexpected dry-sample point: %#v", decoded.Sample)
 	}
 }
+
+func TestReportPayloadIntervalSerialization(t *testing.T) {
+	withInterval := reportPayload{
+		AgentVersion:      "1.7.0",
+		ReportIntervalSec: 120,
+		RequestAck:        true,
+		SentAt:            1766700000,
+		Samples:           []collector.SamplePoint{{Ts: 1766700000}},
+	}
+	raw, err := json.Marshal(withInterval)
+	if err != nil {
+		t.Fatalf("marshal with interval failed: %v", err)
+	}
+	if !strings.Contains(string(raw), `"report_interval_sec":120`) {
+		t.Fatalf("expected report_interval_sec:120 in payload JSON, got %s", string(raw))
+	}
+
+	withoutInterval := reportPayload{
+		AgentVersion: "1.7.0",
+		Samples:      []collector.SamplePoint{{Ts: 1766700000}},
+	}
+	rawZero, err := json.Marshal(withoutInterval)
+	if err != nil {
+		t.Fatalf("marshal zero interval failed: %v", err)
+	}
+	if strings.Contains(string(rawZero), "report_interval_sec") {
+		t.Fatalf("expected report_interval_sec omitted when 0, got %s", string(rawZero))
+	}
+}

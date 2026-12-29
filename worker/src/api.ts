@@ -680,17 +680,29 @@ export async function handleOverview(
   const notifyStatus = evaluateNotifyConfigStatus(notifySettings, env, notifyState.credentials);
 
   // Estimate steady-state daily D1 Free-tier consumption (post-0004 PK-only time-series tables):
-  // - Writes: per report (1 metrics_raw + 1 servers) + daily raw purge (1) + hourly 4h-window rollup & hourly purge (120/node) + meta (25)
-  // - Reads: 1m cron (servers + 2 meta) + heartbeat token lookup (1) + 4h-window hourly rollup (4) + daily purge (1)
+  // Exact per-node summation Σ(86400 / interval_i) avoids arithmetic-mean bias on mixed-interval fleets.
   const activeCount = servers.length;
-  const avgInterval =
-    activeCount > 0
-      ? servers.reduce((acc, s) => acc + Math.max(30, s.report_interval_sec || 60), 0) /
-        activeCount
-      : 60;
-  const estDailyReports = activeCount > 0 ? Math.round((86400 / avgInterval) * activeCount) : 0;
+  const estDailyReports = Math.round(
+    servers.reduce((acc, s) => acc + 86400 / Math.max(30, s.report_interval_sec || 60), 0)
+  );
   const estDailyWrites = estDailyReports * 3 + 120 * activeCount + 25;
   const estDailyReads = 1440 * (activeCount + 3) + estDailyReports * 6;
+  const writesPct = Math.round((estDailyWrites / 100000) * 1000) / 10;
+  const readsPct = Math.round((estDailyReads / 5000000) * 1000) / 10;
+  const warningLevel: "ok" | "warn" | "critical" =
+    writesPct >= 90 ? "critical" : writesPct >= 75 ? "warn" : "ok";
+  let recommendedIntervalSec: number | null = null;
+  if (warningLevel !== "ok" && activeCount > 0) {
+    const candidates = [90, 120, 150, 180, 240, 300, 600];
+    recommendedIntervalSec = 600;
+    for (const cand of candidates) {
+      const candWrites = Math.round((86400 / cand) * activeCount) * 3 + 120 * activeCount + 25;
+      if (candWrites < 75000) {
+        recommendedIntervalSec = cand;
+        break;
+      }
+    }
+  }
 
   return Response.json({
     ok: true,
@@ -722,10 +734,12 @@ export async function handleOverview(
     d1_budget_estimate: {
       daily_writes: estDailyWrites,
       daily_writes_limit: 100000,
-      writes_pct: Math.round((estDailyWrites / 100000) * 1000) / 10,
+      writes_pct: writesPct,
       daily_reads: estDailyReads,
       daily_reads_limit: 5000000,
-      reads_pct: Math.round((estDailyReads / 5000000) * 1000) / 10,
+      reads_pct: readsPct,
+      warning_level: warningLevel,
+      recommended_interval_sec: recommendedIntervalSec,
     },
   });
 }
@@ -1072,16 +1086,6 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
   );
   if (!quotaRes.ok) return Response.json({ ok: false, error: quotaRes.error }, { status: 400 });
 
-  const thresholdRes = parseValidatedNumber(
-    body.offline_threshold_sec,
-    defaultThreshold,
-    60,
-    7200,
-    "离线告警阈值",
-    true
-  );
-  if (!thresholdRes.ok) return Response.json({ ok: false, error: thresholdRes.error }, { status: 400 });
-
   const intervalRes = parseValidatedNumber(
     body.report_interval_sec,
     60,
@@ -1091,6 +1095,18 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
     true
   );
   if (!intervalRes.ok) return Response.json({ ok: false, error: intervalRes.error }, { status: 400 });
+
+  const minDefaultThreshold = Math.min(7200, Math.max(defaultThreshold, intervalRes.value * 3));
+  const thresholdRes = parseValidatedNumber(
+    body.offline_threshold_sec,
+    minDefaultThreshold,
+    60,
+    7200,
+    "离线告警阈值",
+    true
+  );
+  if (!thresholdRes.ok) return Response.json({ ok: false, error: thresholdRes.error }, { status: 400 });
+  const effectiveThresholdSec = Math.min(7200, Math.max(thresholdRes.value, intervalRes.value * 3));
 
   const expiryDate = typeof body.expiry_date === "string" ? body.expiry_date.trim() : "";
   if (!isValidExpiryDate(expiryDate)) {
@@ -1190,7 +1206,7 @@ export async function handleCreateServer(req: Request, env: Env): Promise<Respon
       (typeof body.price_label === "string" ? body.price_label : "").trim().slice(0, 48),
       autoRenew,
       autoRenewMonths,
-      thresholdRes.value,
+      effectiveThresholdSec,
       intervalRes.value,
       (typeof body.notes === "string" ? body.notes : "").trim().slice(0, 200),
       JSON.stringify(tags),
@@ -3319,6 +3335,7 @@ export async function handleCreateReadOnlyToken(req: Request, env: Env): Promise
     label,
     includeNotes,
     allowedServerIds: body.allowed_server_ids,
+    ttlDays: body.ttl_days,
   });
   if (!res.ok) {
     return Response.json({ ok: false, error: res.error }, { status: res.status });
@@ -3329,13 +3346,17 @@ export async function handleCreateReadOnlyToken(req: Request, env: Env): Promise
     res.item.allowed_server_ids.length > 0
       ? `限定 ${res.item.allowed_server_ids.length} 台节点白名单`
       : "全部节点";
+  const expiryNote =
+    res.item.expires_at !== null
+      ? `有效期 ${Math.max(1, Math.round((res.item.expires_at - res.item.created_at) / 86400))} 天`
+      : "长期有效";
   await env.DB.prepare(
     `INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel)
      VALUES (?, 'system', 'QuietPulse 安全', 'system', 'info', '已签发只读 API 令牌', ?, 0, '')`
   )
     .bind(
       nowSec,
-      `已通过管理员口令确认签发只读令牌「${res.item.label}」(${res.item.hint})，范围：${scopeNote}，仅允许只读访问 overview / history / billing-history / events${res.item.include_notes ? "（含节点备注）" : "（已自动脱敏备注与邮箱）"}。`
+      `已通过管理员口令确认签发只读令牌「${res.item.label}」(${res.item.hint})，范围：${scopeNote}，${expiryNote}，仅允许只读访问 overview / history / billing-history / events${res.item.include_notes ? "（含节点备注）" : "（已自动脱敏备注与邮箱）"}。`
     )
     .run();
 

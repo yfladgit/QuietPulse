@@ -163,6 +163,15 @@ export default {
                 true
               );
             }
+            if (roAuth.kind === "expired") {
+              return withSecurityHeaders(
+                Response.json(
+                  { ok: false, code: "TOKEN_EXPIRED", error: "Read-only token has expired" },
+                  { status: 401 }
+                ),
+                true
+              );
+            }
             return withSecurityHeaders(
               Response.json({ ok: false, error: "Unauthorized" }, { status: 401 }),
               true
