@@ -4,6 +4,7 @@ import {
   loadEnrollTokens,
   renderEnrollSection,
   renderManagePanel,
+  setManageBatchMsg,
   wireManageNodesEvents,
 } from "./manage-nodes";
 import {
@@ -285,6 +286,7 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   appState.detailBillingLoadedFor = "";
   appState.activeTag = "";
   appState.activeBatchUpgradeTag = "";
+  appState.selectedManageNodeIds.clear();
   appState.notifyFormDirty = false;
   appState.notifySettingsLoaded = false;
   appState.savedTgApiBase = "";
@@ -317,6 +319,9 @@ function showAuthScreen(isDefaultDev = false, passwordConfigured = true): void {
   $("btn-export-billing-csv").hidden = true;
   $("servers-tbody").innerHTML = "";
   $("manage-nodes-list").innerHTML = "";
+  $("manage-select-bar").hidden = true;
+  $("manage-batch-bar").hidden = true;
+  setManageBatchMsg("", "ok");
   $("events-tbody").innerHTML = "";
   [
     "passkey-password-input",

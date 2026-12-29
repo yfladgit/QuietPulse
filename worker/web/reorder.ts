@@ -2,6 +2,7 @@ import { tr } from "./i18n";
 
 export interface ReorderCallbacks {
   isDragging: () => boolean;
+  isEnabled?: () => boolean;
   setDragging: (val: boolean) => void;
   onCommit: (grid: HTMLElement, movedId: string, targetId: string, placeAfter: boolean) => Promise<void>;
 }
@@ -71,7 +72,7 @@ export function initCardReorderDelegation(grid: HTMLElement, cb: ReorderCallback
 
   grid.addEventListener("keydown", (e) => {
     const handle = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(".qp-drag-handle");
-    if (!handle) return;
+    if (!handle || handle.disabled || (cb.isEnabled && !cb.isEnabled())) return;
 
     const isPrev = e.key === "ArrowLeft" || e.key === "ArrowUp";
     const isNext = e.key === "ArrowRight" || e.key === "ArrowDown";
@@ -104,7 +105,7 @@ export function initCardReorderDelegation(grid: HTMLElement, cb: ReorderCallback
 
   grid.addEventListener("pointerdown", (e) => {
     const handle = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(".qp-drag-handle");
-    if (!handle) return;
+    if (!handle || handle.disabled || (cb.isEnabled && !cb.isEnabled())) return;
     if (e.button !== 0 || cb.isDragging()) return;
 
     e.stopPropagation();

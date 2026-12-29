@@ -1,10 +1,13 @@
 import { buildCardSparklineSvg, buildRadialGaugeSvg } from "./charts";
 import {
   DEFAULT_FX_RATES_TO_CNY,
+  OVERVIEW_SORT_KEYS,
   billingModeLabel,
   buildRenewalsIcs,
   bytesPerTrafficGB,
   computeFleetFinOpsSummary,
+  computeTrafficBurnForecast,
+  defaultSortDirForKey,
   describeResourceAlertMask,
   esc,
   fmtAgo,
@@ -17,7 +20,9 @@ import {
   needsAttention,
   regionEmblemClass,
   shortOsName,
+  sortServersList,
   trafficUnitLabel,
+  type OverviewSortKey,
 } from "./format";
 import { tr } from "./i18n";
 import { openDetailDialog, openEditorDialog, openScriptDialog } from "./modals";
@@ -25,6 +30,7 @@ import { announceReorder, initCardReorderDelegation } from "./reorder";
 import {
   $,
   FX_STORAGE_KEY,
+  OVERVIEW_SORT_STORAGE_KEY,
   appState,
   closeDialogSmooth,
   collectUniqueTags,
@@ -308,8 +314,52 @@ function matchesSearchQuery(s: ClientServer, q: string): boolean {
   return terms.every((t) => haystack.includes(t));
 }
 
+export function syncOverviewSortUi(): void {
+  const sel = document.getElementById("overview-sort") as HTMLSelectElement | null;
+  if (sel && sel.value !== appState.overviewSort) {
+    sel.value = appState.overviewSort;
+  }
+  document.querySelectorAll<HTMLTableCellElement>("th[data-sort-col]").forEach((th) => {
+    const colKey = th.dataset.sortCol as OverviewSortKey | undefined;
+    if (colKey && colKey === appState.overviewSort) {
+      th.setAttribute("aria-sort", appState.overviewSortDir === "asc" ? "ascending" : "descending");
+    } else {
+      th.removeAttribute("aria-sort");
+    }
+  });
+}
+
+export function initOverviewSortControl(): void {
+  let savedKey: OverviewSortKey = "manual";
+  try {
+    const raw = localStorage.getItem(OVERVIEW_SORT_STORAGE_KEY) as OverviewSortKey | null;
+    if (raw && OVERVIEW_SORT_KEYS.has(raw)) {
+      savedKey = raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  appState.overviewSort = savedKey;
+  appState.overviewSortDir = defaultSortDirForKey(savedKey);
+  syncOverviewSortUi();
+}
+
+function setOverviewSort(key: OverviewSortKey, dir?: "asc" | "desc"): void {
+  appState.overviewSort = key;
+  appState.overviewSortDir = dir ?? defaultSortDirForKey(key);
+  try {
+    if (key === "manual") localStorage.removeItem(OVERVIEW_SORT_STORAGE_KEY);
+    else localStorage.setItem(OVERVIEW_SORT_STORAGE_KEY, key);
+  } catch {
+    // ignore storage errors
+  }
+  syncOverviewSortUi();
+  renderServersView();
+}
+
 export function renderServersView(): void {
   const savedFocus = captureServersFocusSelector();
+  syncOverviewSortUi();
 
   const all = appState.serversCache;
   renderTagFilterBar(all);
@@ -342,6 +392,9 @@ export function renderServersView(): void {
   if (appState.searchQuery.trim()) {
     list = list.filter((s) => matchesSearchQuery(s, appState.searchQuery));
   }
+
+  list = sortServersList(list, appState.overviewSort, appState.overviewSortDir, appState.serverTimeSec);
+  const isManualOrder = appState.overviewSort === "manual";
 
   const emptyEl = $("empty-state");
   const searchEmptyEl = $("search-empty-state");
@@ -440,6 +493,22 @@ export function renderServersView(): void {
 
       const quotaFillClass = s.traffic_pct >= 92 ? "crit" : s.traffic_pct >= 80 ? "warn" : "";
       const exp = expiryInfo(s);
+      const burn = computeTrafficBurnForecast(s, appState.serverTimeSec);
+      const burnWarnHtml =
+        burn && burn.isAtRisk
+          ? `<div class="qp-burn-warn">${
+              burn.daysToCap === 0
+                ? tr(`已触顶 · 预计 ~${Math.round(burn.projectedPct)}%`, `Capped · Est. ~${Math.round(burn.projectedPct)}%`)
+                : tr(
+                    `预计 ~${Math.round(burn.projectedPct)}% · 约 ${burn.daysToCap} 天触顶`,
+                    `Est. ~${Math.round(burn.projectedPct)}% · ~${burn.daysToCap}d to cap`
+                  )
+            }</div>`
+          : "";
+      const dragDisabledAttr = isManualOrder ? "" : ' disabled aria-disabled="true"';
+      const dragTitle = isManualOrder
+        ? tr("拖动排序", "Drag to reorder")
+        : tr("切回自定义顺序后可拖拽调序", "Switch back to Custom order to drag & reorder");
 
       const regionText = `${esc(s.region_code || "VPS")}${s.region_label ? ` · ${esc(s.region_label)}` : ""}`;
       const subInfo = isPending
@@ -499,7 +568,7 @@ export function renderServersView(): void {
             </div>
             <div class="qp-node-top-right">
               ${statusHtml}
-              <button type="button" class="qp-drag-handle" data-drag-id="${esc(s.id)}" aria-label="${tr(`拖动或按方向键调整 ${esc(s.name)} 排序`, `Reorder ${esc(s.name)}`)}" title="${tr("拖动排序", "Drag to reorder")}">
+              <button type="button" class="qp-drag-handle" data-drag-id="${esc(s.id)}"${dragDisabledAttr} aria-label="${tr(`拖动或按方向键调整 ${esc(s.name)} 排序`, `Reorder ${esc(s.name)}`)}" title="${dragTitle}">
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="5.5" cy="3.5" r="1.2"/><circle cx="10.5" cy="3.5" r="1.2"/><circle cx="5.5" cy="8" r="1.2"/><circle cx="10.5" cy="8" r="1.2"/><circle cx="5.5" cy="12.5" r="1.2"/><circle cx="10.5" cy="12.5" r="1.2"/></svg>
               </button>
             </div>
@@ -543,6 +612,7 @@ export function renderServersView(): void {
             <div class="qp-quota-bar" title="${tr(`已用 ${s.traffic_pct}%，${s.days_until_reset} 天后重置`, `${s.traffic_pct}% used, resets in ${s.days_until_reset}d`)}">
               <div class="qp-quota-fill ${quotaFillClass}" style="inline-size: ${s.traffic_pct}%"></div>
             </div>
+            ${burnWarnHtml}
           </div>
 
           ${resAlertStripHtml}
@@ -568,6 +638,15 @@ export function renderServersView(): void {
       const memPct = Math.round(pctOf(s.mem_used_bytes, s.mem_total_bytes));
       const diskPct = Math.round(diskSummaryOf(s).pct);
       const exp = expiryInfo(s);
+      const burn = computeTrafficBurnForecast(s, appState.serverTimeSec);
+      const tableBurnHtml =
+        burn && burn.isAtRisk
+          ? `<span class="qp-table-burn">${
+              burn.daysToCap === 0
+                ? tr(`已触顶 · 预计 ~${Math.round(burn.projectedPct)}%`, `Capped · ~${Math.round(burn.projectedPct)}%`)
+                : tr(`预计 ~${Math.round(burn.projectedPct)}% · 约 ${burn.daysToCap} 天触顶`, `Est. ~${Math.round(burn.projectedPct)}% · ~${burn.daysToCap}d`)
+            }</span>`
+          : "";
       const muteRem = fmtMuteRemaining(s.muted_until, appState.serverTimeSec);
       const meterAttr = (pctVal: number) => {
         if (noData) return "";
@@ -614,6 +693,7 @@ export function renderServersView(): void {
             <span class="${s.traffic_pct >= 80 ? "qp-txt-warn" : ""}">
               ${fmtGB(s.cycle_billable_bytes, s.traffic_unit_base)} / ${s.monthly_quota_gb} ${trafficUnitLabel(s.traffic_unit_base)} (${s.traffic_pct}%)
             </span>
+            ${tableBurnHtml}
           </td>
           <td data-label="${tr("到期", "Expiry")}" class="num qp-nowrap-cell ${exp.level === "warn" ? "qp-txt-warn" : ""}">${exp.short}</td>
           <td data-label="${tr("操作", "Actions")}" class="num">
@@ -635,6 +715,7 @@ async function commitServerOrderFromDom(
   targetId: string,
   placeAfter: boolean
 ): Promise<void> {
+  if (appState.overviewSort !== "manual") return;
   const visibleIds = Array.from(grid.children)
     .map((el) => (el as HTMLElement).dataset.serverId || "")
     .filter(Boolean);
@@ -934,10 +1015,45 @@ export function wireOverviewEvents(): void {
 
   initCardReorderDelegation(cardsEl, {
     isDragging: () => appState.isDraggingCard,
+    isEnabled: () => appState.overviewSort === "manual",
     setDragging: (v) => {
       appState.isDraggingCard = v;
     },
     onCommit: commitServerOrderFromDom,
+  });
+
+  // Overview 8+1 sort selector & sortable comparison table headers
+  initOverviewSortControl();
+  $("overview-sort").addEventListener("change", () => {
+    const raw = ($("overview-sort") as HTMLSelectElement).value as OverviewSortKey;
+    const key: OverviewSortKey = OVERVIEW_SORT_KEYS.has(raw) ? raw : "manual";
+    setOverviewSort(key);
+    announceReorder(
+      tr(
+        `已切换排序方式`,
+        `Updated sort order`
+      )
+    );
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("button.qp-th-sort").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.sortKey as OverviewSortKey | undefined;
+      if (!key || !OVERVIEW_SORT_KEYS.has(key)) return;
+      const nextDir =
+        appState.overviewSort === key
+          ? appState.overviewSortDir === "desc"
+            ? "asc"
+            : "desc"
+          : defaultSortDirForKey(key);
+      setOverviewSort(key, nextDir);
+      announceReorder(
+        tr(
+          `已按${btn.textContent?.trim() || key}${nextDir === "asc" ? "升序" : "降序"}排列`,
+          `Sorted by ${btn.textContent?.trim() || key}, ${nextDir === "asc" ? "ascending" : "descending"}`
+        )
+      );
+    });
   });
 
   // Compact Table Body: edit / script / detail open

@@ -169,6 +169,215 @@ export function needsAttention(s: ClientServer): boolean {
   );
 }
 
+export interface TrafficBurnForecast {
+  projectedPct: number;
+  daysToCap: number | null;
+  elapsedSec: number;
+  totalCycleSec: number;
+  isAtRisk: boolean;
+}
+
+/**
+ * Pure-frontend billing cycle traffic burn-rate forecast (zero extra D1 reads/writes).
+ * Guards against day-1 spikes by requiring elapsed >= 24h OR traffic_pct >= 20%.
+ */
+export function computeTrafficBurnForecast(
+  s: Pick<
+    ClientServer,
+    | "status"
+    | "cycle_key"
+    | "billing_tz_offset_min"
+    | "billing_cycle_type"
+    | "billing_cycle_days"
+    | "billing_reset_day"
+    | "days_until_reset"
+    | "cycle_billable_bytes"
+    | "monthly_quota_gb"
+    | "traffic_unit_base"
+    | "traffic_pct"
+  >,
+  nowSec: number
+): TrafficBurnForecast | null {
+  if (s.status === "pending" || !s.monthly_quota_gb || s.monthly_quota_gb <= 0) {
+    return null;
+  }
+
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec((s.cycle_key || "").trim());
+  if (!m) return null;
+
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const tzOffsetMin =
+    typeof s.billing_tz_offset_min === "number" && Number.isFinite(s.billing_tz_offset_min)
+      ? Math.max(-720, Math.min(840, Math.round(s.billing_tz_offset_min)))
+      : 480;
+  const offsetSec = tzOffsetMin * 60;
+
+  const startUtcMs = Date.UTC(y, mo - 1, d, 0, 0, 0);
+  if (!Number.isFinite(startUtcMs)) return null;
+  const cycleStartSec = Math.floor(startUtcMs / 1000) - offsetSec;
+
+  let cycleEndSec: number;
+  if (s.billing_cycle_type === "rolling_days") {
+    const safeDays = Math.max(1, Math.min(366, Math.floor(s.billing_cycle_days || 30)));
+    cycleEndSec = cycleStartSec + safeDays * 86400;
+  } else {
+    const clampedReset = Math.max(1, Math.min(31, Math.floor(s.billing_reset_day || d || 1)));
+    const nextY = mo === 12 ? y + 1 : y;
+    const nextM = mo === 12 ? 1 : mo + 1;
+    const nextMaxDay = new Date(Date.UTC(nextY, nextM, 0)).getUTCDate();
+    const nextDay = Math.min(clampedReset, nextMaxDay);
+    cycleEndSec = Math.floor(Date.UTC(nextY, nextM - 1, nextDay, 0, 0, 0) / 1000) - offsetSec;
+  }
+
+  const totalCycleSec = cycleEndSec - cycleStartSec;
+  if (totalCycleSec <= 0) return null;
+
+  const elapsedSec = Math.max(0, Math.min(totalCycleSec, nowSec - cycleStartSec));
+  if (elapsedSec <= 0) return null;
+
+  const quotaBytes = s.monthly_quota_gb * bytesPerTrafficGB(s.traffic_unit_base);
+  const exactPct =
+    quotaBytes > 0 && s.cycle_billable_bytes > 0
+      ? (s.cycle_billable_bytes / quotaBytes) * 100
+      : Math.max(0, s.traffic_pct || 0);
+
+  // Day-1 anti-glitch guard: require >= 24h elapsed OR >= 20% quota already consumed
+  if (elapsedSec < 86400 && exactPct < 20) {
+    return null;
+  }
+
+  const projectedRaw = exactPct * (totalCycleSec / elapsedSec);
+  const projectedPct = Math.min(999, Math.round(projectedRaw * 10) / 10);
+
+  let daysToCap: number | null = null;
+  if (exactPct >= 100) {
+    daysToCap = 0;
+  } else if (exactPct > 0 && projectedPct > 100) {
+    const secToCap = ((100 - exactPct) / exactPct) * elapsedSec;
+    daysToCap = Math.max(1, Math.ceil(secToCap / 86400));
+  }
+
+  return {
+    projectedPct,
+    daysToCap,
+    elapsedSec,
+    totalCycleSec,
+    isAtRisk: projectedPct > 105,
+  };
+}
+
+export type OverviewSortKey =
+  | "manual"
+  | "status"
+  | "traffic_pct"
+  | "burn_risk"
+  | "net_rate"
+  | "cpu_pct"
+  | "mem_pct"
+  | "disk_pct"
+  | "expiry";
+
+export const OVERVIEW_SORT_KEYS: ReadonlySet<OverviewSortKey> = new Set<OverviewSortKey>([
+  "manual",
+  "status",
+  "traffic_pct",
+  "burn_risk",
+  "net_rate",
+  "cpu_pct",
+  "mem_pct",
+  "disk_pct",
+  "expiry",
+]);
+
+export function defaultSortDirForKey(key: OverviewSortKey): "asc" | "desc" {
+  return key === "expiry" || key === "manual" ? "asc" : "desc";
+}
+
+export function fullestDiskPct(s: Pick<ClientServer, "disk_used_bytes" | "disk_total_bytes" | "disk_mounts">): number {
+  const pct = (u: number, t: number) => (t > 0 ? Math.min(100, (u / t) * 100) : 0);
+  let best = pct(s.disk_used_bytes, s.disk_total_bytes);
+  for (const m of s.disk_mounts || []) {
+    if (m.total_bytes > 0) {
+      best = Math.max(best, pct(m.used_bytes, m.total_bytes));
+    }
+  }
+  return best;
+}
+
+export function sortServersList(
+  servers: ClientServer[],
+  sortKey: OverviewSortKey,
+  sortDir: "asc" | "desc",
+  nowSec: number
+): ClientServer[] {
+  if (sortKey === "manual") return servers;
+  const dir = sortDir === "asc" ? 1 : -1;
+  const copy = [...servers];
+
+  const statusRank = (s: ClientServer): number => {
+    if (s.status === "offline") return 3;
+    if (s.status === "online" && needsAttention(s)) return 2;
+    if (s.status === "online") return 1;
+    return 0; // pending
+  };
+
+  const metricVal = (s: ClientServer): number => {
+    const noData = s.status === "offline" || s.status === "pending";
+    switch (sortKey) {
+      case "status":
+        return statusRank(s);
+      case "traffic_pct":
+        return s.traffic_pct || 0;
+      case "burn_risk": {
+        const fc = computeTrafficBurnForecast(s, nowSec);
+        return fc ? fc.projectedPct : -1;
+      }
+      case "net_rate":
+        return noData ? -1 : (s.rx_rate_bps || 0) + (s.tx_rate_bps || 0);
+      case "cpu_pct":
+        return noData ? -1 : s.cpu_pct || 0;
+      case "mem_pct":
+        return noData || !s.mem_total_bytes
+          ? -1
+          : Math.min(100, (s.mem_used_bytes / s.mem_total_bytes) * 100);
+      case "disk_pct":
+        return noData ? -1 : fullestDiskPct(s);
+      default:
+        return 0;
+    }
+  };
+
+  copy.sort((a, b) => {
+    if (sortKey === "expiry") {
+      const aNull = a.days_until_expiry === null || a.days_until_expiry === undefined;
+      const bNull = b.days_until_expiry === null || b.days_until_expiry === undefined;
+      if (aNull && bNull) return a.sort_order - b.sort_order;
+      if (aNull) return 1; // No expiry always at the end
+      if (bNull) return -1;
+      const diff = (a.days_until_expiry! - b.days_until_expiry!) * dir;
+      return diff !== 0 ? diff : a.sort_order - b.sort_order;
+    }
+
+    const va = metricVal(a);
+    const vb = metricVal(b);
+    // Keep missing/no-data (-1) at bottom even when ascending on metric columns
+    if (va === -1 && vb !== -1) return 1;
+    if (vb === -1 && va !== -1) return -1;
+
+    const diff = (va - vb) * dir;
+    if (diff !== 0) return diff;
+    if (sortKey === "burn_risk" || sortKey === "status") {
+      const tDiff = (b.traffic_pct || 0) - (a.traffic_pct || 0);
+      if (tDiff !== 0) return tDiff;
+    }
+    return a.sort_order - b.sort_order;
+  });
+
+  return copy;
+}
+
 export function fmtVirtLabel(virt?: string): string {
   const v = (virt || "").trim();
   if (!v) return "";

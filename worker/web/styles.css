@@ -1015,6 +1015,38 @@ html.qp-dragging * {
   cursor: grabbing;
 }
 
+.qp-drag-handle:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
+  pointer-events: auto;
+}
+
+.qp-drag-handle:disabled:is(:hover, :focus-visible) {
+  color: var(--fg-subtle);
+  background: transparent;
+  border-color: transparent;
+}
+
+.qp-sort-select {
+  max-inline-size: 11.5rem;
+}
+
+.qp-burn-warn {
+  margin-block-start: 0.25rem;
+  font-size: var(--fs-2xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--warn-fg);
+  font-weight: 550;
+  line-height: 1.3;
+}
+
+.qp-table-burn {
+  display: block;
+  margin-block-start: 0.12rem;
+  font-size: var(--fs-2xs);
+  color: var(--warn-fg);
+}
+
 .qp-node-note {
   font-size: var(--fs-xs);
   color: var(--fg-muted);
@@ -1685,6 +1717,75 @@ html.qp-dragging * {
   white-space: nowrap;
 }
 
+.qp-table th:has(> .qp-th-sort) {
+  padding: 0;
+}
+
+.qp-th-sort {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  inline-size: 100%;
+  min-block-size: 2.35rem;
+  padding: 0.72rem 0.75rem;
+  cursor: pointer;
+  white-space: nowrap;
+  text-align: start;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.qp-table th.num > .qp-th-sort {
+  justify-content: flex-end;
+  text-align: end;
+}
+
+.qp-th-sort:hover {
+  color: var(--fg);
+  background: var(--surface-hover);
+}
+
+.qp-th-sort:focus-visible {
+  outline: 2px solid var(--accent-solid);
+  outline-offset: -2px;
+}
+
+.qp-table th[aria-sort] > .qp-th-sort {
+  color: var(--accent-fg);
+}
+
+.qp-sort-arrow {
+  display: inline-block;
+  inline-size: 0.72em;
+  text-align: center;
+  font-size: 0.85em;
+  opacity: 0.45;
+}
+
+.qp-sort-arrow::before {
+  content: "↕";
+}
+
+.qp-table th[aria-sort="ascending"] .qp-sort-arrow {
+  opacity: 1;
+}
+
+.qp-table th[aria-sort="ascending"] .qp-sort-arrow::before {
+  content: "↑";
+}
+
+.qp-table th[aria-sort="descending"] .qp-sort-arrow {
+  opacity: 1;
+}
+
+.qp-table th[aria-sort="descending"] .qp-sort-arrow::before {
+  content: "↓";
+}
+
 .qp-table th.num,
 .qp-table td.num {
   text-align: end;
@@ -2285,6 +2386,101 @@ html.qp-dragging * {
 .qp-manage-row.selected {
   background: var(--tint-info);
   box-shadow: inset 3px 0 0 var(--accent-solid);
+}
+
+/* Batch node governance controls */
+.qp-check-input {
+  accent-color: var(--accent-solid);
+  inline-size: 1rem;
+  block-size: 1rem;
+  margin: 0;
+  cursor: pointer;
+  flex: none;
+}
+
+.qp-check-input:focus-visible {
+  outline: 2px solid var(--accent-solid);
+  outline-offset: 2px;
+}
+
+.qp-check-hit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 1.8rem;
+  min-block-size: 1.8rem;
+  cursor: pointer;
+  flex: none;
+}
+
+.qp-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: var(--fs-xs);
+  font-weight: 550;
+  color: var(--fg-muted);
+  min-block-size: 2rem;
+  cursor: pointer;
+}
+
+.qp-manage-select-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-block-end: 0.45rem;
+  border-block-end: 1px solid var(--border);
+  margin-block-end: 0.25rem;
+}
+
+.qp-batch-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  padding: 0.65rem 0.75rem;
+  margin-block: 0.35rem 0.55rem;
+  border-radius: var(--r-md);
+  background: var(--surface-inset);
+  border: 1px solid var(--border-strong);
+}
+
+.qp-batch-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.38rem;
+}
+
+.qp-batch-input,
+.qp-batch-num {
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-solid);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: var(--fs-xs);
+  padding: 0.32rem 0.55rem;
+  min-block-size: 1.95rem;
+}
+
+.qp-batch-input {
+  inline-size: 9.5rem;
+  max-inline-size: 100%;
+}
+
+.qp-batch-num {
+  inline-size: 5.2rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.qp-batch-input:focus-visible,
+.qp-batch-num:focus-visible {
+  outline: 2px solid var(--accent-solid);
+  outline-offset: 1px;
+  border-color: var(--accent-solid);
 }
 
 .qp-installer-box {

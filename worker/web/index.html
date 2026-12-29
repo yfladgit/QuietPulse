@@ -194,6 +194,18 @@
               />
               <button type="button" id="btn-clear-search" class="qp-search-clear" aria-label="清空搜索" data-en-aria="Clear search" hidden>✕</button>
             </div>
+            <label for="overview-sort" class="qp-sr-only" data-en="Sort nodes">节点排序</label>
+            <select id="overview-sort" class="qp-select-compact qp-sort-select" aria-label="节点排序" data-en-aria="Sort nodes">
+              <option value="manual" data-en="Custom order">自定义顺序</option>
+              <option value="status" data-en="Issues &amp; status first">异常与状态优先</option>
+              <option value="traffic_pct" data-en="Monthly traffic ↓">月流量占比 ↓</option>
+              <option value="burn_risk" data-en="Burn-rate risk ↓">预计超流风险 ↓</option>
+              <option value="net_rate" data-en="Live throughput ↓">实时总网速 ↓</option>
+              <option value="cpu_pct" data-en="CPU load ↓">CPU 负载 ↓</option>
+              <option value="mem_pct" data-en="Memory usage ↓">内存占用 ↓</option>
+              <option value="disk_pct" data-en="Disk usage ↓">磁盘占用 ↓</option>
+              <option value="expiry" data-en="Soonest expiry ↑">到期临近 ↑</option>
+            </select>
             <div class="qp-view-switch" role="group" aria-label="展示视图模式" data-en-aria="Display view">
               <button type="button" id="mode-cards" class="qp-switch-btn active">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
@@ -262,15 +274,29 @@
             <caption id="servers-table-caption" class="qp-sr-only" data-en="Server live load, monthly traffic and renewal comparison">服务器实时负载、月度计费流量与到期对比表</caption>
             <thead>
               <tr>
-                <th id="th-srv-region">服务器 / 区域</th>
-                <th id="th-srv-status">状态 / 心跳</th>
-                <th class="num">CPU</th>
-                <th id="th-srv-mem" class="num">内存</th>
-                <th id="th-srv-disk" class="num">磁盘</th>
-                <th id="th-srv-rate" class="num">近1m均速</th>
-                <th id="th-srv-quota">月度计费流量进度</th>
-                <th id="th-srv-expiry" class="num">续费到期</th>
-                <th id="th-srv-actions" class="num">操作</th>
+                <th scope="col" id="th-srv-region">服务器 / 区域</th>
+                <th scope="col" data-sort-col="status">
+                  <button type="button" class="qp-th-sort" data-sort-key="status" aria-description="Sortable"><span id="th-srv-status">状态 / 心跳</span><span class="qp-sort-arrow" aria-hidden="true"></span></button>
+                </th>
+                <th scope="col" class="num" data-sort-col="cpu_pct">
+                  <button type="button" class="qp-th-sort" data-sort-key="cpu_pct" aria-description="Sortable"><span>CPU</span><span class="qp-sort-arrow" aria-hidden="true"></span></button>
+                </th>
+                <th scope="col" class="num" data-sort-col="mem_pct">
+                  <button type="button" class="qp-th-sort" data-sort-key="mem_pct" aria-description="Sortable"><span id="th-srv-mem">内存</span><span class="qp-sort-arrow" aria-hidden="true"></span></button>
+                </th>
+                <th scope="col" class="num" data-sort-col="disk_pct">
+                  <button type="button" class="qp-th-sort" data-sort-key="disk_pct" aria-description="Sortable"><span id="th-srv-disk">磁盘</span><span class="qp-sort-arrow" aria-hidden="true"></span></button>
+                </th>
+                <th scope="col" class="num" data-sort-col="net_rate">
+                  <button type="button" class="qp-th-sort" data-sort-key="net_rate" aria-description="Sortable"><span id="th-srv-rate">近1m均速</span><span class="qp-sort-arrow" aria-hidden="true"></span></button>
+                </th>
+                <th scope="col" data-sort-col="traffic_pct">
+                  <button type="button" class="qp-th-sort" data-sort-key="traffic_pct" aria-description="Sortable"><span id="th-srv-quota">月度计费流量进度</span><span class="qp-sort-arrow" aria-hidden="true"></span></button>
+                </th>
+                <th scope="col" class="num" data-sort-col="expiry">
+                  <button type="button" class="qp-th-sort" data-sort-key="expiry" aria-description="Sortable"><span id="th-srv-expiry">续费到期</span><span class="qp-sort-arrow" aria-hidden="true"></span></button>
+                </th>
+                <th scope="col" id="th-srv-actions" class="num">操作</th>
               </tr>
             </thead>
             <tbody id="servers-tbody"></tbody>
@@ -432,6 +458,72 @@
                 <button type="button" id="btn-clear-manage-search" class="qp-search-clear" aria-label="清空节点筛选" data-en-aria="Clear filter" hidden>✕</button>
               </div>
             </div>
+
+            <div id="manage-select-bar" class="qp-manage-select-bar" hidden>
+              <label class="qp-check-label">
+                <input type="checkbox" id="manage-select-all" class="qp-check-input" />
+                <span data-en="Select all">全选当前列表</span>
+              </label>
+              <span id="manage-selected-count" class="qp-muted-xs qp-mono"></span>
+            </div>
+
+            <div id="manage-batch-bar" class="qp-batch-bar" hidden>
+              <div class="qp-batch-group">
+                <label for="batch-mute-min" class="qp-sr-only" data-en="Mute duration">静音时长</label>
+                <select id="batch-mute-min" class="qp-select-compact">
+                  <option value="60" data-en="Mute 1h">静音 1h</option>
+                  <option value="240" data-en="Mute 4h">静音 4h</option>
+                  <option value="720" data-en="Mute 12h">静音 12h</option>
+                  <option value="1440" data-en="Mute 24h">静音 24h</option>
+                  <option value="0" data-en="Unmute">解除静音</option>
+                </select>
+                <button type="button" id="btn-batch-mute" class="qp-mini-action" data-en="Apply mute">批量静音</button>
+              </div>
+
+              <div class="qp-batch-group">
+                <label for="batch-tags-input" class="qp-sr-only" data-en="Batch tags">批量标签</label>
+                <input
+                  type="text"
+                  id="batch-tags-input"
+                  class="qp-batch-input"
+                  placeholder="标签，逗号分隔"
+                  data-en-ph="Tags, comma-separated"
+                  maxlength="120"
+                  autocomplete="off"
+                />
+                <button type="button" id="btn-batch-add-tags" class="qp-mini-action" data-en="+ Tag">追加标签</button>
+                <button type="button" id="btn-batch-remove-tags" class="qp-mini-action qp-mini-quiet" data-en="- Tag">移除标签</button>
+              </div>
+
+              <div class="qp-batch-group">
+                <label for="batch-interval-sec" class="qp-sr-only" data-en="Report interval (s)">上报间隔（秒）</label>
+                <input
+                  type="number"
+                  id="batch-interval-sec"
+                  class="qp-batch-num"
+                  min="30"
+                  max="600"
+                  step="10"
+                  placeholder="间隔(s)"
+                  data-en-ph="Int.(s)"
+                />
+                <label for="batch-threshold-min" class="qp-sr-only" data-en="Offline threshold (min)">离线阈值（分钟）</label>
+                <input
+                  type="number"
+                  id="batch-threshold-min"
+                  class="qp-batch-num"
+                  min="1"
+                  max="120"
+                  step="1"
+                  placeholder="离线(m)"
+                  data-en-ph="Off.(m)"
+                />
+                <button type="button" id="btn-batch-timing" class="qp-mini-action" data-en="Set timing">更新间隔/阈值</button>
+              </div>
+
+              <button type="button" id="btn-batch-clear" class="qp-mini-action qp-mini-quiet" data-en="Clear selection">取消选择</button>
+            </div>
+            <div id="manage-batch-msg" class="qp-form-note" role="status" hidden></div>
 
             <div id="manage-nodes-list" class="qp-manage-nodes"></div>
           </div>

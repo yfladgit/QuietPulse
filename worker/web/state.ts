@@ -1,4 +1,4 @@
-import { DEFAULT_FX_RATES_TO_CNY, type CurrencyCode } from "./format";
+import { DEFAULT_FX_RATES_TO_CNY, type CurrencyCode, type OverviewSortKey } from "./format";
 import { tr } from "./i18n";
 import type {
   BillingCycleHistoryItem,
@@ -18,6 +18,7 @@ import type {
 export const PASSKEY_HINT_STORAGE_KEY = "qp-passkey-bound";
 export const CPU_SCALE_STORAGE_KEY = "qp-cpu-scale";
 export const FX_STORAGE_KEY = "qp-finops-fx";
+export const OVERVIEW_SORT_STORAGE_KEY = "qp-overview-sort";
 
 export interface FreshEnrollTokenState {
   id: string;
@@ -62,6 +63,9 @@ export const appState = {
   activeBatchUpgradeTag: "",
   searchQuery: "",
   manageSearchQuery: "",
+  overviewSort: "manual" as OverviewSortKey,
+  overviewSortDir: "desc" as "asc" | "desc",
+  selectedManageNodeIds: new Set<string>(),
   viewMode: "cards" as "cards" | "table",
   isDraggingCard: false,
   activeEventCat: "all",

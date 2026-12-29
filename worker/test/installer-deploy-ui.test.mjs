@@ -95,6 +95,8 @@ test("Web UI DOM integrity: every static ID and querySelector/querySelectorAll s
     "[data-en-aria]": { re: /\bdata-en-aria="/g, min: 1 },
     "[data-orig-label]": { re: /\bdata-orig-label="/g, min: 0 },
     ".qp-dialog-x": { re: /\bclass="[^"]*\bqp-dialog-x\b[^"]*"/g, min: 2 },
+    "th[data-sort-col]": { re: /<th\b[^>]*data-sort-col="/g, min: 6 },
+    "button.qp-th-sort": { re: /<button\b[^>]*class="[^"]*\bqp-th-sort\b[^"]*"/g, min: 6 },
   };
   for (const sel of selectorLiterals) {
     const matcher = expectedMatchers[sel];
@@ -981,4 +983,170 @@ test("v1.6.0 M4: optional linux-armv7 ELF32 verification, release whitelist, and
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
   }
+});
+
+test("v1.7.0 M1: pure-frontend traffic burn-rate forecast (day-1 guard & rolling/monthly) and 8-way overview sort", () => {
+  const GB = 1024 ** 3;
+  // Cycle started 2026-06-01 00:00 UTC+8 (= 2026-05-31 16:00 UTC)
+  const cycleStartSec = Math.floor(Date.UTC(2026, 4, 31, 16, 0, 0) / 1000);
+
+  const mkSrv = (overrides = {}) => ({
+    id: "srv-1",
+    name: "Srv-1",
+    region_code: "JP",
+    region_label: "Tokyo",
+    is_domestic: false,
+    token_hint: "qp_...",
+    sort_order: 10,
+    primary_nic: "",
+    billing_mode: "bidirectional",
+    billing_reset_day: 1,
+    billing_cycle_type: "monthly",
+    billing_cycle_days: 30,
+    billing_anchor_date: "",
+    monthly_quota_gb: 1000,
+    traffic_unit_base: 1024,
+    billing_tz_offset_min: 480,
+    cycle_key: "2026-06-01",
+    cycle_rx_bytes: 0,
+    cycle_tx_bytes: 0,
+    cycle_billable_bytes: 0,
+    traffic_pct: 0,
+    days_until_reset: 20,
+    expiry_date: "",
+    days_until_expiry: null,
+    price_label: "",
+    offline_threshold_sec: 180,
+    report_interval_sec: 60,
+    notes: "",
+    status: "online",
+    os_info: "Debian 12",
+    kernel_info: "6.1",
+    arch: "amd64",
+    cpu_cores: 2,
+    boot_id: "b1",
+    uptime_sec: 3600,
+    cpu_pct: 10,
+    load_1: 0.2,
+    load_5: 0.2,
+    mem_used_bytes: 1 * GB,
+    mem_total_bytes: 4 * GB,
+    swap_used_bytes: 0,
+    swap_total_bytes: 0,
+    disk_used_bytes: 10 * GB,
+    disk_total_bytes: 50 * GB,
+    rx_rate_bps: 1000,
+    tx_rate_bps: 1000,
+    detected_nic: "eth0",
+    sparkline: [],
+    last_seen_at: cycleStartSec + 10 * 86400,
+    offline_since: 0,
+    ...overrides,
+  });
+
+  // 1. Day-1 anti-glitch guard: 12h elapsed & 5% used -> null
+  assert.equal(
+    webFormat.computeTrafficBurnForecast(
+      mkSrv({ cycle_billable_bytes: 50 * GB, traffic_pct: 5 }),
+      cycleStartSec + 12 * 3600
+    ),
+    null
+  );
+  // 12h elapsed BUT >= 20% already consumed -> allowed to warn!
+  const earlySpike = webFormat.computeTrafficBurnForecast(
+    mkSrv({ cycle_billable_bytes: 250 * GB, traffic_pct: 25 }),
+    cycleStartSec + 12 * 3600
+  );
+  assert.ok(earlySpike && earlySpike.isAtRisk && earlySpike.projectedPct > 105);
+
+  // Pending node -> null
+  assert.equal(
+    webFormat.computeTrafficBurnForecast(
+      mkSrv({ status: "pending", cycle_billable_bytes: 600 * GB, traffic_pct: 60 }),
+      cycleStartSec + 10 * 86400
+    ),
+    null
+  );
+
+  // 10 days into 30-day June cycle, 50% used -> projected 150%, ~10d to cap, isAtRisk = true
+  const risky = webFormat.computeTrafficBurnForecast(
+    mkSrv({ cycle_billable_bytes: 500 * GB, traffic_pct: 50 }),
+    cycleStartSec + 10 * 86400
+  );
+  assert.ok(risky);
+  assert.equal(risky.projectedPct, 150);
+  assert.equal(risky.daysToCap, 10);
+  assert.equal(risky.isAtRisk, true);
+
+  // 15 days into 30-day cycle, 40% used -> projected 80%, not at risk (<= 105%)
+  const safe = webFormat.computeTrafficBurnForecast(
+    mkSrv({ cycle_billable_bytes: 400 * GB, traffic_pct: 40 }),
+    cycleStartSec + 15 * 86400
+  );
+  assert.ok(safe);
+  assert.equal(safe.projectedPct, 80);
+  assert.equal(safe.isAtRisk, false);
+
+  // Rolling 20-day cycle: 5 days elapsed, 40% used -> projected 160%
+  const rolling = webFormat.computeTrafficBurnForecast(
+    mkSrv({
+      billing_cycle_type: "rolling_days",
+      billing_cycle_days: 20,
+      cycle_billable_bytes: 400 * GB,
+      traffic_pct: 40,
+    }),
+    cycleStartSec + 5 * 86400
+  );
+  assert.ok(rolling);
+  assert.equal(rolling.projectedPct, 160);
+  assert.equal(rolling.isAtRisk, true);
+
+  // 2. 8-way sorting engine verification
+  const nowSec = cycleStartSec + 10 * 86400;
+  const sA = mkSrv({
+    id: "a",
+    sort_order: 10,
+    status: "online",
+    cpu_pct: 20,
+    mem_used_bytes: 3 * GB,
+    disk_used_bytes: 45 * GB,
+    rx_rate_bps: 500_000,
+    tx_rate_bps: 500_000,
+    cycle_billable_bytes: 200 * GB,
+    traffic_pct: 20,
+    days_until_expiry: null,
+  });
+  const sB = mkSrv({
+    id: "b",
+    sort_order: 20,
+    status: "offline",
+    cpu_pct: 95,
+    cycle_billable_bytes: 700 * GB,
+    traffic_pct: 70,
+    days_until_expiry: 30,
+  });
+  const sC = mkSrv({
+    id: "c",
+    sort_order: 30,
+    status: "online",
+    cpu_pct: 80,
+    mem_used_bytes: 1 * GB,
+    disk_used_bytes: 10 * GB,
+    rx_rate_bps: 5_000_000,
+    tx_rate_bps: 1_000_000,
+    cycle_billable_bytes: 500 * GB,
+    traffic_pct: 50,
+    days_until_expiry: 5,
+  });
+  const fleet = [sA, sB, sC];
+
+  assert.deepEqual(webFormat.sortServersList(fleet, "manual", "asc", nowSec).map((s) => s.id), ["a", "b", "c"]);
+  assert.deepEqual(webFormat.sortServersList(fleet, "status", "desc", nowSec).map((s) => s.id), ["b", "c", "a"]);
+  assert.deepEqual(webFormat.sortServersList(fleet, "traffic_pct", "desc", nowSec).map((s) => s.id), ["b", "c", "a"]);
+  assert.deepEqual(webFormat.sortServersList(fleet, "burn_risk", "desc", nowSec).map((s) => s.id), ["b", "c", "a"]);
+  assert.deepEqual(webFormat.sortServersList(fleet, "net_rate", "desc", nowSec).map((s) => s.id), ["c", "a", "b"]);
+  assert.deepEqual(webFormat.sortServersList(fleet, "cpu_pct", "desc", nowSec).map((s) => s.id), ["c", "a", "b"]);
+  assert.deepEqual(webFormat.sortServersList(fleet, "mem_pct", "desc", nowSec).map((s) => s.id), ["a", "c", "b"]);
+  assert.deepEqual(webFormat.sortServersList(fleet, "disk_pct", "desc", nowSec).map((s) => s.id), ["a", "c", "b"]);
+  assert.deepEqual(webFormat.sortServersList(fleet, "expiry", "asc", nowSec).map((s) => s.id), ["c", "b", "a"]);
 });

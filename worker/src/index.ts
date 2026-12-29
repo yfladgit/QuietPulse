@@ -3,6 +3,7 @@ import {
   handleAuthLogout,
   handleBackupExport,
   handleBackupImport,
+  handleBatchServers,
   handleCreateReadOnlyToken,
   handleCreateServer,
   handleDeleteReadOnlyToken,
@@ -245,6 +246,9 @@ export default {
         }
         if (pathname === "/api/v1/servers/reorder" && method === "POST") {
           return withSecurityHeaders(await handleReorderServers(req, env), true);
+        }
+        if (pathname === "/api/v1/servers/batch" && method === "POST") {
+          return withSecurityHeaders(await handleBatchServers(req, env), true);
         }
         if (pathname === "/api/v1/enroll-tokens" && method === "GET") {
           return withSecurityHeaders(await handleListEnrollTokens(env), true);

@@ -2442,3 +2442,180 @@ test("v1.6.0 M4: Scoped qpro_ tokens isolate /overview, /events, /history, and /
     "denied /billing-history must not touch billing_cycle_history table"
   );
 });
+
+test("v1.7.0 M1: POST /api/v1/servers/batch enforces auth/CSRF/403 on qpro_, 1..64 cap, 8-tag limit, 3x interval threshold, and atomic DB.batch + audit event", async () => {
+  const db = createTestD1();
+  const env = {
+    DB: db,
+    ADMIN_PASSWORD: "batch-test-password-2026",
+    SESSION_SECRET: "batch-session-secret-0123456789abcdef0123456789abcdef",
+    ALERT_EMAIL_PROVIDER: "console",
+  };
+
+  // Seed 2 nodes
+  const mkNode = async (id, name, tags) =>
+    (
+      await api.handleCreateServer(
+        new Request("https://pulse.example.com/api/v1/servers", {
+          method: "POST",
+          body: JSON.stringify({ id, name, region_code: "JP", monthly_quota_gb: 1000, tags }),
+        }),
+        env
+      )
+    ).json();
+
+  const n1 = await mkNode("batch-a", "Batch-A", ["prod", "t1", "t2", "t3", "t4", "t5", "t6"]);
+  const n2 = await mkNode("batch-b", "Batch-B", ["staging", "Proxy"]);
+
+  // Login as admin & issue a qpro_ read-only token
+  const loginResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/auth/login", {
+      method: "POST",
+      headers: { Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+      body: JSON.stringify({ password: env.ADMIN_PASSWORD }),
+    }),
+    env
+  );
+  const cookiePair = (loginResp.headers.get("Set-Cookie") || "").split(";")[0];
+
+  const roIssue = await (
+    await workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/auth/ro-tokens", {
+        method: "POST",
+        headers: { Cookie: cookiePair, Origin: "https://pulse.example.com", "Content-Type": "application/json" },
+        body: JSON.stringify({ label: "RO-Batch-Test", current_password: env.ADMIN_PASSWORD }),
+      }),
+      env
+    )
+  ).json();
+
+  // 1. qpro_ token MUST be rejected with 403
+  const roBatchResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/servers/batch", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${roIssue.token}`,
+        Origin: "https://pulse.example.com",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ action: "mute", server_ids: [n1.id], minutes: 60 }),
+    }),
+    env
+  );
+  assert.equal(roBatchResp.status, 403);
+
+  // 2. Missing Origin CSRF check MUST be rejected with 403
+  const csrfResp = await workerEntry.fetch(
+    new Request("https://pulse.example.com/api/v1/servers/batch", {
+      method: "POST",
+      headers: { Cookie: cookiePair, "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "mute", server_ids: [n1.id], minutes: 60 }),
+    }),
+    env
+  );
+  assert.equal(csrfResp.status, 403);
+
+  const postBatch = (payload) =>
+    workerEntry.fetch(
+      new Request("https://pulse.example.com/api/v1/servers/batch", {
+        method: "POST",
+        headers: {
+          Cookie: cookiePair,
+          Origin: "https://pulse.example.com",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      }),
+      env
+    );
+
+  // 3. Reject empty or >64 server_ids
+  assert.equal((await postBatch({ action: "mute", server_ids: [], minutes: 60 })).status, 400);
+  const tooMany = Array.from({ length: 65 }, (_, i) => `srv-${i}`);
+  assert.equal((await postBatch({ action: "mute", server_ids: tooMany, minutes: 60 })).status, 400);
+
+  // 4. Batch mute 4h + unmute 0
+  const muteResp = await postBatch({ action: "mute", server_ids: [n1.id, n2.id], minutes: 240 });
+  assert.equal(muteResp.status, 200);
+  const muteBody = await muteResp.json();
+  assert.equal(muteBody.updated, 2);
+  const rowA1 = await db.prepare("SELECT muted_until FROM servers WHERE id = ?").bind(n1.id).first();
+  const rowB1 = await db.prepare("SELECT muted_until FROM servers WHERE id = ?").bind(n2.id).first();
+  assert.ok(rowA1.muted_until > Math.floor(Date.now() / 1000) + 10000);
+  assert.equal(rowA1.muted_until, rowB1.muted_until);
+
+  const unmuteResp = await postBatch({ action: "mute", server_ids: [n1.id], minutes: 0 });
+  assert.equal(unmuteResp.status, 200);
+  const rowA2 = await db.prepare("SELECT muted_until FROM servers WHERE id = ?").bind(n1.id).first();
+  assert.equal(rowA2.muted_until, 0);
+
+  // 5. Batch add_tags (enforces 8-tag cap & case-insensitive dedupe) and remove_tags
+  const addTagsResp = await postBatch({
+    action: "add_tags",
+    server_ids: [n1.id, n2.id],
+    tags: ["PROD", "edge", "extra"],
+  });
+  assert.equal(addTagsResp.status, 200);
+  const tagsA = JSON.parse((await db.prepare("SELECT tags_json FROM servers WHERE id = ?").bind(n1.id).first()).tags_json);
+  const tagsB = JSON.parse((await db.prepare("SELECT tags_json FROM servers WHERE id = ?").bind(n2.id).first()).tags_json);
+  assert.equal(tagsA.length, 8, "add_tags must enforce 8-tag cap per node");
+  assert.deepEqual(tagsA, ["prod", "t1", "t2", "t3", "t4", "t5", "t6", "edge"]);
+  assert.deepEqual(tagsB, ["staging", "Proxy", "PROD", "edge", "extra"]);
+
+  const rmTagsResp = await postBatch({
+    action: "remove_tags",
+    server_ids: [n1.id, n2.id],
+    tags: ["proxy", "EDGE"],
+  });
+  assert.equal(rmTagsResp.status, 200);
+  const tagsA2 = JSON.parse((await db.prepare("SELECT tags_json FROM servers WHERE id = ?").bind(n1.id).first()).tags_json);
+  const tagsB2 = JSON.parse((await db.prepare("SELECT tags_json FROM servers WHERE id = ?").bind(n2.id).first()).tags_json);
+  assert.ok(!tagsA2.includes("edge"));
+  assert.ok(!tagsB2.includes("Proxy") && !tagsB2.includes("edge"));
+
+  // 6. Batch update_timing enforces offline_threshold_sec >= report_interval_sec * 3
+  const badTiming = await postBatch({
+    action: "update_timing",
+    server_ids: [n1.id, n2.id],
+    report_interval_sec: 120,
+    offline_threshold_sec: 300, // < 360!
+  });
+  assert.equal(badTiming.status, 400);
+
+  // Only interval specified -> threshold auto-raised to >= 3x interval
+  const autoRaiseTiming = await postBatch({
+    action: "update_timing",
+    server_ids: [n1.id, n2.id],
+    report_interval_sec: 120,
+  });
+  assert.equal(autoRaiseTiming.status, 200);
+  const tRow = await db
+    .prepare("SELECT report_interval_sec, offline_threshold_sec FROM servers WHERE id = ?")
+    .bind(n1.id)
+    .first();
+  assert.equal(tRow.report_interval_sec, 120);
+  assert.equal(tRow.offline_threshold_sec, 360);
+
+  // Explicit valid interval + threshold
+  const okTiming = await postBatch({
+    action: "update_timing",
+    server_ids: [n1.id, n2.id],
+    report_interval_sec: 90,
+    offline_threshold_sec: 600,
+  });
+  assert.equal(okTiming.status, 200);
+  const tRow2 = await db
+    .prepare("SELECT report_interval_sec, offline_threshold_sec FROM servers WHERE id = ?")
+    .bind(n2.id)
+    .first();
+  assert.equal(tRow2.report_interval_sec, 90);
+  assert.equal(tRow2.offline_threshold_sec, 600);
+
+  // 7. System audit events recorded for each successful batch operation (6 successful ops above)
+  const auditEvents = await db
+    .prepare(
+      "SELECT category, title FROM events WHERE category = 'system' AND server_name = 'QuietPulse 批量治理' ORDER BY id ASC"
+    )
+    .all();
+  assert.equal(auditEvents.results.length, 6);
+});

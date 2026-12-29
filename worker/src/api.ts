@@ -1625,6 +1625,214 @@ export async function handleReorderServers(req: Request, env: Env): Promise<Resp
   return Response.json({ ok: true, count: cleanIds.length });
 }
 
+type BatchServerAction = "mute" | "add_tags" | "remove_tags" | "update_timing";
+
+const VALID_BATCH_ACTIONS = new Set<BatchServerAction>([
+  "mute",
+  "add_tags",
+  "remove_tags",
+  "update_timing",
+]);
+
+export async function handleBatchServers(req: Request, env: Env): Promise<Response> {
+  const bodyRes = await readJsonObject(req, 64 * 1024);
+  if (!bodyRes.ok) {
+    return Response.json({ ok: false, error: bodyRes.error }, { status: bodyRes.status });
+  }
+  const body = bodyRes.data;
+  const actionRaw = typeof body.action === "string" ? body.action.trim() : "";
+  if (!VALID_BATCH_ACTIONS.has(actionRaw as BatchServerAction)) {
+    return Response.json(
+      { ok: false, error: "不支持的批量操作类型（仅支持 mute / add_tags / remove_tags / update_timing）" },
+      { status: 400 }
+    );
+  }
+  const action = actionRaw as BatchServerAction;
+
+  if (!Array.isArray(body.server_ids)) {
+    return Response.json({ ok: false, error: "请选择至少 1 台节点" }, { status: 400 });
+  }
+  const seen = new Set<string>();
+  const serverIds: string[] = [];
+  for (const rawId of body.server_ids) {
+    if (typeof rawId !== "string") continue;
+    const id = rawId.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    serverIds.push(id);
+  }
+  if (serverIds.length < 1 || serverIds.length > 64) {
+    return Response.json(
+      { ok: false, error: "单次批量操作仅支持 1 ~ 64 台节点" },
+      { status: 400 }
+    );
+  }
+
+  const placeholders = serverIds.map(() => "?").join(", ");
+  const existingRes = await env.DB.prepare(
+    `SELECT id, name, tags_json, report_interval_sec, offline_threshold_sec
+     FROM servers
+     WHERE id IN (${placeholders})`
+  )
+    .bind(...serverIds)
+    .all<{
+      id: string;
+      name: string;
+      tags_json: string | null;
+      report_interval_sec: number;
+      offline_threshold_sec: number;
+    }>();
+
+  const rows = existingRes.results || [];
+  if (rows.length === 0) {
+    return Response.json({ ok: false, error: "未找到任何匹配的目标节点" }, { status: 404 });
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const stmts: D1PreparedStatement[] = [];
+  let auditTitle = "";
+  let auditDetail = "";
+  const targetNames = rows
+    .slice(0, 5)
+    .map((r) => r.name)
+    .join("、");
+  const targetSummary =
+    rows.length > 5 ? `${targetNames} 等 ${rows.length} 台节点` : `${targetNames} (${rows.length} 台)`;
+
+  if (action === "mute") {
+    const rawMin = body.minutes;
+    if (rawMin === undefined || rawMin === null || rawMin === "") {
+      return Response.json({ ok: false, error: "请提供静音分钟数（0 表示解除静音）" }, { status: 400 });
+    }
+    const minNum = Number(rawMin);
+    if (!Number.isFinite(minNum) || minNum < 0 || minNum > 10080) {
+      return Response.json({ ok: false, error: "静音分钟数需在 0 ~ 10080 之间" }, { status: 400 });
+    }
+    const minutes = Math.floor(minNum);
+    const mutedUntil = minutes > 0 ? nowSec + minutes * 60 : 0;
+    for (const r of rows) {
+      stmts.push(
+        env.DB.prepare("UPDATE servers SET muted_until = ?, updated_at = ? WHERE id = ?").bind(
+          mutedUntil,
+          nowSec,
+          r.id
+        )
+      );
+    }
+    const durLabel =
+      minutes >= 60 && minutes % 60 === 0 ? `${minutes / 60} 小时` : `${minutes} 分钟`;
+    auditTitle =
+      minutes > 0 ? `批量开启维护静音 (${durLabel})` : "批量解除节点维护静音";
+    auditDetail =
+      minutes > 0
+        ? `已对 ${targetSummary} 开启维护静音 ${durLabel}。`
+        : `已对 ${targetSummary} 解除维护静音并恢复告警推送。`;
+  } else if (action === "add_tags" || action === "remove_tags") {
+    const deltaTags = sanitizeServerTags(body.tags);
+    if (deltaTags.length === 0) {
+      return Response.json({ ok: false, error: "请提供至少 1 个有效标签" }, { status: 400 });
+    }
+    const removeKeySet = new Set(deltaTags.map((t) => t.toLowerCase()));
+    for (const r of rows) {
+      const curTags = parseStoredTags(r.tags_json);
+      const nextTags =
+        action === "add_tags"
+          ? sanitizeServerTags([...curTags, ...deltaTags])
+          : curTags.filter((t) => !removeKeySet.has(t.toLowerCase()));
+      stmts.push(
+        env.DB.prepare("UPDATE servers SET tags_json = ?, updated_at = ? WHERE id = ?").bind(
+          JSON.stringify(nextTags),
+          nowSec,
+          r.id
+        )
+      );
+    }
+    const tagListText = deltaTags.map((t) => `#${t}`).join(" ");
+    auditTitle = action === "add_tags" ? "批量追加节点标签" : "批量移除节点标签";
+    auditDetail =
+      action === "add_tags"
+        ? `已为 ${targetSummary} 追加标签 ${tagListText}（单节点上限 8 个）。`
+        : `已从 ${targetSummary} 移除标签 ${tagListText}。`;
+  } else {
+    const hasInterval =
+      body.report_interval_sec !== undefined &&
+      body.report_interval_sec !== null &&
+      body.report_interval_sec !== "";
+    const hasThreshold =
+      body.offline_threshold_sec !== undefined &&
+      body.offline_threshold_sec !== null &&
+      body.offline_threshold_sec !== "";
+    if (!hasInterval && !hasThreshold) {
+      return Response.json(
+        { ok: false, error: "请至少填写上报间隔或离线告警阈值中的一项" },
+        { status: 400 }
+      );
+    }
+    let nextIntervalVal: number | null = null;
+    if (hasInterval) {
+      const n = Number(body.report_interval_sec);
+      if (!Number.isFinite(n) || Math.floor(n) < 30 || Math.floor(n) > 600) {
+        return Response.json({ ok: false, error: "上报间隔需为 30 ~ 600 秒之间的整数" }, { status: 400 });
+      }
+      nextIntervalVal = Math.floor(n);
+    }
+    let nextThresholdVal: number | null = null;
+    if (hasThreshold) {
+      const n = Number(body.offline_threshold_sec);
+      if (!Number.isFinite(n) || Math.floor(n) < 60 || Math.floor(n) > 7200) {
+        return Response.json({ ok: false, error: "离线告警阈值需为 60 ~ 7200 秒之间的整数" }, { status: 400 });
+      }
+      nextThresholdVal = Math.floor(n);
+    }
+
+    for (const r of rows) {
+      const effInterval = nextIntervalVal ?? Math.max(30, r.report_interval_sec || 60);
+      const minRequiredThreshold = effInterval * 3;
+      let effThreshold: number;
+      if (nextThresholdVal !== null) {
+        if (nextThresholdVal < minRequiredThreshold) {
+          return Response.json(
+            {
+              ok: false,
+              error: `离线告警阈值必须 >= 上报间隔的 3 倍（节点「${r.name}」当前/目标间隔为 ${effInterval}s，阈值至少需 ${minRequiredThreshold}s）`,
+            },
+            { status: 400 }
+          );
+        }
+        effThreshold = nextThresholdVal;
+      } else {
+        effThreshold = Math.min(7200, Math.max(r.offline_threshold_sec || 180, minRequiredThreshold));
+      }
+      stmts.push(
+        env.DB.prepare(
+          "UPDATE servers SET report_interval_sec = ?, offline_threshold_sec = ?, updated_at = ? WHERE id = ?"
+        ).bind(effInterval, effThreshold, nowSec, r.id)
+      );
+    }
+
+    const parts: string[] = [];
+    if (nextIntervalVal !== null) parts.push(`上报间隔 ${nextIntervalVal}s`);
+    if (nextThresholdVal !== null) parts.push(`离线阈值 ${nextThresholdVal}s`);
+    auditTitle = "批量更新节点上报与离线阈值";
+    auditDetail = `已为 ${targetSummary} 更新 ${parts.join("、")}（已强制满足离线阈值 ≥ 3 × 上报间隔）。`;
+  }
+
+  stmts.push(
+    env.DB.prepare(
+      `INSERT INTO events (ts, server_id, server_name, category, severity, title, detail, notified, notify_channel)
+       VALUES (?, 'system', 'QuietPulse 批量治理', 'system', 'info', ?, ?, 0, '')`
+    ).bind(nowSec, auditTitle, auditDetail)
+  );
+
+  await env.DB.batch(stmts);
+  return Response.json({
+    ok: true,
+    action,
+    updated: rows.length,
+    server_ids: rows.map((r) => r.id),
+  });
+}
+
 export async function handleDeleteServer(serverId: string, env: Env): Promise<Response> {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM servers WHERE id = ?").bind(serverId),

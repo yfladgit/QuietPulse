@@ -6,6 +6,7 @@ import {
   bytesPerTrafficGB,
   compareSemver,
   computeServerRemainingValue,
+  computeTrafficBurnForecast,
   copyTextWithFeedback,
   currencySymbol,
   esc,
@@ -230,6 +231,20 @@ export function renderDetailHeaderAndSpecs(srv: ClientServer): void {
         )
       : tr(`${srv.billing_reset_day}日重置`, `Day ${srv.billing_reset_day}`);
 
+  const detailBurn = computeTrafficBurnForecast(srv, appState.serverTimeSec);
+  const detailBurnSuffix = detailBurn
+    ? detailBurn.isAtRisk
+      ? ` <span class="qp-seg qp-spec-warn">· ${
+          detailBurn.daysToCap === 0
+            ? tr(`预计期末 ~${Math.round(detailBurn.projectedPct)}%（已触顶）`, `Est. ~${Math.round(detailBurn.projectedPct)}% (capped)`)
+            : tr(
+                `预计期末 ~${Math.round(detailBurn.projectedPct)}%（约 ${detailBurn.daysToCap} 天触顶）`,
+                `Est. ~${Math.round(detailBurn.projectedPct)}% (~${detailBurn.daysToCap}d to cap)`
+              )
+        }</span>`
+      : ` <span class="qp-seg qp-spec-muted">· ${tr(`预计期末 ~${Math.round(detailBurn.projectedPct)}%`, `Est. ~${Math.round(detailBurn.projectedPct)}%`)}</span>`
+    : "";
+
   $("detail-specs-grid").innerHTML = `
     <section class="qp-spec-card" aria-label="${tr("硬件与系统", "Hardware & System")}">
       <h3 class="qp-spec-title">${tr("硬件与系统", "Hardware & System")}</h3>
@@ -280,7 +295,7 @@ export function renderDetailHeaderAndSpecs(srv: ClientServer): void {
         <dt>${tr("本期用量", "Usage")}</dt>
         <dd>
           <span class="qp-seg">${fmtGB(srv.cycle_billable_bytes, srv.traffic_unit_base)} / ${srv.monthly_quota_gb} ${unitLabel}</span>
-          <span class="qp-seg qp-spec-muted">(↓${fmtGB(srv.cycle_rx_bytes, srv.traffic_unit_base)} / ↑${fmtGB(srv.cycle_tx_bytes, srv.traffic_unit_base)})</span>
+          <span class="qp-seg qp-spec-muted">(↓${fmtGB(srv.cycle_rx_bytes, srv.traffic_unit_base)} / ↑${fmtGB(srv.cycle_tx_bytes, srv.traffic_unit_base)})</span>${detailBurnSuffix}
         </dd>
         <dt>${tr("到期", "Expiry")}</dt>
         <dd>${expiryHtml}</dd>
