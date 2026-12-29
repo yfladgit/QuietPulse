@@ -35,14 +35,14 @@
   display: inline-flex;
   align-items: center;
   gap: 0.4rem;
-  padding: 0.18rem 0.6rem;
-  border-radius: 999px;
+  padding: 0.18rem 0.55rem;
+  border-radius: var(--r-xs, 6px);
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.01em;
-  color: var(--c-emerald);
-  background: color-mix(in srgb, var(--c-emerald) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--c-emerald) 32%, transparent);
+  color: var(--ok-fg);
+  background: var(--tint-ok);
+  border: 1px solid var(--line-ok);
   white-space: nowrap;
 }
 
@@ -148,14 +148,26 @@
   border-block-start: 1px dashed var(--border);
   font-size: 0.72rem;
   line-height: 1.45;
-  color: var(--c-emerald);
+  color: var(--ok-fg);
 }
 
-@media (max-width: 720px) {
+@media (max-width: 960px) {
   .qp-demo-ribbon-inner {
-    padding: 0.45rem 0.85rem;
+    padding: 0.35rem 0.85rem;
+    flex-wrap: nowrap;
   }
   .qp-demo-desc {
     display: none;
+  }
+}
+
+@media (max-width: 540px) {
+  .qp-demo-ribbon-inner {
+    flex-wrap: wrap;
+    row-gap: 0.35rem;
+    column-gap: 0.5rem;
+  }
+  .qp-demo-ribbon-actions {
+    margin-inline-start: auto;
   }
 }

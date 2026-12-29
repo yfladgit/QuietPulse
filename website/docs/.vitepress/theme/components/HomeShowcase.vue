@@ -1,10 +1,16 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { useData, withBase } from "vitepress";
 
 const { isDark } = useData();
 const liveEmbedded = ref(false);
 const themeOverride = ref<"auto" | "dark" | "light">("auto");
+
+onMounted(() => {
+  if (window.matchMedia("(min-width: 768px)").matches) {
+    liveEmbedded.value = true;
+  }
+});
 
 const effectiveTheme = computed(() => {
   if (themeOverride.value !== "auto") return themeOverride.value;
@@ -45,25 +51,34 @@ function setDemoTheme(mode: "dark" | "light") {
         <h2 id="sec-fit-title">10 秒判断是否适合你</h2>
       </div>
 
-      <div class="qp-decision-grid">
-        <article class="qp-decision-card is-yes">
-          <h3>适合谁</h3>
+      <div class="qp-decision-panel">
+        <article class="qp-decision-col is-yes">
+          <h3>
+            <svg class="qp-col-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>
+            <span>适合谁</span>
+          </h3>
           <ul>
             <li>个人混合 VPS 机群（海内外节点混用）</li>
             <li>对网络指纹与入站端口敏感的主机</li>
             <li>重视月流量计费口径与 0 运维成本</li>
           </ul>
         </article>
-        <article class="qp-decision-card is-no">
-          <h3>不适合谁</h3>
+        <article class="qp-decision-col is-no">
+          <h3>
+            <svg class="qp-col-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+            <span>不适合谁</span>
+          </h3>
           <ul>
             <li>需要 WebSSH 或远程批量执行命令</li>
             <li>需要三网 ICMP / TCP 主动延迟拨测</li>
             <li>需要免登录对外公开的探针状态页</li>
           </ul>
         </article>
-        <article class="qp-decision-card is-req">
-          <h3>前置条件</h3>
+        <article class="qp-decision-col is-req">
+          <h3>
+            <svg class="qp-col-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 3 2-3 2"/><path d="M13 14h4"/></svg>
+            <span>前置条件</span>
+          </h3>
           <ul>
             <li>1 个 Cloudflare 免费账号（Workers + D1）</li>
             <li>Linux / OpenWrt / Alpine / FreeBSD 主机</li>
@@ -77,7 +92,7 @@ function setDemoTheme(mode: "dark" | "light") {
     <section aria-labelledby="sec-demo-title">
       <div class="qp-sec-head">
         <span class="qp-sec-eyebrow">IN-BROWSER SIMULATION</span>
-        <h2 id="sec-demo-title">免部署体验新版 v1.5.2 监控看板</h2>
+        <h2 id="sec-demo-title">免部署体验 v1.6.1 监控看板</h2>
         <p>
           纯浏览器内存模拟 6 节点 90 天数据：可自由体验中英切换、深浅主题、SVG 双曲线趋势、静音、拖拽排序与配置编辑，所有操作不连接任何真实后端。
         </p>
@@ -86,8 +101,11 @@ function setDemoTheme(mode: "dark" | "light") {
       <div class="qp-demo-card">
         <div class="qp-demo-toolbar">
           <div class="qp-demo-toolbar-left">
-            <span class="qp-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-            <span class="qp-demo-url">simulation / demo · 6 mock nodes · local memory only</span>
+            <span class="qp-demo-chip">
+              <span class="qp-demo-chip-dot" aria-hidden="true"></span>
+              <span>SIMULATION · v1.6.1</span>
+            </span>
+            <span class="qp-demo-url">6 mock nodes · local memory only</span>
           </div>
 
           <div class="qp-demo-controls">
@@ -141,7 +159,7 @@ function setDemoTheme(mode: "dark" | "light") {
               <img
                 :src="coverPngUrl"
                 :data-full-src="coverPngUrl"
-                alt="QuietPulse v1.5.2 零远控边缘静默探针总览封面：展示东京、首尔 ARM 与上海节点状态、流量配额与零入站红线"
+                alt="QuietPulse v1.6.1 零远控边缘静默探针总览封面：展示东京、首尔 ARM 与上海节点状态、流量配额与零入站红线"
                 width="1280"
                 height="640"
                 loading="lazy"
@@ -150,7 +168,7 @@ function setDemoTheme(mode: "dark" | "light") {
             </picture>
             <div class="qp-demo-poster-bar">
               <p class="qp-demo-poster-note">
-                纯前端模拟（v1.4.3 截图）· 不连接真实服务器，也不需要真实口令。
+                点击右侧按钮即可在当前页面加载 v1.6.1 交互看板（纯前端内存模拟，不连接真实后端，也无需口令）。
               </p>
               <button type="button" class="qp-btn qp-btn-accent" @click="toggleEmbed">
                 就地加载交互看板
@@ -163,6 +181,7 @@ function setDemoTheme(mode: "dark" | "light") {
             :key="demoEmbedUrl"
             :src="demoEmbedUrl"
             title="QuietPulse 纯前端交互式模拟看板"
+            loading="lazy"
             class="qp-demo-iframe"
           ></iframe>
         </div>
@@ -176,11 +195,12 @@ function setDemoTheme(mode: "dark" | "light") {
         <h2 id="sec-redlines-title">四条写进架构底层的安全红线</h2>
       </div>
 
-      <div class="qp-bento-grid">
-        <article class="qp-bento-item">
-          <div class="qp-bento-top">
-            <div class="qp-bento-icon is-emerald" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+      <div class="qp-redlines-grid">
+        <article class="qp-redline-item">
+          <div class="qp-redline-top">
+            <span class="qp-redline-num" aria-hidden="true">01</span>
+            <div class="qp-redline-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
                 <path d="m9 12 2 2 4-4"/>
               </svg>
@@ -195,10 +215,11 @@ function setDemoTheme(mode: "dark" | "light") {
           </p>
         </article>
 
-        <article class="qp-bento-item">
-          <div class="qp-bento-top">
-            <div class="qp-bento-icon is-cyan" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+        <article class="qp-redline-item">
+          <div class="qp-redline-top">
+            <span class="qp-redline-num" aria-hidden="true">02</span>
+            <div class="qp-redline-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="12" cy="12" r="9"/>
                 <path d="m4.9 4.9 14.2 14.2"/>
               </svg>
@@ -213,10 +234,11 @@ function setDemoTheme(mode: "dark" | "light") {
           </p>
         </article>
 
-        <article class="qp-bento-item">
-          <div class="qp-bento-top">
-            <div class="qp-bento-icon is-indigo" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+        <article class="qp-redline-item">
+          <div class="qp-redline-top">
+            <span class="qp-redline-num" aria-hidden="true">03</span>
+            <div class="qp-redline-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
               </svg>
             </div>
@@ -230,10 +252,11 @@ function setDemoTheme(mode: "dark" | "light") {
           </p>
         </article>
 
-        <article class="qp-bento-item">
-          <div class="qp-bento-top">
-            <div class="qp-bento-icon is-amber" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+        <article class="qp-redline-item">
+          <div class="qp-redline-top">
+            <span class="qp-redline-num" aria-hidden="true">04</span>
+            <div class="qp-redline-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">
                 <ellipse cx="12" cy="5" rx="9" ry="3"/>
                 <path d="M3 5v14c0 1.66 4.03 3 9 3s9-1.34 9-3V5"/>
                 <path d="M3 12c0 1.66 4.03 3 9 3s9-1.34 9-3"/>
@@ -373,7 +396,7 @@ function setDemoTheme(mode: "dark" | "light") {
     <section class="qp-cta-banner" aria-labelledby="sec-cta-title">
       <h2 id="sec-cta-title">5 分钟完成 0 → 1 私有部署</h2>
       <p>
-        支持按图解手册一步步手动部署，也可以复制提示词交给 AI Agent 自动完成建库、迁移、发版与验收。
+        按图解手册一步步手动上线，或复制提示词交由 AI Agent 自动建库、迁移、发版与验收。
       </p>
       <div class="qp-cta-actions">
         <a class="qp-btn qp-btn-primary qp-btn-lg" :href="guideUrl">图解 0 → 1 部署教程</a>

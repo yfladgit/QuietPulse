@@ -60,12 +60,7 @@ function lerp(a, b, t) {
 
 function sampleBrandGradient(u, v) {
   const t = Math.max(0, Math.min(1, (u + v - 0.18) / 1.64));
-  if (t <= 0.55) {
-    const k = t / 0.55;
-    return [lerp(0x10, 0x06, k), lerp(0xb9, 0xb6, k), lerp(0x81, 0xd4, k)];
-  }
-  const k = (t - 0.55) / 0.45;
-  return [lerp(0x06, 0x63, k), lerp(0xb6, 0x66, k), lerp(0xd4, 0xf1, k)];
+  return [lerp(0x0f, 0x0e, t), lerp(0x76, 0x74, t), lerp(0x6e, 0x90, t)];
 }
 
 // Matches worker/web/favicon.svg pulse polyline in 64x64 viewBox coordinates

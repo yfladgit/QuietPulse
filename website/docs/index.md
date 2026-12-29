@@ -3,11 +3,8 @@ layout: home
 
 hero:
   name: QuietPulse
-  text: 零远控、零入站的边缘静默服务器探针
+  text: "零远控、零入站的\n边缘静默服务器探针"
   tagline: 托管在 Cloudflare Workers + D1 的私有监控：只读短连接上报、精准月流量计费与 8 通道告警。
-  image:
-    src: /favicon.svg
-    alt: QuietPulse 脉冲徽标
   actions:
     - theme: brand
       text: 在线体验交互 Demo

@@ -22,8 +22,8 @@ function measureBaseFitWidth(): void {
   const cs = window.getComputedStyle(stage);
   const padX = (Number.parseFloat(cs.paddingLeft) || 0) + (Number.parseFloat(cs.paddingRight) || 0);
   const padY = (Number.parseFloat(cs.paddingTop) || 0) + (Number.parseFloat(cs.paddingBottom) || 0);
-  const availW = Math.max(160, stage.clientWidth - padX);
-  const availH = Math.max(120, stage.clientHeight - padY);
+  const availW = Math.max(160, stage.clientWidth - padX - 4);
+  const availH = Math.max(120, stage.clientHeight - padY - 4);
   const ratio = img.naturalWidth / img.naturalHeight;
   const fittedW = Math.min(availW, availH * ratio, img.naturalWidth);
   baseFitWidth.value = Math.max(120, Math.floor(fittedW));

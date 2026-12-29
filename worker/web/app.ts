@@ -915,9 +915,9 @@ function renderServersView(): void {
           </div>
 
           <div class="qp-rings-row">
-            ${ring("CPU", s.cpu_pct, noData ? "" : `load ${s.load_1.toFixed(2)}`)}
-            ${ring(tr("内存", "RAM"), memPct, noData ? "" : `${fmtBytesCompact(s.mem_used_bytes)} / ${fmtBytesCompact(s.mem_total_bytes)}`)}
-            ${ring(tr("磁盘", "Disk"), disk.pct, noData ? "" : `${fmtBytesCompact(disk.used)} / ${fmtBytesCompact(disk.total)}`, noData ? "" : disk.title)}
+            ${ring("CPU", s.cpu_pct, noData ? "—" : `load ${s.load_1.toFixed(2)}`)}
+            ${ring(tr("内存", "RAM"), memPct, noData ? "—" : `${fmtBytesCompact(s.mem_used_bytes)} / ${fmtBytesCompact(s.mem_total_bytes)}`)}
+            ${ring(tr("磁盘", "Disk"), disk.pct, noData ? "—" : `${fmtBytesCompact(disk.used)} / ${fmtBytesCompact(disk.total)}`, noData ? "" : disk.title)}
           </div>
 
           <div class="qp-spark-wrap">
@@ -2048,7 +2048,6 @@ function renderReadOnlyTokensList(): void {
               <strong>${esc(tk.label)}</strong>
               ${scopeTag}
               ${nodeScopeTag}
-              ${scopeTag}
             </div>
             <div class="qp-manage-meta qp-mono">
               <span>${esc(tk.hint)}</span>

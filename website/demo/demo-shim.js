@@ -2059,6 +2059,9 @@
     if (!ribbonEl) {
       const ribbon = document.createElement("aside");
       ribbon.className = "qp-demo-ribbon";
+      if (isEmbedded) {
+        ribbon.hidden = true;
+      }
       ribbonEl = ribbon;
 
       const inner = document.createElement("div");

@@ -91,21 +91,12 @@ def create_gradient_rect(width: int, height: int, radius: int, stops: list[tuple
 
 def draw_logo(base: Image.Image, x: int, y: int, size: int) -> None:
     sz = size * S
-    rad = int(sz * 16 / 56)
+    rad = int(sz * 14 / 56)
     stops = [
-        (0.0, (16, 185, 129)),   # #10b981
-        (0.55, (6, 182, 212)),   # #06b6d4
-        (1.0, (99, 102, 241)),   # #6366f1
+        (0.0, (15, 118, 110)),   # #0f766e
+        (1.0, (14, 116, 144)),   # #0e7490
     ]
     icon = create_gradient_rect(sz, sz, rad, stops)
-
-    # Subtle ambient glow behind icon
-    glow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    gd = ImageDraw.Draw(glow)
-    gd.rounded_rectangle((x * S - 6 * S, y * S - 6 * S, x * S + sz + 6 * S, y * S + sz + 6 * S), radius=rad + 4 * S, fill=(6, 182, 212, 70))
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=16 * S))
-    base.alpha_composite(glow)
-
     base.alpha_composite(icon, (x * S, y * S))
 
     # Draw authentic favicon.svg pulse polyline: M14 34 h9 l5-13 8 24 6-16 4 5 h4 (in 56x56 inner space, offset by 4)
@@ -188,15 +179,9 @@ def draw_progress_bar(base: Image.Image, x: int, y: int, w: int, h: int, pct: fl
 
 
 def render() -> Image.Image:
-    img = Image.new("RGBA", (W, H), hex_rgba("#070b12", 255))
+    img = Image.new("RGBA", (W, H), hex_rgba("#0a0e15", 255))
 
-    # 1. Ambient Aurora glows matching QuietPulse CSS
-    draw_aurora_blob(img, 240 * S, 90 * S, 380 * S, 230 * S, "#10b981", 56, 105)
-    draw_aurora_blob(img, 540 * S, 130 * S, 360 * S, 220 * S, "#06b6d4", 46, 110)
-    draw_aurora_blob(img, 1040 * S, 180 * S, 410 * S, 280 * S, "#6366f1", 62, 115)
-    draw_aurora_blob(img, 980 * S, 540 * S, 340 * S, 200 * S, "#0ea5e9", 36, 110)
-
-    # 2. Telemetry dot grid
+    # 1. Calm architectural telemetry dot grid (no purple-blue aurora blobs)
     draw_dot_grid(img)
 
     # Subtle outer accent border frame
@@ -232,29 +217,29 @@ def render() -> Image.Image:
     d = ImageDraw.Draw(img)
     d.text(((lx + 84) * S, 58 * S), "QuietPulse", font=f_brand, fill=hex_rgba("#f8fafc"))
 
-    # v1.4.3 Pill dynamically positioned & dead-centered
+    # v1.6.1 Tag dynamically positioned & dead-centered
     brand_w = int(d.textlength("QuietPulse", font=f_brand) / S)
     px0, py0, px1, py1 = lx + 84 + brand_w + 18, 70, lx + 84 + brand_w + 94, 100
-    draw_glass_rect(img, (px0, py0, px1, py1), 15, hex_rgba("#10b981", 34), hex_rgba("#10b981", 130), specular=False)
+    draw_glass_rect(img, (px0, py0, px1, py1), 8, hex_rgba("#10b981", 28), hex_rgba("#10b981", 110), specular=False)
     d = ImageDraw.Draw(img)
-    d.text((((px0 + px1) / 2) * S, ((py0 + py1) / 2) * S), "v1.4.3", font=f_badge, fill=hex_rgba("#34d399"), anchor="mm")
+    d.text((((px0 + px1) / 2) * S, ((py0 + py1) / 2) * S), "v1.6.1", font=f_badge, fill=hex_rgba("#34d399"), anchor="mm")
 
     d.text(((lx + 85) * S, 109 * S), "静默脉搏  ·  Cloudflare Workers + D1 边缘私有监控", font=f_subbrand, fill=hex_rgba("#94a3b8"))
 
     # Main Chinese Headline (2 crisp lines)
     d.text((lx * S, 168 * S), "零远控 · 零入站端口", font=f_h1_cn, fill=hex_rgba("#f8fafc"))
-    d.text((lx * S, 224 * S), "边缘静默 Linux VPS 探针", font=f_h1_cn, fill=hex_rgba("#38bdf8"))
+    d.text((lx * S, 224 * S), "边缘静默 Linux VPS 探针", font=f_h1_cn, fill=hex_rgba("#22d3ee"))
 
     # Concise English subtitle
     d.text((lx * S, 294 * S), "Zero-RCE, zero-inbound silent monitor on Cloudflare Workers + D1.", font=f_en, fill=hex_rgba("#cbd5e1"))
-    d.text((lx * S, 320 * S), "60s stateless push, accurate quota billing & anti-miner edge alerts.", font=f_en, fill=hex_rgba("#94a3b8"))
+    d.text((lx * S, 320 * S), "60s stateless push, accurate quota billing & 8-channel edge alerts.", font=f_en, fill=hex_rgba("#94a3b8"))
 
-    # 4 Security Redlines (2x2 Aurora Glass Bento Chips)
+    # 4 Security Redlines (2x2 Architectural Chips — cohesive teal/emerald palette)
     chips = [
         ("#10b981", "零远控 Zero-RCE", "无 WebSSH / 无远程命令下发"),
-        ("#06b6d4", "零入站 Zero-Inbound", "零监听端口 / 零 Ping 主动拨测"),
-        ("#6366f1", "60s 无状态短连接", "发完即断 / 2h 断网环形缓存补传"),
-        ("#a78bfa", "CF 免费套餐稳跑", "极简 D1 索引 · 20+ 节点零运维"),
+        ("#22d3ee", "零入站 Zero-Inbound", "零监听端口 / 零 Ping 主动拨测"),
+        ("#0e7490", "60s 无状态短连接", "发完即断 / 2h 断网环形缓存补传"),
+        ("#34d399", "CF 免费套餐稳跑", "极简 D1 索引 · 20+ 节点零运维"),
     ]
     cw, ch = 286, 78
     gap_x, gap_y = 18, 16
@@ -299,19 +284,16 @@ def render() -> Image.Image:
     )
     d = ImageDraw.Draw(img)
 
-    # Window top chrome
-    for i, dot_col in enumerate(["#f43f5e", "#f59e0b", "#10b981"]):
-        dx = rx0 + 24 + i * 18
-        dy = ry0 + 24
-        d.ellipse(((dx - 5) * S, (dy - 5) * S, (dx + 5) * S, (dy + 5) * S), fill=hex_rgba(dot_col, 215))
+    # Clean panel top bar (no fake macOS traffic light dots)
+    draw_logo(img, rx0 + 20, ry0 + 13, 22)
+    d = ImageDraw.Draw(img)
+    d.text(((rx0 + 52) * S, (ry0 + 15) * S), "QuietPulse Edge Telemetry", font=f_win, fill=hex_rgba("#e2e8f0"))
 
-    d.text(((rx0 + 84) * S, (ry0 + 15) * S), "QuietPulse Edge Telemetry", font=f_win, fill=hex_rgba("#e2e8f0"))
-
-    # Live pill on top right of window (vertically centered)
+    # Live status tag on top right of window (vertically centered)
     lp0, lp1 = rx1 - 144, rx1 - 20
     lpy0, lpy1 = ry0 + 11, ry0 + 37
     lpmy = (lpy0 + lpy1) / 2
-    draw_glass_rect(img, (lp0, lpy0, lp1, lpy1), 13, hex_rgba("#10b981", 32), hex_rgba("#10b981", 120), specular=False)
+    draw_glass_rect(img, (lp0, lpy0, lp1, lpy1), 6, hex_rgba("#10b981", 28), hex_rgba("#10b981", 110), specular=False)
     d = ImageDraw.Draw(img)
     d.ellipse(((lp0 + 12) * S, (lpmy - 3.5) * S, (lp0 + 19) * S, (lpmy + 3.5) * S), fill=hex_rgba("#10b981", 255))
     d.text(((lp0 + 26) * S, lpmy * S), "60s Stateless", font=f_mono_sm, fill=hex_rgba("#34d399"), anchor="lm")
@@ -321,9 +303,9 @@ def render() -> Image.Image:
 
     # Top 3 Mini KPI Tiles inside preview
     kpis = [
-        ("在线节点", "5 / 6", "#10b981", "12m 国内防抖"),
-        ("监听入站端口", "0 Open", "#06b6d4", "Zero-RCE 只读"),
-        ("D1 免费写额", "26.6%", "#818cf8", "100K/日 宽裕"),
+        ("在线节点", "5 / 6", "#34d399", "12m 国内防抖"),
+        ("监听入站端口", "0 Open", "#22d3ee", "Zero-RCE 只读"),
+        ("D1 免费写额", "26.6%", "#cbd5e1", "100K/日 宽裕"),
     ]
     kw = 152
     kgap = 12
@@ -343,7 +325,7 @@ def render() -> Image.Image:
             "code": "JP",
             "code_bg": "#10b981",
             "name": "Tokyo-Edge-01",
-            "meta": "KVM · 1C1G · v1.4.3 · UTC+9",
+            "meta": "KVM · 1C1G · v1.6.1 · UTC+9",
             "cpu": "4.8%",
             "mem": "22%",
             "traffic": "184.6 / 1000 GB",
@@ -355,7 +337,7 @@ def render() -> Image.Image:
             "code": "KR",
             "code_bg": "#06b6d4",
             "name": "Oracle-Seoul-ARM",
-            "meta": "ARM64 · 4C24G · v1.4.3 · TX Only",
+            "meta": "ARM64 · 4C24G · v1.6.1 · TX Only",
             "cpu": "19.4%",
             "mem": "27%",
             "traffic": "612.4 / 10000 GiB",
@@ -367,7 +349,7 @@ def render() -> Image.Image:
             "code": "CN",
             "code_bg": "#f59e0b",
             "name": "CN-Shanghai-ECS",
-            "meta": "国内 12m 防抖 · v1.4.3 · 剩余 6 天",
+            "meta": "国内 12m 防抖 · v1.6.1 · 剩余 6 天",
             "cpu": "13.8%",
             "mem": "58%",
             "traffic": "834.2 / 1000 GiB (83%)",
