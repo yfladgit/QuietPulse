@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -38,25 +38,38 @@ test("buildAgentInstallScript enforces fail-closed SHA-256, preserves host env v
   assert.ok(script.includes("RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX"));
 });
 
-test("Web UI DOM integrity: every static ID and querySelector/querySelectorAll selector in app.ts matches index.html", () => {
+test("Web UI DOM integrity: every static ID and querySelector/querySelectorAll selector across worker/web/*.ts matches index.html", () => {
   const html = readFileSync(resolve(root, "web/index.html"), "utf-8");
-  const appSrc = readFileSync(resolve(root, "web/app.ts"), "utf-8");
+  const webDir = resolve(root, "web");
+  const webTsFiles = readdirSync(webDir)
+    .filter((f) => f.endsWith(".ts"))
+    .sort();
+  assert.ok(webTsFiles.includes("app.ts"), "expected worker/web/app.ts to exist");
+
+  const combinedSrc = webTsFiles
+    .map((f) => readFileSync(resolve(webDir, f), "utf-8"))
+    .join("\n");
+  // charts.ts injects its own dynamic SVG IDs at runtime; verify static HTML IDs across all other modules
+  const staticDomSrc = webTsFiles
+    .filter((f) => f !== "charts.ts")
+    .map((f) => readFileSync(resolve(webDir, f), "utf-8"))
+    .join("\n");
 
   // 1. Every $("id") and document.getElementById("literal") must exist in index.html
   const idRefs = new Set();
-  for (const m of appSrc.matchAll(/\$\("([^"]+)"\)/g)) idRefs.add(m[1]);
-  for (const m of appSrc.matchAll(/document\.getElementById\("([^"]+)"\)/g)) idRefs.add(m[1]);
+  for (const m of staticDomSrc.matchAll(/\$\("([^"]+)"\)/g)) idRefs.add(m[1]);
+  for (const m of staticDomSrc.matchAll(/document\.getElementById\("([^"]+)"\)/g)) idRefs.add(m[1]);
   assert.ok(idRefs.size >= 80, `expected >= 80 DOM ID refs, got ${idRefs.size}`);
   for (const id of idRefs) {
     assert.ok(
       html.includes(`id="${id}"`),
-      `app.ts references DOM id="${id}" which does not exist in web/index.html`
+      `worker/web/*.ts references DOM id="${id}" which does not exist in web/index.html`
     );
   }
 
-  // 2. Every static document.querySelector / querySelectorAll selector in app.ts must match index.html
+  // 2. Every static document.querySelector / querySelectorAll selector across worker/web/*.ts must match index.html
   const selectorLiterals = new Set();
-  for (const m of appSrc.matchAll(
+  for (const m of combinedSrc.matchAll(
     /document\s*\.\s*querySelector(?:All)?(?:<[^>]+>)?\(\s*(?:'([^']+)'|"([^"]+)")\s*\)/g
   )) {
     selectorLiterals.add(m[1] || m[2]);
@@ -76,12 +89,18 @@ test("Web UI DOM integrity: every static ID and querySelector/querySelectorAll s
     ".range-pill": { re: /\bclass="[^"]*\brange-pill\b[^"]*"/g, min: 4 },
     ".ev-pill": { re: /\bclass="[^"]*\bev-pill\b[^"]*"/g, min: 4 },
     "[data-toggle-secret]": { re: /\bdata-toggle-secret="/g, min: 2 },
+    "[data-en]": { re: /\bdata-en="/g, min: 10 },
+    "[data-en-ph]": { re: /\bdata-en-ph="/g, min: 3 },
+    "[data-en-title]": { re: /\bdata-en-title="/g, min: 0 },
+    "[data-en-aria]": { re: /\bdata-en-aria="/g, min: 1 },
+    "[data-orig-label]": { re: /\bdata-orig-label="/g, min: 0 },
+    ".qp-dialog-x": { re: /\bclass="[^"]*\bqp-dialog-x\b[^"]*"/g, min: 2 },
   };
   for (const sel of selectorLiterals) {
     const matcher = expectedMatchers[sel];
     assert.ok(
       matcher,
-      `unverified static selector "${sel}" found in app.ts — add a structural matcher in installer-deploy-ui.test.mjs to prevent silent dead-click regressions`
+      `unverified static selector "${sel}" found in worker/web/*.ts — add a structural matcher in installer-deploy-ui.test.mjs to prevent silent dead-click regressions`
     );
     const count = (html.match(matcher.re) || []).length;
     assert.ok(
@@ -92,7 +111,7 @@ test("Web UI DOM integrity: every static ID and querySelector/querySelectorAll s
 
   // 3. WAI-ARIA regression check: node cards must NOT put role="button" on <article> wrapping nested <button>s
   assert.ok(
-    !/<article\b[^>]*class="qp-node-card"[^>]*role="button"/.test(appSrc),
+    !/<article\b[^>]*class="qp-node-card"[^>]*role="button"/.test(combinedSrc),
     'qp-node-card <article> must not declare role="button" around nested interactive <button> controls'
   );
 });
